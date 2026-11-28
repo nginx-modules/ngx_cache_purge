@@ -255,6 +255,10 @@ ngx_http_cache_purge_access_handler(ngx_http_request_t *r)
         if (cplcf->original_handler != NULL) {
             return cplcf->original_handler(r);
         }
+        if (!cplcf->method_gate) {
+            return NGX_DECLINED;
+        }
+
         return ngx_http_cache_purge_method_response(r, &cplcf->conf->method);
     }
 

@@ -74,6 +74,9 @@ sub config {
     my $legacy = exists $s->{legacy} ? "cache_purge_legacy_status $s->{legacy};" : '';
     my $response = $s->{default_response} ? '' : 'cache_purge_response_type json;';
     my $extra_locations = $s->{extra_locations} || '';
+    my $server_purge = exists $s->{server_purge} ? $s->{server_purge}
+        : 'proxy_cache_purge PURGE from 127.0.0.1;';
+    my $static_location = $s->{static_location} || '';
     my $log_level = $s->{log_level} || 'notice';
     my $cache_settings = $s->{cache_settings} || '';
     my $count = $s->{workers} || $workers;
@@ -100,6 +103,7 @@ sub config {
     my $key = $s->{strict} ? '$cache_purge_key' : '$uri';
     my $logical = $s->{logical_key} || '$uri';
     my $origin_port = $s->{origin_port} || $s->{port};
+    $extra_locations =~ s/\@ORIGIN\@/$origin_port/g;
     my $profile_host = $s->{profile_host} || 'origin.test';
     my $refresh_timeout = $s->{refresh_timeout} || '10s';
     my $refresh_batch = $s->{refresh_batch}
@@ -146,7 +150,7 @@ sub config {
             proxy_pass http://127.0.0.1:$origin_port/origin\$cache_purge_refresh_uri;
         }
 REFRESH
-    my ($gateway_http, $gateway_location, $health_purge) = ('', '', '');
+    my ($gateway_http, $gateway_location) = ('', '');
     if (my $g = $s->{gateway}) {
         my $gateway_settings = $cache_settings;
         $gateway_settings =~ s/proxy_/${g}_/g;
@@ -162,8 +166,6 @@ REFRESH
             : "${g}_cache_purge PURGE from 127.0.0.1;";
         if ($s->{gateway_purge_off}) {
             $gateway_http .= "\n${g}_cache_purge PURGE from 127.0.0.1;";
-            # static /health must not inherit it: purge there answers GET with 405
-            $health_purge = "${g}_cache_purge off;";
         }
         my $gateway_if = $s->{gateway_if} ? 'if ($arg_t) { set $gateway_if 1; }' : '';
         $gateway_location = <<"GATEWAY";
@@ -226,9 +228,10 @@ http {
         $responses
         $refresh
         $gateway_location
+        $static_location
         $extra_locations
-        proxy_cache_purge PURGE from 127.0.0.1;
-        location /health { proxy_cache_purge off; $health_purge }
+        $server_purge
+        location /health { }
         location /origin/ {
             proxy_cache_purge off;
             $vary
@@ -401,8 +404,9 @@ sub start_origin {
             if ($child) { close $client; next; }
             close $listener;
             $client->autoflush(1);
-            if ($s->{gateway}) {
-                gateway_respond($client, $s->{gateway}, $s);
+            my $protocol = $s->{origin_protocol} || $s->{gateway} || '';
+            if ($protocol && $protocol ne 'proxy') {
+                gateway_respond($client, $protocol, $s);
                 close $client;
                 POSIX::_exit(0);
             }
@@ -542,10 +546,11 @@ sub start_server {
     await(sub {
         if (waitpid($pid, WNOHANG) == $pid) {
             delete $s->{pid};
+            stop_origin($s);
             die read_file("$s->{root}/process.log");
         }
-        my $health = request($s, '/health');
-        $health->{status} == 200 && ($health->{content} || '') eq 'ready';
+        my $ready = request($s, '/status-a');
+        $ready->{status} == 200;
     }, 'nginx did not start');
     return $s;
 }
@@ -698,6 +703,39 @@ sub reload_server {
                 eq $s->{generation} }, 'new generation did not serve a response');
     await(sub { !grep { $old{$_} } live_workers($s) },
           'the previous generation did not exit') if $settle;
+}
+
+sub nginx_has_rewrite {
+    # build_verify.pl builds without the rewrite module, so no "if" there
+    my $version = `$nginx -V 2>&1`;
+    die "cannot run $nginx -V" if $?;
+    return $version !~ /--without-http_rewrite_module/;
+}
+
+sub nginx_supports_regex_locations {
+    my $root = "$base/regex-capability";
+    make_path("$root/logs");
+    write_file("$root/nginx.conf", <<'EOF');
+events {}
+http {
+    server {
+        location ~ \.probe$ { return 204; }
+    }
+}
+EOF
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        open STDOUT, '>', "$root/probe.log" or POSIX::_exit(127);
+        open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
+        exec $nginx, '-g', '', '-t', '-p', "$root/",
+             '-c', "$root/nginx.conf" or POSIX::_exit(127);
+    }
+    waitpid($pid, 0) == $pid or die "waitpid: $!";
+    return 1 if $? == 0;
+    my $log = read_file("$root/probe.log");
+    return 0 if $log =~ /requires PCRE library/;
+    die "regex capability probe failed:\n$log";
 }
 
 sub check_config {
@@ -988,8 +1026,7 @@ subtest 'FastCGI SCGI and uWSGI use real native caches with generation keys' => 
 };
 
 subtest 'inherited proxy_cache_purge does not take over *_pass locations' => sub {
-    # build_verify.pl builds without the rewrite module, so no "if" there
-    my $has_if = `$nginx -V 2>&1` !~ /--without-http_rewrite_module/;
+    my $has_if = nginx_has_rewrite();
     for my $protocol (qw(fastcgi scgi uwsgi)) {
         for my $if (0, $has_if ? 1 : ()) {
             my $s = start_server("gateway-inherit-$protocol-$if", workers => 1,
@@ -1022,6 +1059,11 @@ subtest 'unrelated inherited purge does not intercept upstream PURGE' => sub {
                              "gateway_$mode" => 1, controlled_origin => 1,
                              background => 0);
         my $uri = '/gateway/first';
+        my $health = request($s, '/health');
+        is($health->{status}, 200,
+           "$protocol/$mode: inherited purge leaves static GET alone");
+        is($health->{content}, 'ready',
+           "$protocol/$mode: static response body is preserved");
         my $r = request($s, $uri);
         is($r->{status}, 200, "$protocol/$mode: initial request reaches the upstream");
         await(sub { (request($s, $uri)->{headers}{'x-cache'} || '') eq 'HIT' },
@@ -1031,12 +1073,350 @@ subtest 'unrelated inherited purge does not intercept upstream PURGE' => sub {
         is($r->{status}, 200, "$protocol/$mode: PURGE is forwarded to the upstream");
         is($r->{content}, "$protocol origin content\n",
            "$protocol/$mode: upstream response is preserved");
+        is($r->{headers}{'x-origin-method'}, 'PURGE',
+           "$protocol/$mode: the origin received the PURGE method");
         ok(!exists $r->{headers}{'cache-purge-code'},
            "$protocol/$mode: inherited proxy purge did not handle the request");
         is(request($s, $uri)->{headers}{'x-cache'}, 'HIT',
            "$protocol/$mode: unrelated PURGE did not invalidate the native cache");
         stop_server($s);
     }
+    }
+};
+
+subtest 'server purge preserves static and purge-only locations' => sub {
+    my $has_if = nginx_has_rewrite();
+
+    for my $protocol (qw(fastcgi proxy scgi uwsgi)) {
+        my $purge = "${protocol}_cache_purge PURGE from 127.0.0.1;";
+        my $static_if = $has_if
+            ? 'if ($arg_t) { set $static_test 1; }' : '';
+        my $purge_if = $has_if
+            ? 'if ($arg_t) { set $purge_test 1; }' : '';
+        my $s = start_server("server-purge-static-$protocol", workers => 1,
+                             server_purge => $purge,
+                             static_location =>
+                                 "location /static/ { $static_if }",
+                             extra_locations =>
+                                 "location = /purge-only { $purge "
+                                 . "$purge_if }",
+                             background => 0);
+
+        make_path("$s->{root}/static");
+        my $body = "$protocol static content\n";
+        write_file("$s->{root}/static/item.txt", $body);
+        my $root_body = "$protocol root content\n";
+        write_file("$s->{root}/root.txt", $root_body);
+
+        my $r = request($s, '/root.txt');
+        is($r->{status}, 200,
+           "server-level purge leaves default content intact for $protocol");
+        is($r->{content}, $root_body,
+           "$protocol: default static response body is preserved");
+
+        my $static_uri = $has_if
+            ? '/static/item.txt?t=1' : '/static/item.txt';
+        $r = request($s, $static_uri);
+        is($r->{status}, 200,
+           "$protocol: inherited purge does not replace the static handler");
+        is($r->{content}, $body,
+           "$protocol: static file is served unchanged");
+
+        $r = request($s, '/purge-only');
+        is($r->{status}, 405,
+           "$protocol: explicit purge-only location retains its method gate");
+        is($r->{headers}{allow}, 'PURGE',
+           "$protocol: purge-only location advertises PURGE");
+        if ($has_if) {
+            $r = request($s, '/purge-only?t=1');
+            is($r->{status}, 405,
+               "$protocol: an if block retains the explicit purge method gate");
+            is($r->{headers}{allow}, 'PURGE',
+               "$protocol: the if block retains the Allow header");
+        }
+        stop_server($s);
+    }
+};
+
+subtest 'server-level purge respects NGINX location boundaries' => sub {
+    my $supports_regex = nginx_supports_regex_locations();
+    for my $protocol (qw(fastcgi proxy scgi uwsgi)) {
+        my $purge = "${protocol}_cache_purge PURGE from 127.0.0.1;";
+        my @routes = (
+            'location /limit-static/ { limit_except POST { allow all; } }',
+            'location /try-fallback/ { try_files $uri @try_fallback; }',
+            'location @try_fallback { try_files /fallback.txt =404; }',
+            'location /named-purge/ { try_files $uri @named_purge; }',
+            "location \@named_purge { $purge }",
+            "location = /limit-purge { $purge limit_except POST { allow all; } }",
+            'location /error-source/ { error_page 404 =200 /error-target.txt; try_files $uri =404; }',
+            'location = /error-target.txt { }',
+        );
+        if ($supports_regex) {
+            unshift @routes,
+                'location ~ ^/regex/[^/]+\.txt$ { }',
+                'location /nested/ { location ~ \.txt$ { } }';
+            push @routes, "location ~ ^/regex-purge/.*\$ { $purge }";
+        }
+        my $routes = join "\n", @routes;
+        my $s = start_server("location-boundaries-$protocol", workers => 1,
+                             server_purge => $purge, extra_locations => $routes,
+                             background => 0);
+
+        my %files = (
+            "$s->{root}/regex/item.txt" => "$protocol regex content\n",
+            "$s->{root}/nested/item.txt" => "$protocol nested content\n",
+            "$s->{root}/limit-static/item.txt" => "$protocol limit content\n",
+            "$s->{root}/error-target.txt" => "$protocol error target\n",
+            "$s->{root}/fallback.txt" => "$protocol fallback content\n",
+        );
+        for my $path (keys %files) {
+            make_path(dirname($path));
+            write_file($path, $files{$path});
+        }
+
+        my $r;
+        SKIP: {
+            skip 'NGINX binary does not support regex locations (PCRE unavailable)', 4
+                unless $supports_regex;
+            $r = request($s, '/regex/item.txt');
+            is($r->{status}, 200,
+               "$protocol: inherited purge leaves regex-location static content intact");
+            is($r->{content}, "$protocol regex content\n",
+               "$protocol: regex location serves the expected file");
+
+            $r = request($s, '/nested/item.txt');
+            is($r->{status}, 200,
+               "$protocol: inherited purge leaves nested regex content intact");
+            is($r->{content}, "$protocol nested content\n",
+               "$protocol: nested regex location serves the expected file");
+        }
+
+        $r = request($s, '/limit-static/item.txt');
+        is($r->{status}, 200,
+           "$protocol: inherited purge does not replace limit_except content handling");
+        is($r->{content}, "$protocol limit content\n",
+           "$protocol: limit_except location serves the expected file");
+
+        $r = request($s, '/try-fallback/missing.txt');
+        is($r->{status}, 200,
+           "$protocol: inherited purge does not replace a named-location fallback handler");
+        is($r->{content}, "$protocol fallback content\n",
+           "$protocol: the named fallback location serves its file");
+
+        $r = request($s, '/named-purge/missing.txt');
+        is($r->{status}, 405,
+           "$protocol: an explicitly configured named purge location keeps its method gate");
+        is($r->{headers}{allow}, 'PURGE',
+           "$protocol: named purge location advertises PURGE");
+
+        SKIP: {
+            skip 'NGINX binary does not support regex locations (PCRE unavailable)', 2
+                unless $supports_regex;
+            $r = request($s, '/regex-purge/item.txt');
+            is($r->{status}, 405,
+               "$protocol: an explicitly configured regex purge location keeps its method gate");
+            is($r->{headers}{allow}, 'PURGE',
+               "$protocol: regex purge location advertises PURGE");
+        }
+
+        $r = request($s, '/limit-purge');
+        is($r->{status}, 405,
+           "$protocol: explicit purge handler survives the limit_except child config");
+        is($r->{headers}{allow}, 'PURGE',
+           "$protocol: limit_except child retains the PURGE method gate");
+
+        $r = request($s, '/error-source/missing.txt');
+        is($r->{status}, 200,
+           "$protocol: error_page internal redirect reaches the target location");
+        is($r->{content}, "$protocol error target\n",
+           "$protocol: error_page target retains static content handling");
+
+        stop_server($s);
+    }
+};
+
+# Each protocol gets a "from" list that rejects the test client, so a 403
+# shows which purge settings handle a request without needing a cache entry.
+my @protocols = qw(fastcgi proxy scgi uwsgi);
+my $deny = 'PURGE from 192.0.2.1;';
+my $allow = 'PURGE from 127.0.0.1;';
+
+sub pass_directive {
+    my ($protocol) = @_;
+    return $protocol eq 'proxy' ? 'proxy_pass http://127.0.0.1:@ORIGIN@;'
+        : "${protocol}_pass 127.0.0.1:\@ORIGIN\@;";
+}
+
+# *_param is not allowed inside "if", the block inherits it from the location
+sub pass_params {
+    my ($protocol) = @_;
+    return '' if $protocol eq 'proxy';
+    return "${protocol}_param REQUEST_METHOD \$request_method; "
+        . ($protocol eq 'scgi' ? 'scgi_param SCGI "1";'
+           : "${protocol}_param CONTENT_LENGTH \"0\";");
+}
+
+sub pass_to_origin {
+    my ($protocol) = @_;
+    return pass_directive($protocol) . ' ' . pass_params($protocol);
+}
+
+sub origin_options {
+    my ($protocol) = @_;
+    return (controlled_origin => 1, origin_protocol => $protocol);
+}
+
+sub is_denied {
+    my ($s, $uri, $name) = @_;
+    my $r = request($s, $uri, 'PURGE');
+    is($r->{status}, 403, "$name: PURGE is rejected by the expected list");
+    is($r->{headers}{'cache-purge-code'}, 'access_denied',
+       "$name: the rejection comes from the purge handler");
+}
+
+sub is_forwarded {
+    my ($s, $uri, $protocol, $name) = @_;
+    my $r = request($s, $uri);
+    is($r->{status}, 200, "$name: GET is passed to the upstream");
+    is($r->{content}, $protocol eq 'proxy' ? "object version 1\n"
+       : "$protocol origin content\n", "$name: the origin response is returned");
+}
+
+subtest 'if blocks keep their own *_pass handler' => sub {
+    plan skip_all => 'rewrite module is not available' unless nginx_has_rewrite();
+    for my $protocol (@protocols) {
+        my $pass = pass_directive($protocol);
+        my $params = pass_params($protocol);
+        my $s = start_server("if-pass-$protocol", workers => 1,
+                             origin_options($protocol),
+                             server_purge => "${protocol}_cache_purge $allow",
+                             extra_locations => "
+            location /inherited/ { $params if (\$arg_t) { $pass } }
+            location /local/ { ${protocol}_cache_purge $allow $params
+                               if (\$arg_t) { $pass } }",
+                             background => 0);
+        is_forwarded($s, '/inherited/x?t=1', $protocol, "$protocol/inherited");
+        is_forwarded($s, '/local/x?t=1', $protocol, "$protocol/local");
+        is(request($s, '/local/x')->{status}, 405,
+           "$protocol: the purge-only parent keeps its method gate");
+        stop_server($s);
+    }
+};
+
+subtest 'a local directive for another protocol is not ignored' => sub {
+    for my $pass (@protocols) {
+        my $locations = join "\n", map {
+            "location /cross-$_/ { " . pass_to_origin($pass)
+            . " ${_}_cache_purge $deny }"
+        } grep { $_ ne $pass } @protocols;
+        my $s = start_server("cross-$pass", workers => 1, server_purge => '',
+                             origin_options($pass),
+                             extra_locations => $locations, background => 0);
+        for my $purge (grep { $_ ne $pass } @protocols) {
+            is_denied($s, "/cross-$purge/x", "${pass}_pass/$purge");
+            is_forwarded($s, "/cross-$purge/x", $pass, "${pass}_pass/$purge");
+        }
+        stop_server($s);
+    }
+};
+
+subtest 'an inherited purge follows the location upstream' => sub {
+    for my $own (@protocols) {
+        # only the matching protocol rejects the client
+        my $server = join "\n", map {
+            "${_}_cache_purge " . ($_ eq $own ? $deny : $allow)
+        } @protocols;
+        my $pass = pass_to_origin($own);
+        my $other = $own eq 'proxy' ? 'uwsgi' : 'proxy';
+        my $limit = nginx_has_rewrite()
+            ? "location /if/ { $pass if (\$arg_t) { set \$v 1; } }" : '';
+        my $s = start_server("match-$own", workers => 1, server_purge => $server,
+                             origin_options($own),
+                             extra_locations => "
+            location /pass/ { $pass }
+            location /limit/ { $pass limit_except POST { allow all; } }
+            location /mixed/ { $pass ${other}_cache_purge $allow }
+            $limit", background => 0);
+        is_denied($s, '/pass/x', "$own/pass");
+        is_denied($s, '/limit/x', "$own/limit_except");
+        is_forwarded($s, '/limit/x', $own, "$own/limit_except");
+        # a matching inherited purge wins over a local one of another protocol
+        is_denied($s, '/mixed/x', "$own/mixed");
+        is_denied($s, '/if/x?t=1', "$own/if") if $limit;
+        stop_server($s);
+    }
+};
+
+subtest 'an inherited purge still works without an upstream' => sub {
+    my $has_if = nginx_has_rewrite();
+    for my $protocol (@protocols) {
+        my $static_if = $has_if ? 'if ($arg_t) { set $v 1; }' : '';
+        my $s = start_server("inherited-$protocol", workers => 1,
+                             server_purge => "${protocol}_cache_purge $deny",
+                             extra_locations => "
+            location /static/ { $static_if }
+            location /indexed/ { index item.txt; }
+            location /parent/ { ${protocol}_cache_purge $deny
+                                location /parent/child/ { } }",
+                             background => 0);
+        for my $dir (qw(static indexed parent/child)) {
+            make_path("$s->{root}/$dir");
+            write_file("$s->{root}/$dir/item.txt", "$dir\n");
+        }
+        write_file("$s->{root}/root.txt", "root\n");
+
+        is_denied($s, '/root.txt', "$protocol/server");
+        is_denied($s, '/static/item.txt', "$protocol/static");
+        is_denied($s, '/static/item.txt?t=1', "$protocol/static if") if $has_if;
+        is_denied($s, '/parent/x', "$protocol/purge-only");
+        is_denied($s, '/parent/child/item.txt', "$protocol/nested");
+
+        my $r = request($s, '/parent/child/item.txt');
+        is($r->{content}, "parent/child\n",
+           "$protocol: a nested location serves static content");
+        $r = request($s, '/indexed/');
+        is($r->{content}, "indexed\n",
+           "$protocol: the index handler runs after the purge handler declines");
+        $r = request($s, '/static/item.txt', 'POST');
+        is($r->{status}, 405, "$protocol: static POST is still not allowed");
+        ok(!exists $r->{headers}{'cache-purge-code'},
+           "$protocol: static POST is answered by the static handler");
+        stop_server($s);
+    }
+};
+
+subtest 'an inherited purge deletes from a cache-only location' => sub {
+    my $s = start_server('cache-only', workers => 1, background => 0,
+                         extra_locations => '
+        location /cache-only/ { proxy_cache a; proxy_cache_key $arg_key; }');
+    request($s, '/cache/item');
+    await(sub { (request($s, '/cache/item')->{headers}{'x-cache'} || '') eq 'HIT' },
+          'proxy cache did not warm');
+    my $r = request($s, '/cache-only/x?key=/cache/item', 'PURGE');
+    is($r->{status}, 200, 'inherited PURGE completed');
+    is($r->{headers}{'cache-purge-code'}, 'purged', 'the entry was deleted');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
+       'the purged entry is gone');
+    stop_server($s);
+};
+
+subtest 'a local purge-only directive wins over an inherited one' => sub {
+    my $has_if = nginx_has_rewrite();
+    for my $own (@protocols) {
+        my $server = join "\n", map { "${_}_cache_purge $allow" }
+                     grep { $_ ne $own } @protocols;
+        my $if = $has_if ? 'if ($arg_t) { set $v 1; }' : '';
+        my $s = start_server("local-$own", workers => 1, server_purge => $server,
+                             extra_locations => "
+            location /own/ { ${own}_cache_purge $deny $if
+                             limit_except POST { allow all; } }",
+                             background => 0);
+        is_denied($s, '/own/x', "$own/limit_except");
+        is_denied($s, '/own/x?t=1', "$own/if") if $has_if;
+        is(request($s, '/own/x')->{status}, 405,
+           "$own: the purge-only location keeps its method gate");
+        stop_server($s);
     }
 };
 
