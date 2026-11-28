@@ -127,6 +127,13 @@ rotates the epoch so invalidated entries stay unreachable. With the default
 `daemon on`, nginx has no post-daemonization module hook to retain the
 watchdog, so only final master shutdown persists state and a forced kill may
 still start cold. `nginx -t` and `nginx -T` do not touch this state.
+Persistence never aborts startup: an untrusted or unavailable state
+directory, a master that shares its UID with the workers, a contended state
+lock, or an unavailable OS CSPRNG degrades the namespace explicitly
+(`persistence`/`degraded_reason` in the status JSON) instead of stopping
+nginx, and a missing safe epoch disables the namespace cache and passes
+requests straight through to the origin. See
+[generation-key operation](docs/OPERATIONS.md#generation-invalidation).
 
 <a id="conditional-refresh"></a>
 
