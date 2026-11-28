@@ -123,8 +123,9 @@ sub config {
     my $namespace_size = $s->{namespace_size} || '1m';
     my $refresh_batch = $s->{refresh_batch}
         ? "cache_purge_refresh_batch $s->{refresh_batch};" : '';
+    my $state_slash = $s->{state_trailing_slash} ? '/' : '';
     my $namespace = $s->{strict}
-        ? "cache_purge_namespace $namespace_name $namespace_size $s->{root}/purge-state;\n"
+        ? "cache_purge_namespace $namespace_name $namespace_size $s->{root}/purge-state$state_slash;\n"
           . "cache_purge_key $namespace_name $logical;" : '';
     # Unused extra namespaces with the longest allowed name (32 bytes). They only
     # exist to make the status "namespaces" list outgrow its reply buffer.
@@ -608,8 +609,11 @@ sub start_server {
         setsid() >= 0 or die "setsid: $!";
         open STDOUT, '>', "$s->{root}/process.log" or die $!;
         open STDERR, '>&', \*STDOUT or die $!;
-        local $ENV{LD_PRELOAD} = $s->{ld_preload} if $s->{ld_preload};
-        local $ENV{$_} = $s->{env}{$_} for keys %{ $s->{env} || {} };
+        # The child only ever execs: assign directly so the variables are
+        # still set at exec time (a statement-scoped local would unwind
+        # before exec).
+        $ENV{LD_PRELOAD} = $s->{ld_preload} if $s->{ld_preload};
+        $ENV{$_} = $s->{env}{$_} for keys %{ $s->{env} || {} };
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
     }
@@ -3368,9 +3372,9 @@ static long allowed = -1;
 static long seen;
 ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
 {
-    /* The module draws epochs as 8-byte buffers; other sizes (glibc
-     * internals) keep working so the failure is precisely targeted. */
-    if (buflen == 8) {
+    /* The module draws epochs as 8-byte buffers with GRND_NONBLOCK;
+     * other callers keep working so the failure is precisely targeted. */
+    if (buflen == 8 && flags == 1) {
         if (allowed < 0) {
             const char *e = getenv("GETRANDOM_FAIL_AFTER");
             allowed = e ? strtol(e, NULL, 10) : 1;
@@ -3459,6 +3463,275 @@ subtest 'degraded entries near the status reply boundary stay well formed' => su
         }
     }
     stop_server($s);
+};
+
+# Fixed-entropy preload: the first two module draws (8-byte buffers) return
+# the configured values, everything else uses the real getrandom.
+my $fixed_epoch_preload = "$base/entropy-fixed.so";
+{
+    my $source = "$base/entropy-fixed.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/types.h>
+static ssize_t (*real_fn)(void *, size_t, unsigned int);
+static int call;
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
+{
+    /* The module draws epochs with GRND_NONBLOCK; glibc internals use
+     * other flag combinations and must not consume the fixed draws. */
+    if (buflen == 8 && flags == 1 && call < 2) {
+        /* Both module candidates get the SAME value: no matter how many
+         * matching draws glibc consumed first, primary and spare collide
+         * with the same planted marker. */
+        const char *e = getenv("FIXED_EPOCH_1");
+        unsigned long long v = e ? strtoull(e, NULL, 10) : 4242424242ULL;
+        unsigned char *p = (unsigned char *) buf;
+        int i;
+        v %= 10000000000ULL;
+        for (i = 0; i < 8; i++) {
+            p[i] = (unsigned char) (v >> ((7 - i) * 8));
+        }
+        call++;
+        return 8;
+    }
+    if (real_fn == NULL) { real_fn = dlsym(RTLD_NEXT, "getrandom"); }
+    return real_fn(buf, buflen, flags);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $fixed_epoch_preload, '-ldl') == 0
+        or die 'cannot compile the fixed-entropy preload';
+}
+
+# Both pre-drawn epoch candidates collide with pre-existing markers: the
+# candidates are exhausted, none of them is safe to reuse, so the namespace
+# must be disabled and pass through instead of caching under a known
+# conflicting epoch.
+subtest 'epoch candidates exhausted by planted markers disables the cache' => sub {
+    my %env = (ld_preload => $fixed_epoch_preload,
+               env => { FIXED_EPOCH_1 => 1111111111 });
+    my $s = start_server('epoch-collision', workers => 1, strict => 1,
+                         throttle => '60s', %env);
+    warm($s);
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the object warms under the fixed epoch');
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    # An attacker pre-plants the only possible candidate before the
+    # restart (the first boot's own marker already occupies the name).
+    write_file("$s->{root}/purge-state/1111111111", '');
+
+    my $again = start_server('epoch-collision', workers => 1, strict => 1,
+                             throttle => '60s', %env,
+                             expected_severe => [
+                                 qr/\[alert\].*both epoch candidates collide/,
+                                 qr/\[alert\].*cache is disabled and requests pass through/,
+                             ]);
+    my $view = namespace_view($again, 'objects');
+    is($view->{persistence}, 'disabled',
+       'candidate exhaustion disables the cache');
+    is($view->{degraded_reason}, 'state-directory',
+       'the manipulated directory is the reason');
+    my $r = request($again, '/cache/warm');
+    is($r->{headers}{'x-cache'}, 'BYPASS',
+       'nothing is served from a conflicting epoch');
+    is(request($again, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while the candidates are exhausted');
+    stop_server($again);
+};
+
+# A trailing-slash state path must keep the lineage record outside the
+# directory: an attacker who makes the directory untrusted can save and
+# restore anything inside it, but never the record outside it.
+subtest 'a trailing-slash state path keeps the lineage outside the attack' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s',
+                   state_trailing_slash => 1);
+    my $s = start_server('trailing-slash', %trusted);
+    warm($s);
+    stop_server($s);
+    ok(-f generation_state_path($s), 'the trusted run committed a snapshot');
+    ok(-f lineage_path($s), 'the lineage record sits next to the directory');
+    ok(!-e "$s->{root}/purge-state/.p4-lineage",
+       'the lineage record never lives inside the directory');
+
+    my $dir = "$s->{root}/purge-state";
+    chmod 0777, $dir or die "cannot open the state directory: $!";
+    # The directory writer saves everything it can reach.
+    my $saved = "$s->{root}/saved-lineage";
+    rename "$dir/.p4-lineage", $saved if -e "$dir/.p4-lineage";
+
+    my $u = start_server('trailing-slash', %trusted);
+    is(namespace_view($u, 'objects')->{persistence}, 'degraded',
+       'the degraded run serves');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 200,
+       'the degraded run records an invalidation');
+    my $u_epoch = namespace_view($u, 'objects')->{epoch};
+    stop_server($u);
+
+    # The attacker restores every in-directory byte it saved and clears
+    # the crash evidence; only the directory owner/mode gets repaired.
+    rename $saved, "$dir/.p4-lineage" if -e $saved;
+    unlink "$dir/" . namespace_token('objects') . ".running";
+    chmod 0700, $dir or die "cannot repair the state directory: $!";
+
+    my $t = start_server('trailing-slash', %trusted);
+    my $back = namespace_view($t, 'objects');
+    isnt($back->{epoch}, $u_epoch,
+         'the degraded epoch is not reused');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the old object is not resurrected through the in-directory copy');
+    like(read_file("$t->{root}/error.log"),
+         qr/\[warn\].*refusing to restore the persisted state/s,
+         'the final trusted start names the lineage refusal');
+    stop_server($t);
+};
+
+# pthread_create failure preload: forces the shutdown watchdog to fail.
+my $pthread_preload = "$base/pthread-fail.so";
+{
+    my $source = "$base/pthread-fail.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+static int (*real_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *),
+                      void *);
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start_routine)(void *), void *arg)
+{
+    if (getenv("FAIL_PTHREAD_CREATE")) { return EAGAIN; }
+    if (real_fn == NULL) {
+        real_fn = dlsym(RTLD_NEXT, "pthread_create");
+    }
+    return real_fn(thread, attr, start_routine, arg);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $pthread_preload, '-ldl') == 0
+        or die 'cannot compile the pthread failure preload';
+}
+
+# A runtime demote (watchdog unavailable) must not keep degraded caching
+# when the lineage record cannot be poisoned: without the revocation the
+# old snapshot would become restorable again.
+subtest 'a runtime demote disables the cache when the lineage cannot be poisoned' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    # daemon off: the watchdog starts in init_module, so the forced
+    # pthread_create failure demotes every namespace mid-boot.
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0);
+    my @watchdog_alert = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my $s = start_server('demote-parent', %base);
+    warm($s);
+    my $s_epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+
+    # A directory at the lineage path keeps the parent trusted but makes
+    # poisoning fail, so the runtime demote must disable the cache.  Keep
+    # the committed bytes to prove later that nothing mutated them.
+    my $lineage = read_file("$s->{root}/purge-state.p4-lineage");
+    unlink "$s->{root}/purge-state.p4-lineage";
+    mkdir "$s->{root}/purge-state.p4-lineage" or die "cannot block the lineage path: $!";
+
+    my $u = start_server('demote-parent', @watchdog_alert,
+                         %base, ld_preload => $pthread_preload,
+                         env => { FAIL_PTHREAD_CREATE => 1 });
+    my $view = namespace_view($u, 'objects');
+    is($view->{persistence}, 'disabled',
+       'the demote disables the cache when poisoning fails');
+    is($view->{degraded_reason}, 'watchdog', 'the watchdog reason is visible');
+    like(read_file("$u->{root}/error.log"),
+         qr/\[alert\].*shutdown watchdog is unavailable.*every namespace is degraded/s,
+         'the watchdog failure is explicit');
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without caching');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while the cache is disabled');
+    stop_server($u);
+
+    # Remove the blocker and put the untouched record back, and clear the
+    # dirty marker the disabled shutdown left behind: the disabled run
+    # refused every mutation, so the committed snapshot is safe to restore.
+    rmdir "$u->{root}/purge-state.p4-lineage" or die "cannot unblock the lineage path: $!";
+    write_file("$u->{root}/purge-state.p4-lineage", $lineage);
+    unlink "$u->{root}/purge-state/" . namespace_token('objects') . ".running";
+
+    my $t = start_server('demote-parent', @watchdog_alert, %base);
+    is(namespace_view($t, 'objects')->{epoch}, $s_epoch,
+       'the final trusted start restores the untouched snapshot');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the object was never invalidated durably, so it is served again');
+    stop_server($t);
+
+    # Parent trusted: the same demote poisons the lineage and keeps the
+    # in-memory cache running.
+    my $w = start_server('demote-ok', @watchdog_alert,
+                         %base, ld_preload => $pthread_preload,
+                         env => { FAIL_PTHREAD_CREATE => 1 });
+    my $ok = namespace_view($w, 'objects');
+    is($ok->{persistence}, 'degraded',
+       'the demote keeps caching when the lineage is poisoned');
+    is($ok->{degraded_reason}, 'watchdog', 'the watchdog reason is visible');
+    warm($w);
+    is(request($w, '/cache/warm', 'PURGE')->{status}, 200,
+       'invalidation keeps working in the degraded run');
+    ok(-f lineage_path($w), 'the lineage record is poisoned');
+    stop_server($w);
+};
+
+# An untrusted lineage parent must be visible: the run demotes with an
+# explicit reason, and commits are skipped loudly, not silently.
+subtest 'an untrusted lineage parent demotes the run with a visible reason' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('parent-bad', %base);
+    warm($s);
+    stop_server($s);
+    my $snapshot = generation_state_path($s);
+    my $bytes = read_file($snapshot);
+
+    chmod 0777, $s->{root} or die "cannot open the lineage parent: $!";
+    my $u = start_server('parent-bad', %base);
+    like(read_file("$u->{root}/error.log"),
+         qr/\[warn\].*parent directory.*not be writable by its group or others/s,
+         'startup names the untrusted lineage parent');
+    my $view = namespace_view($u, 'objects');
+    is($view->{persistence}, 'degraded', 'the run demotes');
+    is($view->{degraded_reason}, 'parent-directory', 'the reason is visible');
+    warm($u);
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'caching keeps working in memory');
+    stop_server($u);
+    is(read_file($snapshot), $bytes,
+       'no shutdown commit rewrote the previous snapshot');
+    is(read_file(lineage_path($u)), read_file(lineage_path($s)),
+       'no shutdown commit rewrote the previous lineage record');
+
+    # A parent that turns untrusted mid-run must not skip the final commit
+    # silently either.
+    my $m = start_server('parent-midrun', %base);
+    chmod 0777, $m->{root} or die "cannot open the lineage parent: $!";
+    stop_server($m);
+    like(read_file("$m->{root}/error.log"),
+         qr/cannot commit the trusted lineage record.*parent directory/s,
+         'shutdown reports the commit refusal');
 };
 
 done_testing();

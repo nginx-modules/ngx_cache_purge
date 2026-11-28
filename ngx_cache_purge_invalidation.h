@@ -119,6 +119,7 @@ void ngx_http_cache_purge_generation_view(
 #define NGX_CACHE_PURGE_DEGRADED_SNAPSHOT_IO       5
 #define NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY        6
 #define NGX_CACHE_PURGE_DEGRADED_WATCHDOG          7
+#define NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY  8
 
 ngx_uint_t ngx_http_cache_purge_namespace_persistence(
     ngx_http_cache_purge_namespace_t *ns);

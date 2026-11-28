@@ -1640,14 +1640,25 @@ ngx_http_cache_purge_generation_new_epoch(
             return NGX_ERROR;
         }
         if (++tries >= NGX_CACHE_PURGE_EPOCH_RETRIES || tries >= 2) {
-            ngx_log_error(NGX_LOG_EMERG, ns->zone->shm.log, 0,
-                          "ngx_cache_purge: cannot create a new epoch for "
-                          "namespace \"%V\" in \"%V\" after exclusive "
-                          "retries; the state directory is being manipulated",
+            /*
+             * Both candidates collide with existing markers.  Neither is
+             * safe to reuse: a conflicting epoch could make previously
+             * invalidated entries reachable again.  Refuse to cache.
+             */
+            ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
+                          "ngx_cache_purge: namespace \"%V\": both epoch "
+                          "candidates collide with pre-existing markers in "
+                          "\"%V\"; the directory is being manipulated, the "
+                          "cache is disabled and requests pass through "
+                          "without caching until nginx is restarted",
                           &ns->name, &ns->state_path->name);
-            return NGX_ERROR;
+            return NGX_ABORT;
         }
         ngx_memcpy(path + ns->state_path->name.len + 1, spare, 10);
+    }
+
+    if (tries != 0) {
+        /* the spare marker was the one created */
         ngx_memcpy(epoch, spare, 10);
     }
 
@@ -1783,6 +1794,7 @@ static const ngx_str_t  ngx_http_cache_purge_degraded_reasons[] = {
     ngx_string("snapshot-io"),
     ngx_string("no-entropy"),
     ngx_string("watchdog"),
+    ngx_string("parent-directory"),
     ngx_string("unknown")
 };
 
@@ -1925,6 +1937,33 @@ ngx_http_cache_purge_generation_boot_namespace(
             ns, NGX_CACHE_PURGE_DEGRADED_SAME_UID, probe);
     }
 
+    if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK) {
+        /*
+         * The lineage record lives in the parent directory; when the
+         * parent is not master-private, warm restarts are unavailable and
+         * persistence commits cannot be trusted.  Run non-persistent with
+         * an explicit reason instead of pretending the run is healthy.
+         */
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\": the parent "
+                      "directory of the state path must be owned by the "
+                      "user running the nginx master (uid %ui) and not be "
+                      "writable by its group or others; running "
+                      "non-persistent for this run, warm restarts and "
+                      "persistence commits are skipped, fix the parent "
+                      "directory and restart nginx to re-enable them",
+                      &ns->name, (ngx_uint_t) geteuid());
+        ngx_http_cache_purge_generation_reset(state);
+        state->baseline = state->serial = 1;
+        state->full = 0;
+        ngx_memcpy(state->epoch, probe, 10);
+        ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+        ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY;
+        state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+        state->degraded_reason = NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY;
+        return NGX_OK;
+    }
+
     if (ngx_http_cache_purge_state_dir_prepare(ns) != NGX_OK) {
         return ngx_http_cache_purge_namespace_degraded_boot(
             ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
@@ -1966,6 +2005,11 @@ ngx_http_cache_purge_generation_boot_namespace(
         state->full = 0;
 
         rc = ngx_http_cache_purge_generation_new_epoch(ns, probe, spare);
+        if (rc == NGX_ABORT) {
+            ngx_http_cache_purge_state_unlock(ns);
+            return ngx_http_cache_purge_namespace_disable_cache(
+                ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
+        }
         if (rc != NGX_OK) {
             return ngx_http_cache_purge_namespace_boot_fail(
                 ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
@@ -2011,6 +2055,11 @@ ngx_http_cache_purge_generation_boot_namespace(
             state->full = 0;
 
             rc = ngx_http_cache_purge_generation_new_epoch(ns, probe, spare);
+            if (rc == NGX_ABORT) {
+                ngx_http_cache_purge_state_unlock(ns);
+                return ngx_http_cache_purge_namespace_disable_cache(
+                    ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
+            }
             if (rc != NGX_OK) {
                 return ngx_http_cache_purge_namespace_boot_fail(
                     ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
@@ -2037,6 +2086,11 @@ ngx_http_cache_purge_generation_boot_namespace(
 
                 rc = ngx_http_cache_purge_generation_new_epoch(ns,
                                                                probe, spare);
+                if (rc == NGX_ABORT) {
+                    ngx_http_cache_purge_state_unlock(ns);
+                    return ngx_http_cache_purge_namespace_disable_cache(
+                        ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
+                }
                 if (rc != NGX_OK) {
                     return ngx_http_cache_purge_namespace_boot_fail(
                         ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
@@ -2180,8 +2234,17 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
                      * committed.  Without it the next start cold-boots.
                      */
                     if (ngx_http_cache_purge_state_parent_trusted(namespaces[i])
-                        == NGX_OK
-                        && ngx_http_cache_purge_lineage_publish(
+                        != NGX_OK)
+                    {
+                        ngx_log_error(NGX_LOG_ERR, namespaces[i]->zone->shm.log,
+                                      0,
+                                      "ngx_cache_purge: cannot commit the "
+                                      "trusted lineage record of namespace "
+                                      "\"%V\": the parent directory is not "
+                                      "master-private; the next start will "
+                                      "refuse to restore its snapshot",
+                                      &namespaces[i]->name);
+                    } else if (ngx_http_cache_purge_lineage_publish(
                                namespaces[i], namespaces[i]->shared->epoch,
                                namespaces[i]->shared->serial,
                                namespaces[i]->shared->baseline)
@@ -2255,8 +2318,16 @@ ngx_http_cache_purge_generation_persist_early(ngx_cycle_t *cycle)
             } else {
 #if !(NGX_WIN32)
                 if (ngx_http_cache_purge_state_parent_trusted(namespaces[i])
-                    == NGX_OK
-                    && ngx_http_cache_purge_lineage_publish(
+                    != NGX_OK)
+                {
+                    ngx_log_error(NGX_LOG_ERR, namespaces[i]->zone->shm.log, 0,
+                                  "ngx_cache_purge: cannot commit the trusted "
+                                  "lineage record of namespace \"%V\" during "
+                                  "the early snapshot: the parent directory "
+                                  "is not master-private",
+                                  &namespaces[i]->name);
+                    result = NGX_ERROR;
+                } else if (ngx_http_cache_purge_lineage_publish(
                            namespaces[i], namespaces[i]->shared->epoch,
                            namespaces[i]->shared->serial,
                            namespaces[i]->shared->baseline)
@@ -2416,6 +2487,17 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
     ns->state_path->name = *state_path;
     if (ngx_conf_full_name(cf->cycle, &ns->state_path->name, 0) != NGX_OK) {
         return NULL;
+    }
+    /*
+     * Canonical form has no trailing separator: the trusted lineage
+     * record is a sibling of the directory, and the parent trust checks
+     * and fsyncs must bind to its real parent.  A trailing slash would
+     * put the record inside the directory instead.
+     */
+    while (ns->state_path->name.len > 1
+           && ns->state_path->name.data[ns->state_path->name.len - 1] == '/')
+    {
+        ns->state_path->name.len--;
     }
 
 #if (NGX_WIN32)
@@ -2838,25 +2920,29 @@ void
 ngx_http_cache_purge_namespace_demote(ngx_http_cache_purge_namespace_t *ns,
     ngx_uint_t reason)
 {
-    if (ns->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+    if (ns->persistence == NGX_CACHE_PURGE_PERSISTENCE_DISABLED) {
         return;
     }
+#if !(NGX_WIN32)
+    /*
+     * The run continues with in-memory invalidations that the shutdown
+     * will not persist.  Automatic restore must be revoked: when the
+     * lineage record cannot be poisoned, degraded caching would leave the
+     * old snapshot restorable, so the cache is disabled instead.
+     */
+    if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
+        || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
+    {
+        (void) ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+        return;
+    }
+#endif
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
     ns->degraded_reason = reason;
     if (ns->shared != NULL) {
         ns->shared->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
         ns->shared->degraded_reason = reason;
     }
-#if !(NGX_WIN32)
-    /*
-     * The run continues with in-memory invalidations that the shutdown
-     * will not persist; revoke automatic restore the same way a degraded
-     * boot does.
-     */
-    if (ngx_http_cache_purge_state_parent_trusted(ns) == NGX_OK) {
-        (void) ngx_http_cache_purge_lineage_poison(ns);
-    }
-#endif
 }
 
 
