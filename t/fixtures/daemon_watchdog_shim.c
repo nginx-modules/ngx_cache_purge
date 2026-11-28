@@ -37,6 +37,8 @@ typedef struct {
     ngx_http_cache_purge_traffic_class_conf_t *classes;
 } ngx_http_cache_purge_main_conf_t;
 
+typedef struct ngx_http_cache_purge_namespace_s ngx_http_cache_purge_namespace_t;
+
 typedef struct {
     void *conf_ctx;
     void *log;
@@ -125,7 +127,7 @@ ngx_http_cache_purge_namespace_demote(void *ns, ngx_uint_t reason)
     (void) reason;
 }
 
-static void
+static void __attribute__((unused))
 ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
 {
     (void) cycle;
