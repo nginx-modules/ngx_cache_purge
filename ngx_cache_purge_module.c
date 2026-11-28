@@ -56,12 +56,14 @@ ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
 static ngx_int_t
 ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf,
     ngx_array_t **slot);
 static ngx_int_t
 ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
     ngx_http_cache_purge_loc_conf_t *conf);
+# endif
 static ngx_int_t
 ngx_http_cache_purge_variables(ngx_conf_t *cf);
 static char *
@@ -605,6 +607,7 @@ ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
 }
 
 
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
 static ngx_int_t
 ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf, ngx_array_t **slot)
 {
@@ -742,6 +745,7 @@ ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
 
     return NGX_OK;
 }
+# endif /* NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI */
 
 
 static ngx_int_t
@@ -2514,9 +2518,11 @@ register_pool:
         return NGX_CONF_ERROR;
     }
 # endif
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
     if (ngx_http_cache_purge_inject_cache_bypass(cf, conf) != NGX_OK) {
         return NGX_CONF_ERROR;
     }
+# endif
     return NGX_CONF_OK;
 }
 
