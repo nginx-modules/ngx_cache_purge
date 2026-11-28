@@ -120,11 +120,24 @@ ngx_http_cache_purge_persistence_active(ngx_array_t *namespaces)
     return 1;
 }
 
-static void
+static ngx_uint_t demote_calls;
+static ngx_uint_t demote_reason;
+static ngx_uint_t fail_watchdog_start;
+
+static void __attribute__((unused))
 ngx_http_cache_purge_namespace_demote(void *ns, ngx_uint_t reason)
 {
     (void) ns;
-    (void) reason;
+    demote_calls++;
+    demote_reason = reason;
+}
+
+static void
+ngx_http_cache_purge_demote_all(ngx_cycle_t *cycle, ngx_uint_t reason)
+{
+    (void) cycle;
+    demote_calls++;
+    demote_reason = reason;
 }
 
 static void __attribute__((unused))
@@ -139,6 +152,10 @@ static ngx_int_t
 ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
 {
     (void) cycle;
+    if (fail_watchdog_start) {
+        fail_watchdog_start = 0;
+        return NGX_ERROR;
+    }
     if (ngx_cache_purge_shutdown_started) {
         return NGX_OK;
     }

@@ -15,8 +15,13 @@ our $HttpConfig = qq{
         server 127.0.0.1:$port;
     }
 };
+# The trusted lineage record lives next to the state directory, so its
+# parent must be master-private; keep both under a dedicated directory
+# instead of the (possibly world-writable or foreign-owned) suite root.
+use File::Path qw(make_path);
+make_path("$pwd/p4-state");
 our $RefreshHttpConfig = $HttpConfig
-    . "cache_purge_namespace refresh_if 1m $pwd/refresh-if-state;";
+    . "cache_purge_namespace refresh_if 1m $pwd/p4-state/refresh-if;";
 
 $ENV{TEST_NGINX_SERVROOT} = server_root();
 no_long_string();

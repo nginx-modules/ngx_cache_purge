@@ -55,6 +55,18 @@ main(void)
     assert(ngx_cache_purge_shutdown_started == 1);
     assert(ngx_cache_purge_atfork_restart == 0);
 
+    /* A restart that cannot bring the watchdog back demotes every
+     * namespace explicitly instead of only logging. */
+    demote_calls = 0;
+    demote_reason = 0;
+    fail_watchdog_start = 1;
+    ngx_cache_purge_atfork_restart = 1;
+    ngx_http_cache_purge_atfork_parent();
+    assert(demote_calls == 1);
+    assert(demote_reason == NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
+    assert(ngx_cache_purge_atfork_restart == 0);
+    assert(watchdog_calls == 2);
+
     lock_events[0] = '\0';
     ngx_cache_purge_shutdown_started = 1;
     ngx_cache_purge_shutdown_stop = 1;

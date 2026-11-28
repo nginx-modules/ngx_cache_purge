@@ -271,6 +271,33 @@ static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle
 static void ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle);
 
 
+/*
+ * Early shutdown snapshots are unavailable: every namespace demotes to
+ * non-persistent for this run and keeps serving.  Boot already left the
+ * on-disk state consistent; the trusted lineage record is poisoned, so the
+ * next start rotates instead of restoring snapshots this run could not
+ * persist.
+ */
+static void
+ngx_http_cache_purge_demote_all(ngx_cycle_t *cycle, ngx_uint_t reason)
+{
+    ngx_http_cache_purge_main_conf_t   *cmcf;
+    ngx_http_cache_purge_namespace_t  **namespaces;
+    ngx_uint_t                          i;
+
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                               ngx_http_cache_purge_module);
+    if (cmcf == NULL) {
+        return;
+    }
+
+    namespaces = cmcf->namespaces.elts;
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        ngx_http_cache_purge_namespace_demote(namespaces[i], reason);
+    }
+}
+
+
 static void
 ngx_http_cache_purge_atfork_prepare(void)
 {
@@ -295,9 +322,13 @@ ngx_http_cache_purge_atfork_parent(void)
         if (ngx_http_cache_purge_shutdown_watchdog_start(
                 ngx_cache_purge_shutdown_cycle) != NGX_OK)
         {
-            ngx_log_error(NGX_LOG_ALERT, ngx_cache_purge_shutdown_cycle->log, 0,
+            ngx_log_error(NGX_LOG_ALERT, ngx_cache_purge_shutdown_cycle->log,
+                          0,
                           "ngx_cache_purge: cannot restart the shutdown "
-                          "watchdog after fork");
+                          "watchdog after fork; every namespace is degraded "
+                          "to non-persistent for this run");
+            ngx_http_cache_purge_demote_all(ngx_cache_purge_shutdown_cycle,
+                                            NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
         }
     }
 }
@@ -524,21 +555,15 @@ ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
              * Early shutdown snapshots are unavailable.  Degrade every
              * namespace to non-persistent for this run and keep serving:
              * boot already left the on-disk state consistent, the exit
-             * snapshot is skipped, and the dirty marker makes the next
-             * boot rotate the epoch.
+             * snapshot is skipped, and the poisoned trusted lineage
+             * record makes the next boot rotate the epoch.
              */
-            ngx_http_cache_purge_namespace_t  **namespaces;
-            ngx_uint_t                          i;
-
             ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
                           "ngx_cache_purge: the shutdown watchdog is "
                           "unavailable; every namespace is degraded to "
                           "non-persistent for this run");
-            namespaces = cmcf->namespaces.elts;
-            for (i = 0; i < cmcf->namespaces.nelts; i++) {
-                ngx_http_cache_purge_namespace_demote(
-                    namespaces[i], NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
-            }
+            ngx_http_cache_purge_demote_all(cycle,
+                                            NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
         }
     }
 #endif

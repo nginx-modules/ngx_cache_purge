@@ -388,6 +388,13 @@ sub generation_state_path {
     return "$s->{root}/purge-state/" . namespace_token($name) . '.state';
 }
 
+# The trusted-side lineage record lives OUTSIDE the state directory: anyone
+# who made the directory untrusted cannot roll it back.
+sub lineage_path {
+    my ($s) = @_;
+    return "$s->{root}/purge-state.p4-lineage";
+}
+
 sub running_marker_path {
     my ($s, $name) = @_;
     return "$s->{root}/purge-state/" . namespace_token($name) . '.running';
@@ -602,6 +609,7 @@ sub start_server {
         open STDOUT, '>', "$s->{root}/process.log" or die $!;
         open STDERR, '>&', \*STDOUT or die $!;
         local $ENV{LD_PRELOAD} = $s->{ld_preload} if $s->{ld_preload};
+        local $ENV{$_} = $s->{env}{$_} for keys %{ $s->{env} || {} };
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
     }
@@ -2906,8 +2914,10 @@ subtest 'a state directory writable by others runs non-persistent' => sub {
     my $view = namespace_view($s, 'objects');
     is($view->{persistence}, 'degraded', 'the namespace runs degraded');
     is($view->{degraded_reason}, 'state-directory', 'the directory is the reason');
-    ok(-e running_marker_path($s),
-       'the degraded boot dirties the namespace for the next start');
+    ok(-f lineage_path($s),
+       'the degraded boot poisons the trusted lineage record');
+    ok(!-e running_marker_path($s),
+       'the degraded boot writes nothing into the untrusted directory');
     ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
     ok(!-e generation_state_path($s), 'no snapshot is written');
     warm($s);
@@ -2926,8 +2936,7 @@ subtest 'a state directory writable by others runs non-persistent' => sub {
        'invalidation keeps working across the reload');
 
     stop_server($s);
-    ok(-e running_marker_path($s),
-       'the degraded shutdown leaves the dirty marker behind');
+    ok(-f lineage_path($s), 'the degraded shutdown keeps the lineage poisoned');
     ok(!-e generation_state_path($s), 'shutdown writes no snapshot');
     is_deeply([epoch_files($s)], [], 'shutdown writes no epoch marker');
 };
@@ -2965,8 +2974,8 @@ subtest 'state directory mode checks group and other writes independently' => su
              "a directory writable by $label is demoted");
         is(namespace_view($s, 'objects')->{persistence}, 'degraded',
            "a directory writable by $label runs non-persistent");
-        ok(-e running_marker_path($s),
-           "a directory writable by $label is dirtied for the next start");
+        ok(-f lineage_path($s),
+           "a directory writable by $label poisons the trusted lineage record");
         is(request($s, '/cache/warm')->{status}, 200,
            "a directory writable by $label keeps serving");
         stop_server($s);
@@ -3015,8 +3024,8 @@ subtest 'state directory ownership is enforced' => sub {
          'a foreign-owned directory is demoted');
     is(namespace_view($s, 'objects')->{persistence}, 'degraded',
        'the foreign-owned directory runs non-persistent');
-    ok(-e running_marker_path($s),
-       'the degraded boot still dirties the writable directory');
+    ok(-f lineage_path($s),
+       'the degraded boot poisons the trusted lineage record');
     stop_server($s);
 };
 
@@ -3041,6 +3050,8 @@ subtest 'a FIFO at the namespace lock name is rejected without blocking' => sub 
              'the non-regular lock demotes the namespace');
         is(namespace_view($s, 'objects')->{persistence}, 'degraded',
            'the FIFO lock runs the namespace non-persistent');
+        ok(-f lineage_path($s),
+           'the degraded boot poisons the trusted lineage record');
         ok(-p "$dir/.lock",
            'the lock FIFO remains a FIFO after the degraded startup');
         stop_server($s);
@@ -3103,8 +3114,10 @@ subtest 'same-UID master and workers run non-persistent' => sub {
     is($view->{persistence}, 'degraded', 'the namespace runs degraded');
     is($view->{degraded_reason}, 'same-uid', 'same-UID is the reason');
     ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
-    ok(-e running_marker_path($s),
-       'the degraded boot dirties the namespace for the next start');
+    ok(-f lineage_path($s),
+       'the degraded boot poisons the trusted lineage record');
+    ok(!-e running_marker_path($s),
+       'the degraded boot leaves no marker in the untrusted directory');
     ok(!-e generation_state_path($s), 'no snapshot is written');
     warm($s);
     is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
@@ -3122,8 +3135,7 @@ subtest 'same-UID master and workers run non-persistent' => sub {
        'invalidation keeps working across the reload');
 
     stop_server($s);
-    ok(-e running_marker_path($s),
-       'the degraded shutdown leaves the dirty marker behind');
+    ok(-f lineage_path($s), 'the degraded shutdown keeps the lineage poisoned');
     ok(!-e generation_state_path($s), 'shutdown persists no snapshot');
 
     my $again = start_server('same-uid', %options);
@@ -3147,6 +3159,7 @@ subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
     ok(-e running_marker_path($s), 'the trusted boot creates the dirty marker');
     stop_server($s);
     ok(-e generation_state_path($s), 'the trusted run committed a snapshot');
+    ok(-f lineage_path($s), 'the trusted shutdown commits the lineage record');
     ok(!-e running_marker_path($s),
        'the trusted shutdown claims the snapshot clean');
 
@@ -3157,11 +3170,13 @@ subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
     isnt($view->{epoch}, $epoch, 'the persisted epoch is not reused');
     is(request($u, '/cache/warm', 'PURGE')->{status}, 200,
        'new invalidation activity happens during the degraded run');
-    ok(-e running_marker_path($u),
-       'the degraded boot re-dirties the namespace');
+    ok(-f lineage_path($u),
+       'the degraded boot poisons the trusted lineage record');
+    ok(!-e running_marker_path($u),
+       'the degraded boot writes nothing into the state directory');
     stop_server($u);
-    ok(-e running_marker_path($u),
-       'the degraded shutdown leaves the dirty marker behind');
+    ok(-f lineage_path($u),
+       'the degraded shutdown keeps the lineage poisoned');
     ok(-e generation_state_path($u),
        'the degraded run never rewrites the snapshot');
 
@@ -3173,7 +3188,91 @@ subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
          'the trusted restart rotates instead of restoring the stale snapshot');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the cached object of the old epoch is not resurrected');
+    like(read_file("$t->{root}/error.log"),
+         qr/\[warn\].*refusing to restore the persisted state.*no untrusted run happened/s,
+         'the trusted restart names the lineage refusal');
     stop_server($t);
+};
+
+# Adversarial: whoever made the directory untrusted can delete or replace
+# anything INSIDE it.  Restoration must not depend on in-directory
+# evidence: the trusted lineage record outside the directory decides, and
+# it stays poisoned.
+subtest 'a degraded run stays unrecoverable when the marker is deleted or replaced' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    for my $attack ([qw(delete)], [qw(replace)]) {
+        my ($kind) = @$attack;
+        my %trusted = (workers => 1, strict => 1, throttle => '60s');
+        my $s = start_server("uid-attack-$kind", %trusted);
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        stop_server($s);
+
+        my $u = start_server("uid-attack-$kind", %trusted, worker_user => 'root',
+                             expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+        is(namespace_view($u, 'objects')->{persistence}, 'degraded',
+           "$kind: the degraded run serves");
+        is(request($u, '/cache/warm', 'PURGE')->{status}, 200,
+           "$kind: the degraded run records an invalidation");
+        stop_server($u);
+        ok(-f lineage_path($u), "$kind: the lineage record is poisoned");
+
+        # The attacker erases or forges the in-directory evidence.
+        if ($kind eq 'delete') {
+            unlink running_marker_path($u);
+            ok(!-e running_marker_path($u), "$kind: the marker is gone");
+        } else {
+            write_file(running_marker_path($u), 'planted clean claim');
+            ok(-e running_marker_path($u), "$kind: the marker is replaced");
+        }
+
+        my $t = start_server("uid-attack-$kind", %trusted,
+                             expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+        my $back = namespace_view($t, 'objects');
+        isnt($back->{epoch}, $epoch,
+             "$kind: the old epoch is not reused");
+        is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+             "$kind: the old cached object never becomes a HIT");
+        stop_server($t);
+    }
+};
+
+# Operator recovery: deleting the state (or pointing the directive at a new
+# path) is the explicit reset boundary.  After it, warm restarts work again.
+subtest 'operator state reset re-enables warm restarts' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('uid-reset', %trusted);
+    warm($s);
+    stop_server($s);
+
+    my $u = start_server('uid-reset', %trusted, worker_user => 'root',
+                         expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 200,
+       'the degraded run records an invalidation');
+    stop_server($u);
+
+    # The operator resets the state directory and the lineage record.
+    unlink glob("$u->{root}/purge-state/*");
+    unlink "$u->{root}/purge-state/.lock", lineage_path($u);
+
+    my $t = start_server('uid-reset', %trusted,
+                         expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the reset run starts cold');
+    warm($t);
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+    stop_server($t);
+
+    my $w = start_server('uid-reset', %trusted,
+                         expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    is(namespace_view($w, 'objects')->{epoch}, $epoch,
+       'a rebuilt lineage record restores warm restarts');
+    is(request($w, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the cached object survives the restart again');
+    stop_server($w);
 };
 
 # getrandom(2) fails hard: the master cannot mint a safe new epoch, so the
@@ -3250,6 +3349,82 @@ C
     stop_server($s);
     ok(!-d "$s->{root}/purge-state",
        'shutdown writes no snapshot, marker, epoch or lock');
+};
+
+# The OS CSPRNG can fail after the very first draw.  Every epoch candidate
+# must be prepared before anything touches the state directory, so a
+# transient failure disables the run without leaving a single artifact.
+subtest 'entropy failing after the first draw disables the trusted boot before any state write' => sub {
+    my $preload = "$base/entropy-transient.so";
+    my $source = "$base/entropy-transient.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/types.h>
+static ssize_t (*real_fn)(void *, size_t, unsigned int);
+static long allowed = -1;
+static long seen;
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
+{
+    /* The module draws epochs as 8-byte buffers; other sizes (glibc
+     * internals) keep working so the failure is precisely targeted. */
+    if (buflen == 8) {
+        if (allowed < 0) {
+            const char *e = getenv("GETRANDOM_FAIL_AFTER");
+            allowed = e ? strtol(e, NULL, 10) : 1;
+            if (allowed < 0) { allowed = 0; }
+        }
+        if (++seen > allowed) { errno = EPERM; return -1; }
+    }
+    if (real_fn == NULL) { real_fn = dlsym(RTLD_NEXT, "getrandom"); }
+    return real_fn(buf, buflen, flags);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $preload, '-ldl') == 0
+        or die 'cannot compile the transient entropy preload';
+
+    my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
+
+    my $s = start_server('entropy-transient', workers => 1, strict => 1,
+                         throttle => '60s', %env,
+                         expected_severe => [
+                             qr/\[alert\].*cannot obtain random bytes/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'disabled', 'the trusted boot ends disabled');
+    is($view->{degraded_reason}, 'no-entropy', 'the transient failure is the reason');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'service continues with the cache disabled');
+    ok(!-d "$s->{root}/purge-state",
+       'the state directory is never created');
+    ok(!-e lineage_path($s), 'the lineage record is never created');
+    stop_server($s);
+};
+
+subtest 'entropy failing after the first draw disables the same-UID boot before any state write' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+    my $preload = "$base/entropy-transient.so";
+    my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
+    my $u = start_server('entropy-transient-uid', workers => 1, strict => 1,
+                         throttle => '60s', %env, worker_user => 'root',
+                         ld_preload => $preload,
+                         env => { GETRANDOM_FAIL_AFTER => 1 },
+                         expected_severe => [
+                             qr/\[alert\].*cannot obtain random bytes/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    my $uid_view = namespace_view($u, 'objects');
+    is($uid_view->{persistence}, 'disabled',
+       'the same-UID boot ends disabled when the spare draw fails');
+    is($uid_view->{degraded_reason}, 'no-entropy', 'the reason survives the same-UID path');
+    ok(!-d "$u->{root}/purge-state",
+       'no directory appears on the same-UID path either');
+    ok(!-e lineage_path($u), 'no lineage record appears either');
+    stop_server($u);
 };
 
 # Degraded and disabled entries carry persistence fields; near the 8 KiB
