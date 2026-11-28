@@ -2620,23 +2620,35 @@ subtest 'namespace rule-table exhaustion returns 507 and explicit refresh error'
     stop_server($restarted);
 };
 
-subtest 'startup rejects a persisted snapshot that does not fit its zone' => sub {
+subtest 'an oversized persisted snapshot keeps serving with everything invalidated' => sub {
     my $s = start_server('state-too-large', workers => 1, strict => 1,
                          throttle => '60s');
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
     my $long = '/cache/' . ('r' x 2048);
     is(request($s, $long, 'PURGE')->{status}, 200,
        'the large rule fits the initial namespace');
     stop_server($s);
     ok(-e generation_state_path($s), 'the large rule was persisted');
 
-    my $failed = start_server('state-too-large', workers => 1, strict => 1,
-                              namespace_size => ($^O eq 'darwin' ? '128k' : '64k'), throttle => '60s',
-                              expect_failure => 1);
-    like(read_file("$failed->{root}/error.log"),
-         qr/\[emerg\].*namespace "objects" persisted rules do not fit its \d+ byte shared zone; increase cache_purge_namespace and restart nginx/,
-         'startup fails with an explicit size diagnostic');
-    ok(-e generation_state_path($failed), 'the unreadable snapshot is kept');
-    ok(!-e running_marker_path($failed), 'the failed boot leaves no dirty marker');
+    my $again = start_server('state-too-large', workers => 1, strict => 1,
+                             namespace_size => ($^O eq 'darwin' ? '128k' : '64k'),
+                             throttle => '60s',
+                             expected_severe => [
+                                 qr/\[alert\].*persisted rules do not fit/]);
+    like(read_file("$again->{root}/error.log"),
+         qr/\[alert\].*namespace "objects" persisted rules do not fit its \d+ byte shared zone.*all cache entries were invalidated and the epoch rotated/,
+         'startup keeps serving with an explicit size diagnostic');
+    my $view = namespace_view($again, 'objects');
+    ok(!exists $view->{persistence}, 'persistence stays active');
+    isnt($view->{epoch}, $epoch, 'the epoch rotated instead of reusing the failed one');
+    is($view->{baseline}, $view->{serial},
+       'the rule set was reset, which invalidates every entry');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the cached entry was invalidated instead of being restored');
+    ok(-e generation_state_path($again), 'the previous snapshot is kept');
+    ok(-e running_marker_path($again), 'the boot creates its dirty marker');
+    stop_server($again);
 };
 
 # The dirty marker is created at boot, so a killed master always leaves one
@@ -2851,7 +2863,7 @@ subtest 'a FIFO at the snapshot name does not block startup' => sub {
 
 # The lock is created in a directory that other users may be able to reach, so
 # a link at its name must not redirect the open or the lock.
-subtest 'a symbolic link at the lock name refuses startup' => sub {
+subtest 'a symbolic link at the lock name runs non-persistent' => sub {
     my $dir = "$base/state-lock/purge-state";
     make_path($dir);
     chmod 0700, $dir or die "cannot restrict the state directory: $!";
@@ -2859,29 +2871,49 @@ subtest 'a symbolic link at the lock name refuses startup' => sub {
     symlink "$base/state-lock/victim", "$dir/.lock"
         or die "cannot link the lock: $!";
 
-    my $failed = start_server('state-lock', workers => 1, strict => 1,
-                              throttle => '60s', expect_failure => 1);
-    like(read_file("$failed->{root}/error.log"),
-         qr/\[emerg\].*cannot open namespace lock/,
-         'startup refuses to lock through a link');
+    my $s = start_server('state-lock', workers => 1, strict => 1,
+                         throttle => '60s');
+    like(read_file("$s->{root}/error.log"),
+         qr/\[warn\].*cannot open namespace lock/,
+         'startup warns about the link at the lock name');
+    is(namespace_view($s, 'objects')->{persistence}, 'degraded',
+       'the linked lock runs the namespace non-persistent');
+    is(request($s, '/cache/warm')->{status}, 200,
+       'the namespace keeps serving');
+    stop_server($s);
     is(read_file("$base/state-lock/victim"), 'keep',
        'the link target is untouched');
 };
 
 # The master persists and trusts this directory, so it must not be writable by
-# anyone else and nginx must not hand it to the worker user.
-subtest 'a state directory writable by others is refused' => sub {
+# anyone else and nginx must not hand it to the worker user.  A violation
+# demotes the namespace to non-persistent with a visible warning instead of
+# stopping nginx.
+subtest 'a state directory writable by others runs non-persistent' => sub {
     my $dir = "$base/state-open/purge-state";
     make_path($dir);
     chmod 0777, $dir or die "cannot open the state directory: $!";
 
-    my $failed = start_server('state-open', workers => 1, strict => 1,
-                              throttle => '60s', expect_failure => 1);
-    like(read_file("$failed->{root}/error.log"),
-         qr/\[emerg\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
+    my $s = start_server('state-open', workers => 1, strict => 1,
+                         throttle => '60s');
+    like(read_file("$s->{root}/error.log"),
+         qr/\[warn\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
          'startup names the unsafe state directory');
-    ok(!-e running_marker_path($failed),
-       'nothing is written into the refused directory');
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'degraded', 'the namespace runs degraded');
+    is($view->{degraded_reason}, 'state-directory', 'the directory is the reason');
+    ok(!-e running_marker_path($s),
+       'nothing is written into the untrusted directory');
+    ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
+    warm($s);
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'caching keeps working in memory');
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'invalidation keeps working in memory');
+    stop_server($s);
+    ok(!-e running_marker_path($s), 'shutdown writes no running marker');
+    ok(!-e generation_state_path($s), 'shutdown writes no snapshot');
+    is_deeply([epoch_files($s)], [], 'shutdown writes no epoch marker');
 };
 
 subtest 'state files and epoch markers are owner-only' => sub {
@@ -2910,13 +2942,18 @@ subtest 'state directory mode checks group and other writes independently' => su
         make_path($dir);
         chmod $mode, $dir or die "cannot set state directory mode: $!";
 
-        my $failed = start_server($name, workers => 1, strict => 1,
-                                  throttle => '60s', expect_failure => 1);
-        like(read_file("$failed->{root}/error.log"),
-             qr/\[emerg\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
-             "a directory writable by $label is rejected");
-        ok(!-e running_marker_path($failed),
+        my $s = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+        like(read_file("$s->{root}/error.log"),
+             qr/\[warn\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
+             "a directory writable by $label is demoted");
+        is(namespace_view($s, 'objects')->{persistence}, 'degraded',
+           "a directory writable by $label runs non-persistent");
+        ok(!-e running_marker_path($s),
            "a directory writable by $label receives no running marker");
+        is(request($s, '/cache/warm')->{status}, 200,
+           "a directory writable by $label keeps serving");
+        stop_server($s);
     }
 
     my $name = 'state-mode-readable';
@@ -2955,13 +2992,16 @@ subtest 'state directory ownership is enforced' => sub {
     chown $uid, $gid, $dir
         or die "cannot transfer state directory ownership: $!";
 
-    my $failed = start_server($name, workers => 1, strict => 1,
-                              throttle => '60s', expect_failure => 1);
-    like(read_file("$failed->{root}/error.log"),
-         qr/\[emerg\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
-         'a foreign-owned directory is rejected');
-    ok(!-e running_marker_path($failed),
-       'the rejected foreign-owned directory is not modified');
+    my $s = start_server($name, workers => 1, strict => 1,
+                         throttle => '60s');
+    like(read_file("$s->{root}/error.log"),
+         qr/\[warn\].*state directory ".*purge-state" of namespace "objects" must be owned by the user running the nginx master/,
+         'a foreign-owned directory is demoted');
+    is(namespace_view($s, 'objects')->{persistence}, 'degraded',
+       'the foreign-owned directory runs non-persistent');
+    ok(!-e running_marker_path($s),
+       'the foreign-owned directory is not modified');
+    stop_server($s);
 };
 
 subtest 'a FIFO at the namespace lock name is rejected without blocking' => sub {
@@ -2975,17 +3015,19 @@ subtest 'a FIFO at the namespace lock name is rejected without blocking' => sub 
             or die "cannot create lock fifo: $!";
 
         my $started = time;
-        my %options = (workers => 1, strict => 1, throttle => '60s',
-                       expect_failure => 1);
-        my $failed = start_server($name, %options);
+        my %options = (workers => 1, strict => 1, throttle => '60s');
+        my $s = start_server($name, %options);
 
         cmp_ok(time - $started, '<', 5,
-               'a FIFO lock is rejected without waiting for a peer');
-        like(read_file("$failed->{root}/error.log"),
-             qr/\[emerg\].*(?:cannot open namespace lock|namespace lock .* is not a regular file)/,
-             'the non-regular lock is rejected');
+               'a FIFO lock is bypassed without waiting for a peer');
+        like(read_file("$s->{root}/error.log"),
+             qr/\[warn\].*(?:cannot open namespace lock|namespace lock .* is not a regular file)/,
+             'the non-regular lock demotes the namespace');
+        is(namespace_view($s, 'objects')->{persistence}, 'degraded',
+           'the FIFO lock runs the namespace non-persistent');
         ok(-p "$dir/.lock",
-           'the lock FIFO remains a FIFO after the failed startup');
+           'the lock FIFO remains a FIFO after the degraded startup');
+        stop_server($s);
     }
 };
 
@@ -3027,6 +3069,68 @@ subtest 'invalid persisted snapshots rotate the namespace epoch' => sub {
         stop_server($again);
     }
 };
+# When the master and its workers share one UID, no owner/mode check can
+# tell who wrote a state file; the namespace must never restore or persist
+# snapshots, it runs with an in-memory epoch instead.  Service continuity
+# comes first: caching and invalidation keep working, only durability is lost.
+subtest 'same-UID master and workers run non-persistent' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %options = (workers => 1, strict => 1, throttle => '60s',
+                   worker_user => 'root',
+                   expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    my $s = start_server('same-uid', %options);
+    like(read_file("$s->{root}/error.log"),
+         qr/\[alert\].*master and worker processes run as the same user \(uid 0\)/,
+         'startup reports the lost trust boundary');
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'degraded', 'the namespace runs degraded');
+    is($view->{degraded_reason}, 'same-uid', 'same-UID is the reason');
+    ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
+    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
+       'the state directory stays untouched');
+    warm($s);
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'caching keeps working in memory');
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'invalidation keeps working in memory');
+    stop_server($s);
+    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
+       'shutdown persists nothing');
+
+    my $again = start_server('same-uid', %options);
+    isnt(namespace_view($again, 'objects')->{epoch}, $view->{epoch},
+         'a restart rotates the epoch instead of reusing it');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'cached entries of the previous run stay unreachable');
+    stop_server($again);
+};
+
+# A snapshot written by a trusted run must not be restored once the trust
+# boundary is gone: same-UID boot ignores the directory entirely.
+subtest 'same-UID boot never restores persisted state' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('uid-snapshot', %trusted);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the trusted run records an invalidation');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    ok(-e generation_state_path($s), 'the trusted run committed a snapshot');
+
+    my $u = start_server('uid-snapshot', %trusted, worker_user => 'root',
+                         expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    my $view = namespace_view($u, 'objects');
+    is($view->{persistence}, 'degraded', 'the same-UID run runs degraded');
+    isnt($view->{epoch}, $epoch, 'the persisted epoch is never reused');
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the invalidated entry stays unreachable');
+    ok(-e generation_state_path($u), 'the on-disk artifacts are left in place');
+    stop_server($u);
+};
+
 # getrandom(2) fails hard: the master cannot mint a safe new epoch, so the
 # namespace cache must be disabled for the run and every request must pass
 # through to the origin without reading or writing the cache.
