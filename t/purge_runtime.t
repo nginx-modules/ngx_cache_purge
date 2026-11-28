@@ -124,8 +124,9 @@ sub config {
     my $refresh_batch = $s->{refresh_batch}
         ? "cache_purge_refresh_batch $s->{refresh_batch};" : '';
     my $state_slash = $s->{state_trailing_slash} ? '/' : '';
+    my $state_dot = $s->{state_dot_path} ? '/.' : '';
     my $namespace = $s->{strict}
-        ? "cache_purge_namespace $namespace_name $namespace_size $s->{root}/purge-state$state_slash;\n"
+        ? "cache_purge_namespace $namespace_name $namespace_size $s->{root}/purge-state$state_dot$state_slash;\n"
           . "cache_purge_key $namespace_name $logical;" : '';
     # Unused extra namespaces with the longest allowed name (32 bytes). They only
     # exist to make the status "namespaces" list outgrow its reply buffer.
@@ -3486,8 +3487,12 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
         /* Both module candidates get the SAME value: no matter how many
          * matching draws glibc consumed first, primary and spare collide
          * with the same planted marker. */
-        const char *e = getenv("FIXED_EPOCH_1");
-        unsigned long long v = e ? strtoull(e, NULL, 10) : 4242424242ULL;
+        const char *e1 = getenv("FIXED_EPOCH_1");
+        const char *e2 = getenv("FIXED_EPOCH_2");
+        unsigned long long v = call == 0
+            ? (e1 ? strtoull(e1, NULL, 10) : 4242424242ULL)
+            : (e2 ? strtoull(e2, NULL, 10)
+                  : (e1 ? strtoull(e1, NULL, 10) : 4242424242ULL));
         unsigned char *p = (unsigned char *) buf;
         int i;
         v %= 10000000000ULL;
@@ -3697,32 +3702,59 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
 
 # An untrusted lineage parent must be visible: the run demotes with an
 # explicit reason, and commits are skipped loudly, not silently.
-subtest 'an untrusted lineage parent demotes the run with a visible reason' => sub {
+subtest 'an untrusted lineage parent disables the run with a visible reason' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my %base = (workers => 1, strict => 1, throttle => '60s');
     my $s = start_server('parent-bad', %base);
     warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the trusted run records an invalidation');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
     stop_server($s);
     my $snapshot = generation_state_path($s);
     my $bytes = read_file($snapshot);
 
+    # The lineage parent becomes writable: revocation is impossible, so
+    # the run must be disabled (never degraded caching with an unrevoked
+    # snapshot), it must refuse PURGE, and it must leave the dirty marker
+    # that keeps the old snapshot from coming back after a repair.
     chmod 0777, $s->{root} or die "cannot open the lineage parent: $!";
-    my $u = start_server('parent-bad', %base);
+    my $u = start_server('parent-bad', %base,
+                         expected_severe => [
+                             qr/\[warn\].*parent directory.*not be writable by its group or others/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
     like(read_file("$u->{root}/error.log"),
          qr/\[warn\].*parent directory.*not be writable by its group or others/s,
          'startup names the untrusted lineage parent');
     my $view = namespace_view($u, 'objects');
-    is($view->{persistence}, 'degraded', 'the run demotes');
+    is($view->{persistence}, 'disabled', 'the run is disabled');
     is($view->{degraded_reason}, 'parent-directory', 'the reason is visible');
-    warm($u);
-    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
-       'caching keeps working in memory');
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without caching');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while revocation is impossible');
+    ok(-e running_marker_path($u),
+       'the disabled boot dirties the namespace for the next start');
     stop_server($u);
     is(read_file($snapshot), $bytes,
        'no shutdown commit rewrote the previous snapshot');
     is(read_file(lineage_path($u)), read_file(lineage_path($s)),
        'no shutdown commit rewrote the previous lineage record');
+
+    # The operator repairs only the parent directory.
+    chmod 0755, $u->{root} or die "cannot repair the lineage parent: $!";
+    my $t = start_server('parent-bad', %base,
+                         expected_severe => [
+                             qr/\[warn\].*parent directory/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
+    isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
+         'the repaired start rotates instead of restoring');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the old snapshot cannot come back after a disabled window');
+    stop_server($t);
 
     # A parent that turns untrusted mid-run must not skip the final commit
     # silently either.
@@ -3732,6 +3764,181 @@ subtest 'an untrusted lineage parent demotes the run with a visible reason' => s
     like(read_file("$m->{root}/error.log"),
          qr/cannot commit the trusted lineage record.*parent directory/s,
          'shutdown reports the commit refusal');
+};
+
+# open/open64 failure preload: fails opens whose path contains the
+# configured substring, to inject I/O errors behind a specific marker.
+my $open_preload = "$base/open-fail.so";
+{
+    my $source = "$base/open-fail.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int fail_hit(const char *path)
+{
+    const char *hit = getenv("OPEN_FAIL_SUBSTR");
+    return hit && *hit && strstr(path, hit) != NULL;
+}
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (fail_hit(path)) { errno = EMFILE; return -1; }
+    if (real_open == NULL) { real_open = dlsym(RTLD_NEXT, "open"); }
+    return (flags & O_CREAT) ? real_open(path, flags, mode)
+                             : real_open(path, flags);
+}
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (fail_hit(path)) { errno = EMFILE; return -1; }
+    if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
+    return (flags & O_CREAT) ? real_open64(path, flags, mode)
+                             : real_open64(path, flags);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $open_preload, '-ldl') == 0
+        or die 'cannot compile the open failure preload';
+}
+
+# A primary collision followed by an ordinary I/O error on the spare is
+# still a candidate that can no longer be proven safe: the namespace must
+# be disabled, not degraded under the known-conflicting primary.
+subtest 'a spare I/O error after a primary collision disables the cache' => sub {
+    my %fixed = (ld_preload => $fixed_epoch_preload,
+                 env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
+    my $s = start_server('epoch-mixed', workers => 1, strict => 1,
+                         throttle => '60s', %fixed);
+    warm($s);
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the object warms under the fixed epoch');
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    write_file("$s->{root}/purge-state/1111111111", '');
+
+    my $again = start_server('epoch-mixed', workers => 1, strict => 1,
+                             throttle => '60s', %fixed,
+                             ld_preload => "$fixed_epoch_preload:$open_preload",
+                             env => { FIXED_EPOCH_1 => 1111111111,
+                                      FIXED_EPOCH_2 => 2222222222,
+                                      OPEN_FAIL_SUBSTR => 'purge-state/2222222222' },
+                             expected_severe => [
+                                 qr/\[alert\].*collide|candidate|epoch/,
+                                 qr/\[alert\].*cache is disabled and requests pass through/,
+                             ]);
+    my $view = namespace_view($again, 'objects');
+    is($view->{persistence}, 'disabled',
+       'the post-collision I/O error disables the cache');
+    is($view->{degraded_reason}, 'state-directory',
+       'the manipulated directory is the reason');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'nothing is served from a conflicting epoch');
+    is(request($again, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while the candidates are unproven');
+    stop_server($again);
+};
+
+# The lineage record binds the whole snapshot: replacing rule bodies and
+# recomputing the snapshot's own CRC must not make the forgery restorable.
+subtest 'a replaced snapshot body fails the lineage binding' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('body-replace', %trusted);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the trusted run purges the object');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    my $state = generation_state_path($s);
+
+    # A disabled window: no entropy, so the boot writes nothing at all.
+    my $dir = dirname($state);
+    chmod 0777, $dir or die "cannot open the state directory: $!";
+    my $u = start_server('body-replace', %trusted,
+                         ld_preload => "$base/entropy-fail.so",
+                         expected_severe => [
+                             qr/\[alert\].*cannot obtain random bytes/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    is(namespace_view($u, 'objects')->{persistence}, 'disabled',
+       'the no-entropy window runs disabled');
+    stop_server($u);
+
+    # The directory writer forges the rule body: the purged key gets its
+    # generation lowered back to 1, and the snapshot CRC is recomputed so
+    # the file is internally consistent again.
+    my $snapshot = read_file($state);
+    my $ns_len = unpack('N', substr($snapshot, 8, 4));
+    my $count = unpack('N', substr($snapshot, 12, 4));
+    my $off = 64 + $ns_len;
+    my $found = 0;
+    for (1 .. $count) {
+        my $len = unpack('n', substr($snapshot, $off + 1, 2));
+        my $gen = unpack('Q>', substr($snapshot, $off + 3, 8));
+        my $key = substr($snapshot, $off + 11, $len);
+        if ($key eq '/cache/warm' && $gen == 2) {
+            substr($snapshot, $off + 3, 8) = pack('Q>', 1);
+            $found = 1;
+        }
+        $off += 11 + $len;
+    }
+    ok($found, 'the fixture found the purged rule in the snapshot');
+    substr($snapshot, 56, 4) = pack('N', 0);
+    substr($snapshot, 56, 4) = pack('N', crc32($snapshot));
+    write_file($state, $snapshot);
+    chmod 0700, $dir or die "cannot repair the state directory: $!";
+
+    my $t = start_server('body-replace', %trusted,
+                         expected_severe => [
+                             qr/\[alert\].*cannot obtain random bytes/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
+         'the forged body is not restored');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object stays purged');
+    like(read_file("$t->{root}/error.log"),
+         qr/\[warn\].*refusing to restore the persisted state/s,
+         'the final trusted start names the lineage refusal');
+    stop_server($t);
+};
+
+# A state path must be free of "." and ".." components: they would put the
+# trusted lineage record back inside the untrusted directory.
+subtest 'dot path components in the state path are rejected' => sub {
+    my %options = (workers => 1, strict => 1, throttle => '60s',
+                   state_dot_path => 1, expect_failure => 1);
+    my $failed = start_server('state-dot', %options);
+    like(read_file("$failed->{root}/process.log"),
+         qr/\[emerg\].*must not contain "\." or "\.\." components/s,
+         'a trailing dot component is refused at configuration time');
+    ok(!-e "$failed->{root}/purge-state.p4-lineage",
+       'no lineage record is derived from a dot component');
 };
 
 done_testing();

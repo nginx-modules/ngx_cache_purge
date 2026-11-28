@@ -14,6 +14,8 @@
 #endif
 #endif
 
+#include <ngx_sha1.h>
+
 extern ngx_module_t ngx_http_cache_purge_module;
 
 typedef struct ngx_http_cache_purge_rule_s ngx_http_cache_purge_rule_t;
@@ -688,9 +690,19 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
  */
 #define NGX_CACHE_PURGE_LINEAGE_SUFFIX   ".p4-lineage"
 #define NGX_CACHE_PURGE_LINEAGE_MAGIC    0x50344c47u  /* "P4LG" */
-#define NGX_CACHE_PURGE_LINEAGE_VERSION  1
-/* magic u32 | version u32 | epoch 10 | serial u64 | baseline u64 | crc u32 */
-#define NGX_CACHE_PURGE_LINEAGE_SIZE     42
+#define NGX_CACHE_PURGE_LINEAGE_VERSION  2
+/*
+ * magic u32 | version u32 | epoch 10 | serial u64 | baseline u64
+ * | snapshot SHA-1 20 | record CRC32 u32
+ *
+ * The SHA-1 digest binds the WHOLE snapshot, not just its header: the
+ * snapshot's own CRC32 is recomputable by whoever can write the
+ * directory, so it cannot authenticate rule bodies.  The digest uses the
+ * nginx core SHA-1 (no new dependency); second-preimage resistance is
+ * what matters here and SHA-1 remains strong for it.
+ */
+#define NGX_CACHE_PURGE_LINEAGE_SIZE     58
+#define NGX_CACHE_PURGE_LINEAGE_DIGEST   (NGX_CACHE_PURGE_LINEAGE_SIZE - 24)
 
 static ngx_int_t
 ngx_http_cache_purge_lineage_path(ngx_http_cache_purge_namespace_t *ns,
@@ -753,6 +765,43 @@ ngx_http_cache_purge_state_parent_trusted(ngx_http_cache_purge_namespace_t *ns)
 }
 
 
+/*
+ * SHA-1 over the namespace name and the complete snapshot bytes.  The
+ * name separates namespaces that share a state directory; the snapshot
+ * may legitimately be absent (a poisoned record on a fresh directory).
+ */
+static void
+ngx_http_cache_purge_lineage_digest(ngx_http_cache_purge_namespace_t *ns,
+    u_char digest[20])
+{
+    u_char      path[NGX_MAX_PATH + 1];
+    u_char      buf[4096];
+    ngx_sha1_t  sha;
+    ngx_fd_t    fd;
+    ssize_t     n;
+
+    ngx_sha1_init(&sha);
+    ngx_sha1_update(&sha, ns->name.data, ns->name.len);
+
+    if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
+                                        0, path, sizeof(path)) == NGX_OK)
+    {
+        fd = ngx_open_file(path,
+                           NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+                           |NGX_CACHE_PURGE_OPEN_NONBLOCK,
+                           NGX_FILE_OPEN, 0);
+        if (fd != NGX_INVALID_FILE) {
+            while ((n = ngx_read_fd(fd, buf, sizeof(buf))) > 0) {
+                ngx_sha1_update(&sha, buf, (size_t) n);
+            }
+            (void) ngx_close_file(fd);
+        }
+    }
+
+    ngx_sha1_final(digest, &sha);
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
     u_char epoch[10], uint64_t serial, uint64_t baseline)
@@ -760,6 +809,7 @@ ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
     u_char      path[NGX_MAX_PATH + 1];
     u_char      tmp[NGX_MAX_PATH + 1];
     u_char      buf[NGX_CACHE_PURGE_LINEAGE_SIZE];
+    u_char      digest[20];
     u_char     *p;
     uint32_t    crc;
     ngx_fd_t    fd;
@@ -775,11 +825,14 @@ ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
     }
     *p = '\0';
 
+    ngx_http_cache_purge_lineage_digest(ns, digest);
+
     p = ngx_http_cache_purge_put32(buf, NGX_CACHE_PURGE_LINEAGE_MAGIC);
     p = ngx_http_cache_purge_put32(p, NGX_CACHE_PURGE_LINEAGE_VERSION);
     p = ngx_cpymem(p, epoch, 10);
     p = ngx_http_cache_purge_put64(p, serial);
     p = ngx_http_cache_purge_put64(p, baseline);
+    p = ngx_cpymem(p, digest, 20);
     (void) ngx_http_cache_purge_put32(p, 0);
 
     ngx_crc32_init(crc);
@@ -876,6 +929,11 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
     ngx_fd_t         fd;
     ssize_t          n;
     ngx_file_info_t  fi;
+    u_char           sbuf[4096];
+    u_char           digest[20];
+    ngx_sha1_t       sha;
+    size_t           remaining;
+    ngx_flag_t       got_header;
 
     if (ngx_http_cache_purge_lineage_path(ns, path, sizeof(path)) != NGX_OK) {
         return NGX_DECLINED;
@@ -950,19 +1008,51 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
     }
 
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
-        || !ngx_is_file(&fi) || ngx_file_size(&fi) < NGX_CACHE_PURGE_STATE_HEADER)
+        || !ngx_is_file(&fi) || ngx_file_size(&fi) < NGX_CACHE_PURGE_STATE_HEADER
+        || ngx_file_size(&fi) > NGX_CACHE_PURGE_STATE_MAX)
     {
         (void) ngx_close_file(fd);
         return NGX_AGAIN;
     }
 
-    n = ngx_read_fd(fd, header, NGX_CACHE_PURGE_STATE_HEADER);
+    /*
+     * Recompute the digest over the whole snapshot.  A directory writer
+     * who replaces rule bodies and recomputes the snapshot's own CRC32
+     * still cannot forge the trusted record's SHA-1 binding.
+     */
+    ngx_sha1_init(&sha);
+    ngx_sha1_update(&sha, ns->name.data, ns->name.len);
+
+    remaining = (size_t) ngx_file_size(&fi);
+    got_header = 0;
+    while (remaining > 0) {
+        size_t want = remaining < sizeof(sbuf) ? remaining : sizeof(sbuf);
+
+        n = ngx_read_fd(fd, sbuf, want);
+        if (n <= 0) {
+            break;
+        }
+        ngx_sha1_update(&sha, sbuf, (size_t) n);
+        if (!got_header) {
+            if (n >= (ssize_t) NGX_CACHE_PURGE_STATE_HEADER) {
+                ngx_memcpy(header, sbuf, NGX_CACHE_PURGE_STATE_HEADER);
+                got_header = 1;
+            } else {
+                break;
+            }
+        }
+        remaining -= (size_t) n;
+    }
+
     (void) ngx_close_file(fd);
-    if (n != (ssize_t) NGX_CACHE_PURGE_STATE_HEADER) {
+    ngx_sha1_final(digest, &sha);
+
+    if (!got_header || remaining != 0) {
         return NGX_AGAIN;
     }
 
-    if (ngx_memcmp(header + 24, buf + 8, 10) != 0
+    if (ngx_memcmp(digest, buf + 34, 20) != 0
+        || ngx_memcmp(header + 24, buf + 8, 10) != 0
         || ngx_http_cache_purge_get64(header + 48) != serial
         || ngx_http_cache_purge_get64(header + 40) != baseline)
     {
@@ -1631,6 +1721,24 @@ ngx_http_cache_purge_generation_new_epoch(
         if (fd != NGX_INVALID_FILE) {
             break;
         }
+        if (tries != 0) {
+            /*
+             * The primary candidate already collided, so the caller's
+             * buffer holds a known-conflicting epoch.  Any further
+             * failure -- a second collision or an ordinary I/O error on
+             * the spare -- means no candidate can be proven safe to use.
+             * Refuse to cache instead of reusing the conflicting value.
+             */
+            ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, ngx_errno,
+                          "ngx_cache_purge: namespace \"%V\": no safe "
+                          "epoch candidate remains in \"%V\" after a "
+                          "collision (existing marker or I/O error); the "
+                          "directory is being manipulated, the cache is "
+                          "disabled and requests pass through without "
+                          "caching until nginx is restarted",
+                          &ns->name, &ns->state_path->name);
+            return NGX_ABORT;
+        }
         if (ngx_errno != NGX_EEXIST) {
             ngx_log_error(NGX_LOG_EMERG, ns->zone->shm.log, ngx_errno,
                           "ngx_cache_purge: cannot create a new epoch for "
@@ -1639,21 +1747,7 @@ ngx_http_cache_purge_generation_new_epoch(
                           &ns->state_path->name);
             return NGX_ERROR;
         }
-        if (++tries >= NGX_CACHE_PURGE_EPOCH_RETRIES || tries >= 2) {
-            /*
-             * Both candidates collide with existing markers.  Neither is
-             * safe to reuse: a conflicting epoch could make previously
-             * invalidated entries reachable again.  Refuse to cache.
-             */
-            ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
-                          "ngx_cache_purge: namespace \"%V\": both epoch "
-                          "candidates collide with pre-existing markers in "
-                          "\"%V\"; the directory is being manipulated, the "
-                          "cache is disabled and requests pass through "
-                          "without caching until nginx is restarted",
-                          &ns->name, &ns->state_path->name);
-            return NGX_ABORT;
-        }
+        tries++;
         ngx_memcpy(path + ns->state_path->name.len + 1, spare, 10);
     }
 
@@ -1939,29 +2033,26 @@ ngx_http_cache_purge_generation_boot_namespace(
 
     if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK) {
         /*
-         * The lineage record lives in the parent directory; when the
-         * parent is not master-private, warm restarts are unavailable and
-         * persistence commits cannot be trusted.  Run non-persistent with
-         * an explicit reason instead of pretending the run is healthy.
+         * The lineage record lives in the parent directory.  When the
+         * parent is not master-private, automatic restore can never be
+         * revoked, so the run must not cache or accept invalidations:
+         * the cache is disabled and requests pass through.  A dirty
+         * marker is left best-effort so that even a later repair cannot
+         * silently restore the unrevoked snapshot.
          */
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
                       "ngx_cache_purge: namespace \"%V\": the parent "
                       "directory of the state path must be owned by the "
                       "user running the nginx master (uid %ui) and not be "
-                      "writable by its group or others; running "
-                      "non-persistent for this run, warm restarts and "
-                      "persistence commits are skipped, fix the parent "
-                      "directory and restart nginx to re-enable them",
+                      "writable by its group or others; the cache is "
+                      "disabled and requests pass through, warm restarts "
+                      "and persistence commits are skipped, fix the parent "
+                      "directory and reset the state to re-enable them",
                       &ns->name, (ngx_uint_t) geteuid());
-        ngx_http_cache_purge_generation_reset(state);
-        state->baseline = state->serial = 1;
-        state->full = 0;
-        ngx_memcpy(state->epoch, probe, 10);
-        ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
-        ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY;
-        state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
-        state->degraded_reason = NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY;
-        return NGX_OK;
+        (void) ngx_http_cache_purge_state_dir_prepare(ns);
+        (void) ngx_http_cache_purge_running_create(ns);
+        return ngx_http_cache_purge_namespace_disable_cache(
+            ns, NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY);
     }
 
     if (ngx_http_cache_purge_state_dir_prepare(ns) != NGX_OK) {
@@ -2122,7 +2213,7 @@ ngx_http_cache_purge_generation_boot(ngx_cycle_t *cycle)
     ngx_http_cache_purge_main_conf_t   *cmcf;
     ngx_http_cache_purge_namespace_t  **namespaces;
     ngx_uint_t                          i, j;
-    ngx_flag_t                          same_uid;
+    ngx_flag_t                          same_uid = 0;
 
     if (ngx_test_config) {
         return NGX_OK;
@@ -2498,6 +2589,37 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
            && ns->state_path->name.data[ns->state_path->name.len - 1] == '/')
     {
         ns->state_path->name.len--;
+    }
+
+    /*
+     * "." and ".." components would misplace the lineage record or the
+     * parent trust checks (for example "<state>/." derives a record
+     * inside the state directory).  Require a normalized path.
+     */
+    {
+        size_t  off, comp;
+
+        off = 0;
+        while (off < ns->state_path->name.len) {
+            comp = off;
+            while (comp < ns->state_path->name.len
+                   && ns->state_path->name.data[comp] != '/')
+            {
+                comp++;
+            }
+            if ((comp - off == 1 && ns->state_path->name.data[off] == '.')
+                || (comp - off == 2 && ns->state_path->name.data[off] == '.'
+                    && ns->state_path->name.data[off + 1] == '.'))
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "ngx_cache_purge: state path \"%V\" of "
+                                   "namespace \"%V\" must not contain "
+                                   "\".\" or \"..\" components",
+                                   &ns->state_path->name, name);
+                return NULL;
+            }
+            off = comp + 1;
+        }
     }
 
 #if (NGX_WIN32)
