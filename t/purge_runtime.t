@@ -133,6 +133,10 @@ sub config {
     $namespace .= join '', map {
         sprintf "\ncache_purge_namespace %s%02d 128k %s/purge-state-%02d;", 'n' x 30, $_, $s->{root}, $_
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
+    # A second namespace whose state path aliases the first through a
+    # doubled separator; namespace creation must reject it.
+    $namespace .= "\ncache_purge_namespace objects2 128k $s->{root}//purge-state;"
+        if $s->{strict} && $s->{extra_raw_namespace};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
@@ -3611,12 +3615,15 @@ my $pthread_preload = "$base/pthread-fail.so";
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
 static int (*real_fn)(pthread_t *, const pthread_attr_t *, void *(*)(void *),
                       void *);
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg)
 {
-    if (getenv("FAIL_PTHREAD_CREATE")) { return EAGAIN; }
+    const char *trigger = getenv("PTHREAD_FAIL_TRIGGER");
+    if (getenv("FAIL_PTHREAD_CREATE")
+        || (trigger && access(trigger, F_OK) == 0)) { return EAGAIN; }
     if (real_fn == NULL) {
         real_fn = dlsym(RTLD_NEXT, "pthread_create");
     }
@@ -3675,6 +3682,8 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
     # refused every mutation, so the committed snapshot is safe to restore.
     rmdir "$u->{root}/purge-state.p4-lineage" or die "cannot unblock the lineage path: $!";
     write_file("$u->{root}/purge-state.p4-lineage", $lineage);
+    chmod 0600, "$u->{root}/purge-state.p4-lineage"
+        or die "cannot restrict the restored lineage record: $!";
     unlink "$u->{root}/purge-state/" . namespace_token('objects') . ".running";
 
     my $t = start_server('demote-parent', @watchdog_alert, %base);
@@ -3939,6 +3948,247 @@ subtest 'dot path components in the state path are rejected' => sub {
          'a trailing dot component is refused at configuration time');
     ok(!-e "$failed->{root}/purge-state.p4-lineage",
        'no lineage record is derived from a dot component');
+};
+
+# open/fsync failure preload: fsync fails on fds opened for a configured
+# marker path or for the exact state directory (directory fsync).
+my $fsync_preload = "$base/fsync-fail.so";
+{
+    my $source = "$base/fsync-fail.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_fsync)(int);
+static int tracked[64];
+static size_t ntracked;
+static int match(const char *path)
+{
+    const char *file = getenv("FSYNC_FAIL_OPEN_SUBSTR");
+    const char *dir = getenv("FSYNC_FAIL_DIR_SUBSTR");
+    if (file && *file && strstr(path, file)) { return 1; }
+    if (dir && *dir && strcmp(path, dir) == 0) { return 1; }
+    return 0;
+}
+static int track_open(const char *path, int fd)
+{
+    if (fd >= 0 && match(path) && ntracked < 64) {
+        tracked[ntracked++] = fd;
+    }
+    return fd;
+}
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_open == NULL) { real_open = dlsym(RTLD_NEXT, "open"); }
+    return track_open(path, (flags & O_CREAT) ? real_open(path, flags, mode)
+                                               : real_open(path, flags));
+}
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
+    return track_open(path, (flags & O_CREAT) ? real_open64(path, flags, mode)
+                                               : real_open64(path, flags));
+}
+int fsync(int fd)
+{
+    size_t i;
+    if (real_fsync == NULL) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
+    for (i = 0; i < ntracked; i++) {
+        if (tracked[i] == fd) { errno = EIO; return -1; }
+    }
+    return real_fsync(fd);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $fsync_preload, '-ldl') == 0
+        or die 'cannot compile the fsync failure preload';
+}
+
+# An atfork watchdog-restart failure demotes the namespaces while real
+# workers are running: every worker, old and new, must immediately pass
+# requests through, refuse PURGE/REFRESH, and report the disabled mode.
+subtest 'an atfork demote reaches every live worker' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my %base = (workers => 2, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/atfork-workers.pthread-trigger";
+    unlink $trigger;
+    my $s = start_server('atfork-workers', %base,
+                         ld_preload => $pthread_preload,
+                         env => { PTHREAD_FAIL_TRIGGER => $trigger });
+    # Poisoning will be impossible once the demote happens.
+    unlink "$s->{root}/purge-state.p4-lineage";
+    mkdir "$s->{root}/purge-state.p4-lineage" or die "cannot block the lineage path: $!";
+    my $ok = eval {
+        await(sub { my @w = live_workers($s); scalar @w >= 2 },
+              'the workers did not both start', 10);
+        1;
+    };
+    diag("worker start log:\n" . read_file("$s->{root}/error.log")) unless $ok;
+    die $@ unless $ok;
+    my @pids = live_workers($s);
+    is(scalar @pids, 2, 'two workers are running');
+
+    # Switch the preload into failure mode and force a worker respawn:
+    # the master forks through the atfork hooks with the watchdog stopped.
+    write_file($trigger, '');
+    kill 'TERM', $pids[0];
+    await(sub { grep { $_ != $pids[0] && $_ != $pids[1] } live_workers($s) },
+          'the master did not respawn the worker', 20);
+
+    for my $round (1 .. 3) {
+        my $r = request($s, '/cache/warm');
+        is($r->{headers}{'x-cache'}, 'BYPASS',
+           "every worker passes through after the atfork demote (round $round)");
+    }
+    for my $round (1 .. 3) {
+        is(request($s, '/cache/warm', 'PURGE')->{status}, 500,
+           "every worker refuses purge after the atfork demote (round $round)");
+    }
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'disabled', 'the status shows the disabled mode');
+    is($view->{degraded_reason}, 'watchdog', 'the watchdog reason is visible');
+    if ($view->{persistence} ne 'disabled') {
+        diag("post-respawn log:\n"
+             . join("\n", grep { /watchdog|same user|epoch|degraded|disabled/i }
+                     split /\n/, read_file("$s->{root}/error.log")));
+    }
+    stop_server($s);
+};
+
+# A spare marker that was created but cannot be proven durable (file
+# fsync, close, or directory fsync failure) must disable the cache.
+subtest 'an unproven spare marker after a collision disables the cache' => sub {
+    my %fixed = (ld_preload => $fixed_epoch_preload,
+                 env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
+    my $s = start_server('epoch-fsync', workers => 1, strict => 1,
+                         throttle => '60s', %fixed);
+    warm($s);
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    write_file("$s->{root}/purge-state/1111111111", '');
+
+    my $again = start_server('epoch-fsync', workers => 1, strict => 1,
+                             throttle => '60s', %fixed,
+                             ld_preload => "$fixed_epoch_preload:$fsync_preload",
+                             env => {
+                                 FIXED_EPOCH_1 => 1111111111,
+                                 FIXED_EPOCH_2 => 2222222222,
+                                 FSYNC_FAIL_OPEN_SUBSTR => 'purge-state/2222222222',
+                                 FSYNC_FAIL_DIR_SUBSTR => "$s->{root}/purge-state",
+                             },
+                             expected_severe => [
+                                 qr/\[alert\].*no safe epoch candidate remains/,
+                                 qr/\[alert\].*cache is disabled and requests pass through/,
+                             ]);
+    my $view = namespace_view($again, 'objects');
+    is($view->{persistence}, 'disabled',
+       'the unproven spare marker disables the cache');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'nothing is served from an unproven epoch');
+    is(request($again, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while the marker is unproven');
+    stop_server($again);
+};
+
+# A snapshot that exists but is truncated, oversized, or not a regular
+# file is not "nothing committed yet": the refusal must be explicit.
+subtest 'a malformed committed snapshot is refused loudly' => sub {
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'snapshot-malformed';
+
+    my $s = start_server($name, %base);
+    warm($s);
+    stop_server($s);
+    my $state = generation_state_path($s);
+
+    truncate $state, 20;
+    my $t = start_server($name, %base);
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the truncated snapshot is not restored');
+    stop_server($t);
+
+    truncate $state, 64 * 1024 * 1024 + 1;
+    my $o = start_server($name, %base);
+    stop_server($o);
+
+    unlink $state;
+    POSIX::mkfifo($state, 0600) or die "cannot create the snapshot fifo: $!";
+    my $f = start_server($name, %base);
+    stop_server($f);
+
+    # Fresh boots stay silent; each malformed snapshot is refused loudly:
+    # exactly three refusals in the shared log.
+    my $log = read_file("$t->{root}/error.log");
+    my $refusals = () = $log =~ /\[warn\].*refusing to restore the persisted state/g;
+    is($refusals, 3, 'each malformed snapshot is refused loudly');
+};
+
+# Poisoning must never read the snapshot: even a huge sparse snapshot
+# cannot delay a degraded boot.
+subtest 'poisoning a namespace never reads the snapshot' => sub {
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('poison-large', %base);
+    warm($s);
+    stop_server($s);
+
+    my $dir = dirname(generation_state_path($s));
+    truncate generation_state_path($s), 4 * 1024 * 1024 * 1024;
+    chmod 0777, $dir or die "cannot open the state directory: $!";
+
+    my $started = time;
+    my $u = start_server('poison-large', %base);
+    cmp_ok(time - $started, '<', 8,
+           'the degraded boot with a 4 GiB sparse snapshot stays fast');
+    is(namespace_view($u, 'objects')->{persistence}, 'degraded',
+       'the degraded run serves');
+    ok(-f lineage_path($u), 'the lineage record is poisoned');
+    stop_server($u);
+};
+
+# Repeated separators name the same real directory and must not bypass
+# the per-namespace state directory rule.
+subtest 'repeated separators cannot alias state directories' => sub {
+    # Two namespaces whose state paths differ only by a doubled slash.
+    my $failed = start_server('state-alias', workers => 1, strict => 1,
+                              throttle => '60s', expect_failure => 1,
+                              extra_raw_namespace => 1);
+    like(read_file("$failed->{root}/process.log"),
+         qr/\[emerg\].*use a separate directory per namespace/s,
+         'a doubled-slash alias of an existing state path is rejected');
 };
 
 done_testing();
