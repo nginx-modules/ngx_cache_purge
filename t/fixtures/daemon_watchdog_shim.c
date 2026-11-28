@@ -16,10 +16,12 @@ typedef int pthread_mutex_t;
 #define NGX_OK 0
 #define NGX_ERROR -1
 #define NGX_LOG_ALERT 0
+#define NGX_CACHE_PURGE_DEGRADED_WATCHDOG 7
 #define ngx_log_error(...) ((void) 0)
 
 typedef struct {
     ngx_uint_t nelts;
+    void *elts;
 } ngx_array_t;
 
 typedef struct {
@@ -107,6 +109,20 @@ ngx_http_cache_purge_generation_boot(ngx_cycle_t *cycle)
 {
     (void) cycle;
     return NGX_OK;
+}
+
+static ngx_flag_t
+ngx_http_cache_purge_persistence_active(ngx_array_t *namespaces)
+{
+    (void) namespaces;
+    return 1;
+}
+
+static void
+ngx_http_cache_purge_namespace_demote(void *ns, ngx_uint_t reason)
+{
+    (void) ns;
+    (void) reason;
 }
 
 static void

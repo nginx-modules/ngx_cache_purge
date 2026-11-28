@@ -1352,7 +1352,9 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
      * namespace's own lock). It lets a tool that reads cache files classify
      * them without guessing; see "Reading cache files in generation mode" in
      * docs/OPERATIONS.md. A list that does not fit is cut short and flagged,
-     * so a large configuration can never turn the status reply into an error. */
+     * so a large configuration can never turn the status reply into an error.
+     * The degraded fields are omitted for healthy namespaces, like by_class;
+     * a degraded entry still fits the per-entry budget reserved below. */
     p = ngx_snprintf(p, last - p, ",\"namespaces\":[");
     namespaces = cmcf->namespaces.elts;
     complete = 1;
@@ -1364,14 +1366,49 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
             break;
         }
         ngx_http_cache_purge_generation_view(namespaces[i], &view);
-        p = ngx_snprintf(p, last - p,
-                         "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
-                         "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
-                         "\"full\":%uL,\"rules\":%s}",
-                         (u_char *) (i ? "," : ""), &namespaces[i]->name,
-                         (size_t) 10, view.epoch, view.baseline, view.serial,
-                         view.full,
-                         (u_char *) (view.rules ? "true" : "false"));
+        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+            p = ngx_snprintf(p, last - p,
+                             "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                             "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                             "\"full\":%uL,\"rules\":%s}",
+                             (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                             (size_t) 10, view.epoch, view.baseline, view.serial,
+                             view.full,
+                             (u_char *) (view.rules ? "true" : "false"));
+        } else {
+            static const ngx_str_t  degraded_reasons[] = {
+                ngx_string("none"),
+                ngx_string("same-uid"),
+                ngx_string("state-directory"),
+                ngx_string("state-lock"),
+                ngx_string("lock-contention"),
+                ngx_string("snapshot-io"),
+                ngx_string("no-entropy"),
+                ngx_string("watchdog"),
+                ngx_string("unknown")
+            };
+            ngx_str_t  reason =
+                degraded_reasons[view.degraded_reason
+                                 < sizeof(degraded_reasons)
+                                   / sizeof(degraded_reasons[0]) - 1
+                                 ? view.degraded_reason
+                                 : sizeof(degraded_reasons)
+                                   / sizeof(degraded_reasons[0]) - 1];
+
+            p = ngx_snprintf(p, last - p,
+                             "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                             "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                             "\"full\":%uL,\"rules\":%s,"
+                             "\"persistence\":\"%s\",\"degraded_reason\":\"%V\"}",
+                             (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                             (size_t) 10, view.epoch, view.baseline, view.serial,
+                             view.full,
+                             (u_char *) (view.rules ? "true" : "false"),
+                             (u_char *) (view.persistence
+                                         == NGX_CACHE_PURGE_PERSISTENCE_DISABLED
+                                         ? "disabled" : "degraded"),
+                             &reason);
+        }
     }
     p = ngx_snprintf(p, last - p, "],\"namespaces_complete\":%s}",
                      (u_char *) (complete ? "true" : "false"));

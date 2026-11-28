@@ -7,6 +7,13 @@
 
 #if (NGX_HTTP_CACHE)
 
+#if !(NGX_WIN32)
+#include <unistd.h>
+#if (NGX_LINUX) || defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
+
 extern ngx_module_t ngx_http_cache_purge_module;
 
 typedef struct ngx_http_cache_purge_rule_s ngx_http_cache_purge_rule_t;
@@ -1127,13 +1134,138 @@ ngx_http_cache_purge_generation_persist(ngx_http_cache_purge_namespace_t *ns)
 /*
  * A new epoch is a persistent O_EXCL marker.  Keeping the marker files with
  * the cache prevents an old epoch value from becoming reachable again.
+ * The epoch value itself comes from the operating system CSPRNG; the marker
+ * name keeps the historic ten decimal digits, so on-disk state and cache
+ * keys keep their existing format.  There is deliberately no predictable
+ * counter fallback: when the CSPRNG cannot deliver, NGX_ABORT is returned
+ * so the caller disables the namespace cache instead of minting a
+ * guessable epoch.
  */
+#define NGX_CACHE_PURGE_EPOCH_RETRIES    16
+#define NGX_CACHE_PURGE_ENTROPY_TRIES    100
+#define NGX_CACHE_PURGE_ENTROPY_WAIT_MS  10
+#define NGX_CACHE_PURGE_EPOCH_MODULO     10000000000ULL
+
+
+#if !(NGX_WIN32)
+/*
+ * Fill a buffer from the operating system CSPRNG.  On Linux getrandom() is
+ * used with a bounded wait for the entropy pool: startup never blocks
+ * forever, it degrades after roughly one second instead.  The BSDs expose
+ * the same OS CSPRNG through getentropy().
+ */
+static ngx_int_t
+ngx_http_cache_purge_entropy(u_char *buf, size_t len, ngx_log_t *log)
+{
+# if (NGX_LINUX) || defined(__linux__)
+    size_t      done;
+    unsigned    tries;
+    ssize_t     n;
+    ngx_err_t   err;
+
+    done = 0;
+    tries = 0;
+
+    while (done < len) {
+        n = getrandom(buf + done, len - done, GRND_NONBLOCK);
+        if (n > 0) {
+            done += (size_t) n;
+            continue;
+        }
+        if (n == 0) {
+            ngx_log_error(NGX_LOG_ALERT, log, 0,
+                          "ngx_cache_purge: the operating system returned no "
+                          "random bytes");
+            return NGX_ERROR;
+        }
+        err = ngx_errno;
+        if (err == NGX_EINTR) {
+            continue;
+        }
+        if (err == NGX_EAGAIN && ++tries < NGX_CACHE_PURGE_ENTROPY_TRIES) {
+            ngx_msleep(NGX_CACHE_PURGE_ENTROPY_WAIT_MS);
+            continue;
+        }
+        ngx_log_error(NGX_LOG_ALERT, log, err,
+                      "ngx_cache_purge: cannot obtain random bytes from the "
+                      "operating system (getrandom)");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+
+# elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) \
+       || defined(__NetBSD__)
+    if (getentropy(buf, len) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+                      "ngx_cache_purge: cannot obtain random bytes from the "
+                      "operating system (getentropy)");
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+
+# else
+    /*
+     * Generic POSIX fallback: /dev/urandom is the same OS CSPRNG behind
+     * getrandom(2).  One short read is enough for the small buffers here.
+     */
+    ssize_t    n;
+    ngx_fd_t   fd;
+
+    fd = ngx_open_file("/dev/urandom", NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+                      "ngx_cache_purge: cannot open /dev/urandom");
+        return NGX_ERROR;
+    }
+    n = ngx_read_fd(fd, buf, len);
+    if (ngx_close_file(fd) == NGX_FILE_ERROR || n != (ssize_t) len) {
+        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+                      "ngx_cache_purge: cannot read random bytes from "
+                      "/dev/urandom");
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+# endif
+}
+
+
+/* Ten decimal digits from the OS CSPRNG, in the historic epoch format. */
+static ngx_int_t
+ngx_http_cache_purge_epoch_digits(u_char epoch[10], ngx_log_t *log)
+{
+    u_char    rnd[8];
+    uint64_t  v;
+    ngx_int_t i;
+
+    if (ngx_http_cache_purge_entropy(rnd, sizeof(rnd), log) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    v = ngx_http_cache_purge_get64(rnd) % NGX_CACHE_PURGE_EPOCH_MODULO;
+    for (i = 9; i >= 0; i--) {
+        epoch[i] = (u_char) ('0' + (v % 10));
+        v /= 10;
+    }
+
+    return NGX_OK;
+}
+#endif
+
+
 static ngx_int_t
 ngx_http_cache_purge_generation_new_epoch(
     ngx_http_cache_purge_namespace_t *ns)
 {
     ngx_http_cache_purge_generation_t  *state = ns->shared;
-    ngx_file_t                          file;
+    u_char                              epoch[10];
+    u_char                              path[NGX_MAX_PATH + 1];
+    ngx_fd_t                            fd;
+    ngx_int_t                           rc;
+    unsigned                            tries;
+
+#if (NGX_WIN32)
+    ngx_file_t  file;
 
     ngx_memzero(&file, sizeof(file));
     file.fd = NGX_INVALID_FILE;
@@ -1150,29 +1282,83 @@ ngx_http_cache_purge_generation_new_epoch(
         return NGX_ERROR;
     }
 
-#if !(NGX_WIN32)
-    /*
-     * A cold rotation is only safe once the new epoch survives a crash:
-     * if the marker vanished, a later start could hand out the same epoch
-     * again and make invalidated cache entries reachable.  Fail instead.
-     */
-    if (fsync(file.fd) == -1) {
-        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
-                      "ngx_cache_purge: cannot sync the new epoch \"%V\" of "
-                      "namespace \"%V\"", &file.name, &ns->name);
-        ngx_pool_run_cleanup_file(ns->pool, file.fd);
-        return NGX_ERROR;
-    }
-#endif
-
-    ngx_pool_run_cleanup_file(ns->pool, file.fd);
-
     if (ngx_http_cache_purge_sync_state_dir(ns) != NGX_OK) {
         return NGX_ERROR;
     }
 
     ngx_memcpy(state->epoch, file.name.data + file.name.len - 10, 10);
     return NGX_OK;
+#else
+    if (ngx_http_cache_purge_epoch_digits(epoch, ns->zone->shm.log) != NGX_OK) {
+        return NGX_ABORT;
+    }
+
+    if (ns->state_path->name.len + 1 + 10 + 1 > sizeof(path)) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(path, ns->state_path->name.data, ns->state_path->name.len);
+    path[ns->state_path->name.len] = '/';
+    ngx_memcpy(path + ns->state_path->name.len + 1, epoch, 10);
+    path[ns->state_path->name.len + 11] = '\0';
+
+    /*
+     * A marker name is ten CSPRNG digits, so collisions are vanishingly
+     * rare; retry a handful of times and never reuse a name that appeared
+     * concurrently.  O_EXCL plus O_NOFOLLOW refuses links and races.
+     */
+    for (tries = 0; ; ) {
+        fd = ngx_open_file(path,
+                           NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+                           NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+        if (fd != NGX_INVALID_FILE) {
+            break;
+        }
+        if (ngx_errno != NGX_EEXIST
+            || ++tries >= NGX_CACHE_PURGE_EPOCH_RETRIES)
+        {
+            ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                          "ngx_cache_purge: cannot create a new epoch for "
+                          "namespace \"%V\" in \"%V\"; check the state "
+                          "directory and restart nginx", &ns->name,
+                          &ns->state_path->name);
+            return NGX_ERROR;
+        }
+        if (ngx_http_cache_purge_epoch_digits(epoch, ns->zone->shm.log)
+            != NGX_OK)
+        {
+            return NGX_ABORT;
+        }
+        ngx_memcpy(path + ns->state_path->name.len + 1, epoch, 10);
+    }
+
+    /*
+     * A cold rotation is only safe once the new epoch survives a crash:
+     * if the marker vanished, a later start could hand out the same epoch
+     * again and make invalidated cache entries reachable.  Fail instead.
+     */
+    if (fsync(fd) == -1) {
+        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot sync the new epoch \"%s\" of "
+                      "namespace \"%V\"", path, &ns->name);
+        (void) ngx_close_file(fd);
+        return NGX_ERROR;
+    }
+
+    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot close the new epoch \"%s\" of "
+                      "namespace \"%V\"", path, &ns->name);
+        return NGX_ERROR;
+    }
+
+    rc = ngx_http_cache_purge_sync_state_dir(ns);
+    if (rc != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(state->epoch, epoch, 10);
+    return NGX_OK;
+#endif
 }
 
 
@@ -1227,6 +1413,77 @@ ngx_http_cache_purge_state_dir_prepare(ngx_http_cache_purge_namespace_t *ns)
 #endif
 
 
+/*
+ * The namespace cannot establish any safe epoch, so its cache is disabled
+ * for this run: every request passes through to the origin without reading
+ * or writing cache entries, and purge/refresh are refused explicitly.  The
+ * state still resets so in-memory bookkeeping stays consistent, and the
+ * epoch is the unmistakable zero value.  Recovery is a manual restart;
+ * nothing here re-enables caching at runtime, so a flapping environment
+ * cannot oscillate the namespace between caching and bypass.
+ */
+static ngx_int_t
+ngx_http_cache_purge_namespace_disable_cache(
+    ngx_http_cache_purge_namespace_t *ns, ngx_uint_t reason)
+{
+    ngx_http_cache_purge_generation_t  *state = ns->shared;
+
+    ngx_http_cache_purge_generation_reset(state);
+    state->baseline = state->serial = 1;
+    state->full = 0;
+    ngx_memset(state->epoch, '0', 10);
+
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
+    ns->degraded_reason = reason;
+
+    ngx_log_error(NGX_LOG_ALERT, ns->pool->log, 0,
+                  "ngx_cache_purge: namespace \"%V\": no safe cache epoch can "
+                  "be established (%s); the cache is disabled and requests "
+                  "pass through without caching until nginx is restarted",
+                  &ns->name,
+                  reason == NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY
+                      ? "no operating system randomness available"
+                      : "persistent state is unusable");
+    return NGX_OK;
+}
+
+
+/*
+ * Run without persistence: no state lock, no running marker, no snapshot
+ * restore or write, and no watchdog persistence for this namespace.  The
+ * in-memory epoch keeps invalidation semantics intact.  When even that
+ * epoch cannot be minted, escalate to disabling the cache instead.
+ */
+static ngx_int_t
+ngx_http_cache_purge_namespace_degraded_boot(ngx_http_cache_purge_namespace_t *ns,
+    ngx_uint_t reason)
+{
+    ngx_http_cache_purge_generation_t  *state = ns->shared;
+
+    ngx_http_cache_purge_generation_reset(state);
+    state->baseline = state->serial = 1;
+    state->full = 0;
+
+#if (NGX_WIN32)
+    ngx_memcpy(state->epoch, "0000000000", 10);
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+    ns->degraded_reason = reason;
+    return NGX_OK;
+#else
+    if (ngx_http_cache_purge_epoch_digits(state->epoch, ns->zone->shm.log)
+        != NGX_OK)
+    {
+        return ngx_http_cache_purge_namespace_disable_cache(
+            ns, NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY);
+    }
+#endif
+
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+    ns->degraded_reason = reason;
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_generation_boot_namespace(
     ngx_http_cache_purge_namespace_t *ns)
@@ -1275,7 +1532,12 @@ ngx_http_cache_purge_generation_boot_namespace(
         state->baseline = state->serial = 1;
         state->full = 0;
 
-        if (ngx_http_cache_purge_generation_new_epoch(ns) != NGX_OK) {
+        rc = ngx_http_cache_purge_generation_new_epoch(ns);
+        if (rc == NGX_ABORT) {
+            return ngx_http_cache_purge_namespace_degraded_boot(
+                ns, NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY);
+        }
+        if (rc != NGX_OK) {
             return NGX_ERROR;
         }
 
@@ -1286,7 +1548,12 @@ ngx_http_cache_purge_generation_boot_namespace(
             state->baseline = state->serial = 1;
             state->full = 0;
 
-            if (ngx_http_cache_purge_generation_new_epoch(ns) != NGX_OK) {
+            rc = ngx_http_cache_purge_generation_new_epoch(ns);
+            if (rc == NGX_ABORT) {
+                return ngx_http_cache_purge_namespace_degraded_boot(
+                    ns, NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY);
+            }
+            if (rc != NGX_OK) {
                 return NGX_ERROR;
             }
 
@@ -1311,6 +1578,7 @@ ngx_http_cache_purge_generation_boot_namespace(
         }
     }
 
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
     return NGX_OK;
 }
 
@@ -1382,6 +1650,12 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
         namespaces = cmcf->namespaces.elts;
 
         for (i = 0; i < cmcf->namespaces.nelts; i++) {
+            /* Degraded and disabled namespaces own no on-disk artifacts. */
+            if (namespaces[i]->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE)
+            {
+                continue;
+            }
+
             if (ngx_http_cache_purge_generation_persist(namespaces[i])
                 == NGX_OK)
             {
@@ -1432,6 +1706,12 @@ ngx_http_cache_purge_generation_persist_early(ngx_cycle_t *cycle)
     namespaces = cmcf->namespaces.elts;
 
     for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        /* Nothing to persist early for a namespace without persistence. */
+        if (namespaces[i]->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE)
+        {
+            continue;
+        }
+
         rc = ngx_http_cache_purge_generation_persist_locked(namespaces[i], 1);
 
         if (rc == NGX_OK) {
@@ -1569,6 +1849,8 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
     ns->pool = cf->pool;
     ns->lock_fd = NGX_INVALID_FILE;
     ns->boot_dirty = 0;
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+    ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
     ns->state_path = ngx_pcalloc(cf->pool, sizeof(ngx_path_t));
     if (ns->state_path == NULL) {
         return NULL;
@@ -1973,6 +2255,52 @@ ngx_http_cache_purge_generation_view(ngx_http_cache_purge_namespace_t *ns,
     view->full = ns->shared->full;
     view->rules = ns->shared->exact != NULL || ns->shared->prefix != NULL;
     ngx_shmtx_unlock(&slab->mutex);
+
+    /* Decided once at boot; immutable for the run, no lock needed. */
+    view->persistence = ns->persistence;
+    view->degraded_reason = ns->degraded_reason;
+}
+
+
+ngx_uint_t
+ngx_http_cache_purge_namespace_persistence(ngx_http_cache_purge_namespace_t *ns)
+{
+    return ns->persistence;
+}
+
+
+ngx_flag_t
+ngx_http_cache_purge_namespace_bypassed(ngx_http_cache_purge_namespace_t *ns)
+{
+    return ns->persistence == NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
+}
+
+
+void
+ngx_http_cache_purge_namespace_demote(ngx_http_cache_purge_namespace_t *ns,
+    ngx_uint_t reason)
+{
+    if (ns->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+        return;
+    }
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+    ns->degraded_reason = reason;
+}
+
+
+ngx_flag_t
+ngx_http_cache_purge_persistence_active(ngx_array_t *namespaces)
+{
+    ngx_http_cache_purge_namespace_t  **ns;
+    ngx_uint_t                          i;
+
+    ns = namespaces->elts;
+    for (i = 0; i < namespaces->nelts; i++) {
+        if (ns[i]->persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 

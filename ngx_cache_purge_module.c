@@ -54,6 +54,15 @@ static ngx_int_t
 ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t
+ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t
+ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf,
+    ngx_array_t **slot);
+static ngx_int_t
+ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
+    ngx_http_cache_purge_loc_conf_t *conf);
+static ngx_int_t
 ngx_http_cache_purge_variables(ngx_conf_t *cf);
 static char *
 ngx_http_cache_purge_namespace_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -502,14 +511,32 @@ ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
 #if !(NGX_WIN32)
     ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
     if (cmcf->namespaces.nelts != 0
+        && ngx_http_cache_purge_persistence_active(&cmcf->namespaces)
         && (!ccf->daemon || ngx_cache_purge_shutdown_started))
     {
         /* Daemon mode forks after this hook and cannot retain the thread. */
         /* Reload keeps the thread but replaces the cycle it must inspect. */
         ngx_cache_purge_shutdown_cycle = cycle;
         if (ngx_http_cache_purge_shutdown_watchdog_start(cycle) != NGX_OK) {
-            ngx_http_cache_purge_generation_shutdown(cycle);
-            return NGX_ERROR;
+            /*
+             * Early shutdown snapshots are unavailable.  Degrade every
+             * namespace to non-persistent for this run and keep serving:
+             * boot already left the on-disk state consistent, the exit
+             * snapshot is skipped, and the dirty marker makes the next
+             * boot rotate the epoch.
+             */
+            ngx_http_cache_purge_namespace_t  **namespaces;
+            ngx_uint_t                          i;
+
+            ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                          "ngx_cache_purge: the shutdown watchdog is "
+                          "unavailable; every namespace is degraded to "
+                          "non-persistent for this run");
+            namespaces = cmcf->namespaces.elts;
+            for (i = 0; i < cmcf->namespaces.nelts; i++) {
+                ngx_http_cache_purge_namespace_demote(
+                    namespaces[i], NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
+            }
         }
     }
 #endif
@@ -549,10 +576,179 @@ ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
 }
 
 
+/*
+ * "1" while the request namespace runs with its cache disabled; the value is
+ * wired into the cache_bypass/no_cache predicate lists of every namespace
+ * location at postconfiguration, so a namespace without a safe epoch passes
+ * straight through to the origin without reading or writing cache entries.
+ */
+static ngx_int_t
+ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_cache_purge_loc_conf_t *conf;
+
+    (void) data;
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
+    if (conf->namespace == NULL
+        || !ngx_http_cache_purge_namespace_bypassed(conf->namespace))
+    {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+    v->data = (u_char *) "1";
+    v->len = 1;
+    v->valid = 1;
+    v->no_cacheable = 1;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf, ngx_array_t **slot)
+{
+    static ngx_str_t                  expr =
+        ngx_string("$cache_purge_namespace_bypass");
+    ngx_http_compile_complex_value_t  ccv;
+    ngx_http_complex_value_t         *cv;
+
+    if (*slot == NULL || *slot == NGX_CONF_UNSET_PTR) {
+        *slot = ngx_array_create(cf->pool, 2, sizeof(ngx_http_complex_value_t));
+        if (*slot == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    cv = ngx_array_push(*slot);
+    if (cv == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&ccv, sizeof(ccv));
+    ccv.cf = cf;
+    ccv.value = &expr;
+    ccv.complex_value = cv;
+
+    return ngx_http_compile_complex_value(&ccv);
+}
+
+
+/*
+ * Every location that combines a namespace with a gateway cache receives the
+ * bypass predicate on its cache_bypass and no_cache lists.  The predicate is
+ * inert while persistence is healthy and engages automatically when the
+ * namespace cache is disabled, so stale content can never be served through
+ * a namespace that could not establish a safe epoch.  This runs from
+ * merge_loc_conf: the gateway module merges happen before this module's, so
+ * the inherited cache settings are final by then.
+ */
+static ngx_int_t
+ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
+    ngx_http_cache_purge_loc_conf_t *conf)
+{
+    if (conf->namespace == NULL) {
+        return NGX_OK;
+    }
+
+# if (NGX_HTTP_PROXY)
+    {
+        ngx_http_proxy_loc_conf_t  *plcf;
+
+        plcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
+#  if (nginx_version >= 1007009)
+        if (plcf->upstream.cache > 0)
+#  else
+        if (plcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && plcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &plcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &plcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_FASTCGI)
+    {
+        ngx_http_fastcgi_loc_conf_t  *flcf;
+
+        flcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_fastcgi_module);
+#  if (nginx_version >= 1007009)
+        if (flcf->upstream.cache > 0)
+#  else
+        if (flcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && flcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &flcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &flcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_SCGI)
+    {
+        ngx_http_scgi_loc_conf_t  *slcf;
+
+        slcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_scgi_module);
+#  if (nginx_version >= 1007009)
+        if (slcf->upstream.cache > 0)
+#  else
+        if (slcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && slcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &slcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &slcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_UWSGI)
+    {
+        ngx_http_uwsgi_loc_conf_t  *ulcf;
+
+        ulcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_uwsgi_module);
+#  if (nginx_version >= 1007009)
+        if (ulcf->upstream.cache > 0)
+#  else
+        if (ulcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && ulcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &ulcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &ulcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_variables(ngx_conf_t *cf)
 {
     ngx_str_t             name = ngx_string("cache_purge_key");
+    ngx_str_t             bypass = ngx_string("cache_purge_namespace_bypass");
     ngx_http_variable_t  *v;
 # if (NGX_HTTP_PROXY)
     ngx_uint_t i;
@@ -568,6 +764,13 @@ ngx_http_cache_purge_variables(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     v->get_handler = ngx_http_cache_purge_key_variable;
+
+    v = ngx_http_add_variable(cf, &bypass, NGX_HTTP_VAR_NOCACHEABLE);
+    if (v == NULL) {
+        return NGX_ERROR;
+    }
+    v->get_handler = ngx_http_cache_purge_bypass_variable;
+
 # if (NGX_HTTP_PROXY)
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         v = ngx_http_add_variable(cf, &names[i], NGX_HTTP_VAR_NOCACHEABLE);
@@ -2311,6 +2514,9 @@ register_pool:
         return NGX_CONF_ERROR;
     }
 # endif
+    if (ngx_http_cache_purge_inject_cache_bypass(cf, conf) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
     return NGX_CONF_OK;
 }
 

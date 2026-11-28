@@ -17,6 +17,13 @@ typedef struct {
     ngx_http_cache_purge_generation_t  *shared;
     ngx_fd_t                            lock_fd;
     ngx_flag_t                          boot_dirty;
+    /*
+     * Persistence health decided once per master run in generation_boot().
+     * Immutable afterwards: workers inherit the flag, reload never re-runs
+     * boot, and only a restart re-evaluates the environment.
+     */
+    ngx_uint_t                          persistence;
+    ngx_uint_t                          degraded_reason;
 } ngx_http_cache_purge_namespace_t;
 
 #define NGX_CACHE_PURGE_LOGICAL_KEY_MAX  8096
@@ -78,10 +85,47 @@ typedef struct {
     uint64_t    baseline;
     uint64_t    full;
     ngx_flag_t  rules;
+    ngx_uint_t  persistence;
+    ngx_uint_t  degraded_reason;
 } ngx_http_cache_purge_generation_view_t;
 
 void ngx_http_cache_purge_generation_view(
     ngx_http_cache_purge_namespace_t *ns,
     ngx_http_cache_purge_generation_view_t *view);
+
+/*
+ * Persistence health of a namespace for one master run. A persistence
+ * failure never aborts startup: the run is explicitly degraded instead and
+ * the reason is exposed through the status view. Only a restart re-evaluates
+ * the environment; in particular a degraded namespace never recovers at
+ * runtime and a disabled one never starts caching again on its own.
+ */
+#define NGX_CACHE_PURGE_PERSISTENCE_ACTIVE    0
+/* No snapshot restore/write, no state lock, no epoch marker, no watchdog
+ * persistence for this run; the namespace still serves with an in-memory
+ * epoch, so invalidation keeps working. */
+#define NGX_CACHE_PURGE_PERSISTENCE_DEGRADED  1
+/* No safe new epoch could be established: the namespace cache is disabled
+ * and every request passes through to the origin without reading or
+ * writing cache entries. */
+#define NGX_CACHE_PURGE_PERSISTENCE_DISABLED  2
+
+/* Why a namespace runs without full persistence; shown in the status view. */
+#define NGX_CACHE_PURGE_DEGRADED_NONE              0
+#define NGX_CACHE_PURGE_DEGRADED_SAME_UID          1
+#define NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY   2
+#define NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE  3
+#define NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION   4
+#define NGX_CACHE_PURGE_DEGRADED_SNAPSHOT_IO       5
+#define NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY        6
+#define NGX_CACHE_PURGE_DEGRADED_WATCHDOG          7
+
+ngx_uint_t ngx_http_cache_purge_namespace_persistence(
+    ngx_http_cache_purge_namespace_t *ns);
+ngx_flag_t ngx_http_cache_purge_namespace_bypassed(
+    ngx_http_cache_purge_namespace_t *ns);
+void ngx_http_cache_purge_namespace_demote(
+    ngx_http_cache_purge_namespace_t *ns, ngx_uint_t reason);
+ngx_flag_t ngx_http_cache_purge_persistence_active(ngx_array_t *namespaces);
 
 #endif

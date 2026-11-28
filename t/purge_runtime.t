@@ -20,6 +20,9 @@ my $nginx = $ENV{TEST_NGINX_BINARY} || 'nginx';
 my $workers = $ENV{TEST_NGINX_WORKERS} || 8;
 my $files = $ENV{TEST_NGINX_FILES} || 4096;
 my $base = tempdir('purge-runtime-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+# Workers run as an unprivileged user (see config()); the suite root must
+# let them traverse into the per-server directories.
+chmod 0755, $base or die "cannot open the suite root: $!";
 my $http = HTTP::Tiny->new(timeout => 3, keep_alive => 0, no_proxy => '127.0.0.1');
 my @servers;
 my $layout;
@@ -70,7 +73,19 @@ sub await {
 
 sub config {
     my ($s) = @_;
-    my $user = $> == 0 ? 'user root;' : '';
+    # Master/worker must run as different users for the state directory to be
+    # trusted; same-UID operation demotes the namespace to non-persistent.
+    # The unprivileged account is resolved with its real primary group
+    # ("nobody" alone would demand a group literally named "nobody").
+    my $user = '';
+    if ($s->{worker_user}) {
+        $user = "user $s->{worker_user};";
+    } elsif ($> == 0) {
+        my @pw = getpwnam('nobody');
+        $user = @pw
+            ? 'user nobody ' . ((getgrgid($pw[3]))[0] || 'nogroup') . ';'
+            : 'user root;';
+    }
     my $background = $s->{background} ? 'on' : 'off';
     my $daemon = $s->{daemon} ? 'on' : 'off';
     my $legacy = exists $s->{legacy} ? "cache_purge_legacy_status $s->{legacy};" : '';
@@ -586,6 +601,7 @@ sub start_server {
         setsid() >= 0 or die "setsid: $!";
         open STDOUT, '>', "$s->{root}/process.log" or die $!;
         open STDERR, '>&', \*STDOUT or die $!;
+        local $ENV{LD_PRELOAD} = $s->{ld_preload} if $s->{ld_preload};
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
     }
@@ -783,6 +799,20 @@ sub fixture {
         substr($prefix, $offset, $size) = pack($template, $value{$field});
     }
     write_file($path, "$prefix$key\nbody\n");
+    # Workers run as an unprivileged user and must be able to walk and delete
+    # everything below the server root; the master chowns the configured
+    # cache and temp paths, so mirror that for test-crafted entries.
+    if ($> == 0) {
+        my @pw = getpwnam('nobody');
+        if (@pw) {
+            chown $pw[2], $pw[3], $path;
+            my $dir = $directory;
+            while ($dir =~ /^\Q$s->{root}\E\//) {
+                chown $pw[2], $pw[3], $dir;
+                $dir = dirname($dir);
+            }
+        }
+    }
     return $path;
 }
 
@@ -2997,4 +3027,70 @@ subtest 'invalid persisted snapshots rotate the namespace epoch' => sub {
         stop_server($again);
     }
 };
+# getrandom(2) fails hard: the master cannot mint a safe new epoch, so the
+# namespace cache must be disabled for the run and every request must pass
+# through to the origin without reading or writing the cache.
+subtest 'unavailable entropy disables the namespace cache and passes through' => sub {
+    my $preload = "$base/entropy-fail.so";
+    my $source = "$base/entropy-fail.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stddef.h>
+#include <sys/types.h>
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
+{
+    (void) buf;
+    (void) buflen;
+    (void) flags;
+    errno = EPERM;
+    return -1;
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $preload) == 0 or die 'cannot compile the entropy failure preload';
+
+    my $s = start_server('entropy-bypass', workers => 1, strict => 1,
+                         throttle => '60s', ld_preload => $preload,
+                         expected_severe => [
+                             qr/\[alert\].*cannot obtain random bytes from the operating system/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+
+    my $log = read_file("$s->{root}/error.log");
+    like($log, qr/\[alert\].*cannot obtain random bytes from the operating system/,
+         'startup reports the entropy failure explicitly');
+    like($log, qr/\[alert\].*namespace "objects": no safe cache epoch can be established/,
+         'startup names the affected namespace');
+    like($log, qr/\[alert\].*cache is disabled and requests pass through without caching/,
+         'startup announces the cache-disabled pass-through');
+
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'disabled', 'status exposes the disabled persistence');
+    is($view->{degraded_reason}, 'no-entropy', 'status names the entropy reason');
+
+    for my $round (1, 2) {
+        my $r = request($s, '/cache/warm');
+        is($r->{status}, 200, "origin answers while the cache is disabled (round $round)");
+        is($r->{content}, 'cache fixture warm', "response body reaches the client (round $round)");
+        is($r->{headers}{'x-cache'}, 'BYPASS', "nothing is served from the cache (round $round)");
+    }
+
+    my @cached = glob("$s->{cache}/*/*");
+    is(scalar @cached, 0, 'no cache entry is written while the cache is disabled');
+
+    my $purge = request($s, '/cache/warm', 'PURGE');
+    is($purge->{status}, 500, 'purge is refused while the cache is disabled');
+    like($purge->{content}, qr/cache_unavailable/, 'purge names the unavailable cache');
+    my $refresh = request($s, '/refresh', 'REFRESH', { 'X-Refresh-Key' => 'host:/warm' });
+    is($refresh->{status}, 500, 'refresh is refused while the cache is disabled');
+
+    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
+       'the state directory stays untouched');
+
+    stop_server($s);
+    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
+       'shutdown writes no snapshot, marker or epoch');
+};
+
 done_testing();

@@ -202,6 +202,16 @@ ngx_http_cache_purge_dispatch(ngx_http_request_t *r)
     conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
     key = r->cache->keys.elts;
     len = key[0].len;
+
+    if (conf->namespace != NULL
+        && ngx_http_cache_purge_namespace_bypassed(conf->namespace))
+    {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "ngx_cache_purge: namespace \"%V\" runs with its cache "
+                      "disabled; the purge request is refused",
+                      &conf->namespace->name);
+        return ngx_http_cache_purge_reply(r, NGX_PURGE_RESULT_CACHE_UNAVAILABLE);
+    }
     if ((conf->namespace != NULL && len > NGX_CACHE_PURGE_LOGICAL_KEY_MAX)
         || (conf->namespace == NULL && !conf->conf->purge_all
             && ((ngx_http_cache_purge_is_partial(r)
