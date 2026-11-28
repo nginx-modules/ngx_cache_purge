@@ -3655,9 +3655,8 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
     stop_server($s);
 
     # A directory at the lineage path keeps the parent trusted but makes
-    # poisoning fail, so the runtime demote must disable the cache.  Keep
-    # the committed bytes to prove later that nothing mutated them.
-    my $lineage = read_file("$s->{root}/purge-state.p4-lineage");
+    # poisoning fail, so the runtime demote disables the cache and
+    # quarantines the durable state.
     unlink "$s->{root}/purge-state.p4-lineage";
     mkdir "$s->{root}/purge-state.p4-lineage" or die "cannot block the lineage path: $!";
 
@@ -3677,20 +3676,18 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
        'purge is refused while the cache is disabled');
     stop_server($u);
 
-    # Remove the blocker and put the untouched record back, and clear the
-    # dirty marker the disabled shutdown left behind: the disabled run
-    # refused every mutation, so the committed snapshot is safe to restore.
-    rmdir "$u->{root}/purge-state.p4-lineage" or die "cannot unblock the lineage path: $!";
-    write_file("$u->{root}/purge-state.p4-lineage", $lineage);
-    chmod 0600, "$u->{root}/purge-state.p4-lineage"
-        or die "cannot restrict the restored lineage record: $!";
-    unlink "$u->{root}/purge-state/" . namespace_token('objects') . ".running";
+    # The unrevoked runtime demote quarantines the durable state: the
+    # shutdown removed the snapshot and the lineage record, so the final
+    # start can only rotate.
+    ok(!-e generation_state_path($u), 'the quarantined snapshot is gone');
+    ok(!-e "$u->{root}/purge-state.p4-lineage",
+       'the quarantined lineage record is gone');
 
     my $t = start_server('demote-parent', @watchdog_alert, %base);
-    is(namespace_view($t, 'objects')->{epoch}, $s_epoch,
-       'the final trusted start restores the untouched snapshot');
-    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
-       'the object was never invalidated durably, so it is served again');
+    isnt(namespace_view($t, 'objects')->{epoch}, $s_epoch,
+         'the final trusted start rotates instead of restoring');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the quarantined state cannot be restored');
     stop_server($t);
 
     # Parent trusted: the same demote poisons the lineage and keeps the
@@ -3973,6 +3970,8 @@ static int match(const char *path)
 {
     const char *file = getenv("FSYNC_FAIL_OPEN_SUBSTR");
     const char *dir = getenv("FSYNC_FAIL_DIR_SUBSTR");
+    const char *any = getenv("FD_TRACK_SUBSTR");
+    if (any && *any && strstr(path, any)) { return 1; }
     if (file && *file && strstr(path, file)) { return 1; }
     if (dir && *dir && strcmp(path, dir) == 0) { return 1; }
     return 0;
@@ -4010,14 +4009,30 @@ int open64(const char *path, int flags, ...)
     return track_open(path, (flags & O_CREAT) ? real_open64(path, flags, mode)
                                                : real_open64(path, flags));
 }
+static int (*real_close)(int);
 int fsync(int fd)
 {
     size_t i;
     if (real_fsync == NULL) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
+    if (!getenv("FSYNC_FAIL_OPEN_SUBSTR") && !getenv("FSYNC_FAIL_DIR_SUBSTR")) {
+        return real_fsync(fd);
+    }
     for (i = 0; i < ntracked; i++) {
         if (tracked[i] == fd) { errno = EIO; return -1; }
     }
     return real_fsync(fd);
+}
+int close(int fd)
+{
+    size_t i;
+    if (real_close == NULL) { real_close = dlsym(RTLD_NEXT, "close"); }
+    if (!getenv("CLOSE_FAIL_SUBSTR") || !*getenv("CLOSE_FAIL_SUBSTR")) {
+        return real_close(fd);
+    }
+    for (i = 0; i < ntracked; i++) {
+        if (tracked[i] == fd) { errno = EIO; return -1; }
+    }
+    return real_close(fd);
 }
 C
     system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
@@ -4189,6 +4204,210 @@ subtest 'repeated separators cannot alias state directories' => sub {
     like(read_file("$failed->{root}/process.log"),
          qr/\[emerg\].*use a separate directory per namespace/s,
          'a doubled-slash alias of an existing state path is rejected');
+};
+
+# A runtime demote that cannot revoke durable state has already accepted
+# uncommitted invalidations, so the old snapshot and lineage -- however
+# authentic -- must be quarantined from future restores.
+subtest 'an unrevoked runtime demote quarantines the durable state' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*durable state was quarantined/,
+    ]);
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/atfork-quarantine.pthread-trigger";
+    unlink $trigger;
+    my @pre = (ld_preload => $pthread_preload,
+               env => { PTHREAD_FAIL_TRIGGER => $trigger });
+
+    # 1. A trusted run commits a snapshot and lineage.
+    my $s = start_server('runtime-quarantine', %base, @pre);
+    warm($s);
+    stop_server($s);
+
+    # 2. A trusted boot restores them and accepts a PURGE that is never
+    # committed to disk.
+    my $t = start_server('runtime-quarantine', %base, @pre);
+    ok(!exists namespace_view($t, 'objects')->{persistence},
+       'the second trusted run restores the state');
+    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the demote');
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+
+    # 3. Both directories become untrusted; 4. the runtime demote cannot
+    # poison the lineage and disables the cache.
+    chmod 0777, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot open the state directories: $!";
+    write_file($trigger, '');
+    my @pids = live_workers($t);
+    kill 'TERM', $pids[0];
+    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
+          'the master did not respawn the worker', 20);
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'the demoted run passes through');
+
+    # 5. The disabled shutdown quarantines the durable state.
+    stop_server($t);
+    ok(!-e generation_state_path($t), 'the shutdown removed the snapshot');
+    ok(!-e lineage_path($t), 'the shutdown removed the lineage record');
+    like(read_file("$t->{root}/error.log"),
+         qr/durable state was quarantined.*operator/s,
+         'the quarantine names the operator reset');
+
+    # 6. A directory writer deletes the running marker; 7. the operator
+    # repairs only the directory permissions.
+    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
+    chmod 0755, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot repair the state directories: $!";
+
+    my $r = start_server('runtime-quarantine', %base, @pre);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the final trusted start cannot restore the quarantined state');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object never comes back');
+    stop_server($r);
+};
+
+# Contradictory committed states are not "nothing committed yet".
+subtest 'contradictory lineage and snapshot states are refused loudly' => sub {
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'contradictory-state';
+
+    # No lineage record, but the snapshot is a symlink: refuse loudly.
+    my $s = start_server($name, %base);
+    warm($s);
+    stop_server($s);
+    my $state = generation_state_path($s);
+    unlink $state;
+    symlink "$s->{root}/saved-snapshot", $state
+        or die "cannot link the snapshot: $!";
+    unlink lineage_path($s);
+    my $a = start_server($name, %base,
+                         expected_severe => [
+                             qr/\[alert\].*is a symbolic link; ignoring it/,
+                         ]);
+    like(read_file("$a->{root}/error.log"),
+         qr/\[warn\].*refusing to restore the persisted state/s,
+         'a missing record with a linked snapshot is refused loudly');
+    stop_server($a);
+    unlink $state;
+
+    # A valid lineage record proves a commit happened; a missing snapshot
+    # is a contradiction, not a fresh directory.
+    my @link_alert = (expected_severe => [
+        qr/\[alert\].*is a symbolic link; ignoring it/,
+    ]);
+    my $b = start_server($name, %base, @link_alert);
+    warm($b);
+    stop_server($b);
+    unlink generation_state_path($b);
+    my $c = start_server($name, %base, @link_alert);
+    like(read_file("$c->{root}/error.log"),
+         qr/\[warn\].*refusing to restore the persisted state/s,
+         'a valid record with a missing snapshot is refused loudly');
+    stop_server($c);
+};
+
+# Each post-collision durability failure disables through its own branch:
+# the running marker must keep its directory fsync, and every variant
+# must reach and log its specific failure.
+subtest 'each unproven-epoch durability failure names its branch' => sub {
+    my %fixed = (ld_preload => $fixed_epoch_preload,
+                 env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
+
+    # File fsync failure on the spare marker (file injection only, so the
+    # dirty-path running marker creation succeeds first).
+    my $s = start_server('epoch-file-fsync', workers => 1, strict => 1,
+                         throttle => '60s', %fixed);
+    warm($s);
+    kill 'KILL', -$s->{pid};
+    waitpid($s->{pid}, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+    write_file("$s->{root}/purge-state/1111111111", '');
+    my $f = start_server('epoch-file-fsync', workers => 1, strict => 1,
+                         throttle => '60s', %fixed,
+                         ld_preload => "$fixed_epoch_preload:$fsync_preload",
+                         env => {
+                             FIXED_EPOCH_1 => 1111111111,
+                             FIXED_EPOCH_2 => 2222222222,
+                             FSYNC_FAIL_OPEN_SUBSTR => 'purge-state/2222222222',
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*cannot sync the new epoch/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
+    like(read_file("$f->{root}/error.log"),
+         qr/\[alert\].*cannot sync the new epoch.*cache is disabled/s,
+         'the spare file fsync failure names its branch');
+    is(namespace_view($f, 'objects')->{persistence}, 'disabled',
+       'the file fsync failure disables the cache');
+    stop_server($f);
+
+    # Directory fsync failure after a successful spare marker: reach the
+    # epoch directory fsync via a clean boot whose snapshot was removed
+    # (valid record, missing snapshot -> cold rotation).
+    my $d = start_server('epoch-dir-fsync', workers => 1, strict => 1,
+                         throttle => '60s', %fixed);
+    warm($d);
+    stop_server($d);
+    unlink generation_state_path($d);
+    write_file("$d->{root}/purge-state/1111111111", '');
+    my $g = start_server('epoch-dir-fsync', workers => 1, strict => 1,
+                         throttle => '60s', %fixed,
+                         ld_preload => "$fixed_epoch_preload:$fsync_preload",
+                         env => {
+                             FIXED_EPOCH_1 => 1111111111,
+                             FIXED_EPOCH_2 => 2222222222,
+                             FSYNC_FAIL_DIR_SUBSTR => "$d->{root}/purge-state",
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*cannot sync the state directory/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
+    like(read_file("$g->{root}/error.log"),
+         qr/\[alert\].*cannot sync the state directory.*cache is disabled/s,
+         'the epoch directory fsync failure names its branch');
+    is(namespace_view($g, 'objects')->{persistence}, 'disabled',
+       'the directory fsync failure disables the cache');
+    stop_server($g);
+
+    # Close failure on the spare marker.
+    my $h = start_server('epoch-close', workers => 1, strict => 1,
+                         throttle => '60s', %fixed);
+    warm($h);
+    kill 'KILL', -$h->{pid};
+    waitpid($h->{pid}, 0);
+    delete $h->{pid};
+    $h->{stopped} = [];
+    stop_origin($h);
+    write_file("$h->{root}/purge-state/1111111111", '');
+    my $k = start_server('epoch-close', workers => 1, strict => 1,
+                         throttle => '60s', %fixed,
+                         ld_preload => "$fixed_epoch_preload:$fsync_preload",
+                         env => {
+                             FIXED_EPOCH_1 => 1111111111,
+                             FIXED_EPOCH_2 => 2222222222,
+                             FD_TRACK_SUBSTR => 'purge-state/2222222222',
+                             CLOSE_FAIL_SUBSTR => '1',
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*cannot close the new epoch/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
+    like(read_file("$k->{root}/error.log"),
+         qr/\[alert\].*cannot close the new epoch.*cache is disabled/s,
+         'the spare close failure names its branch');
+    is(namespace_view($k, 'objects')->{persistence}, 'disabled',
+       'the close failure disables the cache');
+    stop_server($k);
 };
 
 done_testing();

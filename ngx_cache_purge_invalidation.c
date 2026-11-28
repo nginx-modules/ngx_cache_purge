@@ -986,14 +986,23 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
                                                NGX_CACHE_PURGE_STATE_SUFFIX,
                                                0, path, sizeof(path)) == NGX_OK)
         {
-            ngx_fd_t  sfd;
+            ngx_fd_t   sfd;
+            ngx_err_t  serr;
 
             sfd = ngx_open_file(path,
                                 NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
                                 |NGX_CACHE_PURGE_OPEN_NONBLOCK,
                                 NGX_FILE_OPEN, 0);
             if (sfd == NGX_INVALID_FILE) {
-                return NGX_AGAIN;
+                serr = ngx_errno;
+                if (ngx_http_cache_purge_open_refused_link(serr)) {
+                    ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, serr,
+                                  "ngx_cache_purge: \"%s\" is a symbolic "
+                                  "link; ignoring it and rotating the epoch "
+                                  "of namespace \"%V\"", path, &ns->name);
+                }
+                /* Only a genuinely fresh directory is silent. */
+                return serr == NGX_ENOENT ? NGX_AGAIN : NGX_DECLINED;
             }
             (void) ngx_close_file(sfd);
         }
@@ -1059,7 +1068,11 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
                           "ignoring it and rotating the epoch of namespace "
                           "\"%V\"", path, &ns->name);
         }
-        return ngx_errno == NGX_ENOENT ? NGX_AGAIN : NGX_DECLINED;
+        /*
+         * The valid record proves a commit existed; a missing snapshot is
+         * a contradiction, not a fresh directory.
+         */
+        return NGX_DECLINED;
     }
 
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
@@ -2381,6 +2394,39 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
         namespaces = cmcf->namespaces.elts;
 
         for (i = 0; i < cmcf->namespaces.nelts; i++) {
+#if !(NGX_WIN32)
+            if (namespaces[i]->persistence == NGX_CACHE_PURGE_PERSISTENCE_DISABLED
+                && namespaces[i]->quarantine)
+            {
+                u_char  state_path[NGX_MAX_PATH + 1];
+                u_char  lineage_path[NGX_MAX_PATH + 1];
+
+                if (ngx_http_cache_purge_state_path(namespaces[i],
+                                                    NGX_CACHE_PURGE_STATE_SUFFIX,
+                                                    0, state_path,
+                                                    sizeof(state_path)) == NGX_OK)
+                {
+                    (void) ngx_delete_file(state_path);
+                }
+                if (ngx_http_cache_purge_lineage_path(namespaces[i],
+                                                      lineage_path,
+                                                      sizeof(lineage_path))
+                    == NGX_OK)
+                {
+                    if (ngx_delete_file(lineage_path) == NGX_FILE_ERROR) {
+                        (void) rmdir((const char *) lineage_path);
+                    }
+                }
+                ngx_log_error(NGX_LOG_WARN, namespaces[i]->zone->shm.log, 0,
+                              "ngx_cache_purge: namespace \"%V\": the "
+                              "durable state was quarantined because a "
+                              "runtime demote could not revoke it; "
+                              "automatic restore is disabled until the "
+                              "operator resets the state or configures a "
+                              "new state path",
+                              &namespaces[i]->name);
+            }
+#endif
             /* Degraded and disabled namespaces own no on-disk artifacts. */
             if (namespaces[i]->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE)
             {
@@ -3177,6 +3223,12 @@ ngx_http_cache_purge_namespace_demote(ngx_http_cache_purge_namespace_t *ns,
     if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
         || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
     {
+        /*
+         * The run already accepted uncommitted invalidations and the
+         * durable state could not be revoked: quarantine it at shutdown
+         * so no future boot restores mutations this run lost.
+         */
+        ns->quarantine = 1;
         (void) ngx_http_cache_purge_namespace_disable_cache(ns, reason);
         return;
     }

@@ -24,6 +24,15 @@ typedef struct {
      */
     ngx_uint_t                          persistence;
     ngx_uint_t                          degraded_reason;
+    /*
+     * Set when a runtime demote could not revoke durable state: the
+     * shutdown then quarantines (deletes) the snapshot and the lineage
+     * record so no future boot can restore mutations this run accepted
+     * but never committed.  Boot-time disables never set this: they
+     * accepted no mutations, so the previous committed state stays
+     * restorable.
+     */
+    ngx_flag_t                          quarantine;
 } ngx_http_cache_purge_namespace_t;
 
 #define NGX_CACHE_PURGE_LOGICAL_KEY_MAX  8096
