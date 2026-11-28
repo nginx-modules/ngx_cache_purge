@@ -3648,6 +3648,7 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
         qr/\[alert\].*cannot create the shutdown watchdog/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*revoked.*operator|.*tombstone/,
     ]);
     my $s = start_server('demote-parent', %base);
     warm($s);
@@ -3676,19 +3677,20 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
        'purge is refused while the cache is disabled');
     stop_server($u);
 
-    # The unrevoked runtime demote quarantines the durable state: the
-    # shutdown removed the snapshot and the lineage record, so the final
-    # start can only rotate.
-    ok(!-e generation_state_path($u), 'the quarantined snapshot is gone');
-    ok(!-e "$u->{root}/purge-state.p4-lineage",
-       'the quarantined lineage record is gone');
+    # The unrevoked runtime demote revoked the durable state in the
+    # independent control location; the snapshot and lineage are never
+    # deleted, and the tombstone blocks any later restore.
+    ok(-e generation_state_path($u), 'the snapshot is never deleted');
+    ok(-e "$u->{root}/purge-state.p4-lineage",
+       'the lineage record is never deleted');
 
     my $t = start_server('demote-parent', @watchdog_alert, %base);
     isnt(namespace_view($t, 'objects')->{epoch}, $s_epoch,
          'the final trusted start rotates instead of restoring');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
-       'the quarantined state cannot be restored');
+       'the revoked state cannot be restored');
     stop_server($t);
+    unlink tombstone_path($t);
 
     # Parent trusted: the same demote poisons the lineage and keeps the
     # in-memory cache running.
@@ -4209,70 +4211,14 @@ subtest 'repeated separators cannot alias state directories' => sub {
 # A runtime demote that cannot revoke durable state has already accepted
 # uncommitted invalidations, so the old snapshot and lineage -- however
 # authentic -- must be quarantined from future restores.
-subtest 'an unrevoked runtime demote quarantines the durable state' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
-
-    my @watchdog = (expected_severe => [
-        qr/\[alert\].*cannot create the shutdown watchdog/,
-        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
-        qr/\[alert\].*shutdown watchdog is unavailable/,
-        qr/\[alert\].*no safe cache epoch can be established/,
-        qr/\[warn\].*durable state was quarantined/,
-    ]);
-    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
-                @watchdog);
-    my $trigger = "$base/atfork-quarantine.pthread-trigger";
-    unlink $trigger;
-    my @pre = (ld_preload => $pthread_preload,
-               env => { PTHREAD_FAIL_TRIGGER => $trigger });
-
-    # 1. A trusted run commits a snapshot and lineage.
-    my $s = start_server('runtime-quarantine', %base, @pre);
-    warm($s);
-    stop_server($s);
-
-    # 2. A trusted boot restores them and accepts a PURGE that is never
-    # committed to disk.
-    my $t = start_server('runtime-quarantine', %base, @pre);
-    ok(!exists namespace_view($t, 'objects')->{persistence},
-       'the second trusted run restores the state');
-    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
-       'the purge is accepted before the demote');
-    my $epoch = namespace_view($t, 'objects')->{epoch};
-
-    # 3. Both directories become untrusted; 4. the runtime demote cannot
-    # poison the lineage and disables the cache.
-    chmod 0777, $t->{root}, "$t->{root}/purge-state"
-        or die "cannot open the state directories: $!";
-    write_file($trigger, '');
-    my @pids = live_workers($t);
-    kill 'TERM', $pids[0];
-    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
-          'the master did not respawn the worker', 20);
-    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
-       'the demoted run passes through');
-
-    # 5. The disabled shutdown quarantines the durable state.
-    stop_server($t);
-    ok(!-e generation_state_path($t), 'the shutdown removed the snapshot');
-    ok(!-e lineage_path($t), 'the shutdown removed the lineage record');
-    like(read_file("$t->{root}/error.log"),
-         qr/durable state was quarantined.*operator/s,
-         'the quarantine names the operator reset');
-
-    # 6. A directory writer deletes the running marker; 7. the operator
-    # repairs only the directory permissions.
-    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
-    chmod 0755, $t->{root}, "$t->{root}/purge-state"
-        or die "cannot repair the state directories: $!";
-
-    my $r = start_server('runtime-quarantine', %base, @pre);
-    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
-         'the final trusted start cannot restore the quarantined state');
-    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
-       'the purged object never comes back');
-    stop_server($r);
-};
+# The non-destructive revocation record lives in an independent
+# master-private control location and is never deleted by the module.
+sub tombstone_path {
+    my ($s) = @_;
+    require Digest::SHA;
+    return '/var/lib/ngx-cache-purge/'
+        . Digest::SHA::sha1_hex("$s->{root}/purge-state") . '.tomb';
+}
 
 # Contradictory committed states are not "nothing committed yet".
 subtest 'contradictory lineage and snapshot states are refused loudly' => sub {
@@ -4408,6 +4354,274 @@ subtest 'each unproven-epoch durability failure names its branch' => sub {
     is(namespace_view($k, 'objects')->{persistence}, 'disabled',
        'the close failure disables the cache');
     stop_server($k);
+};
+
+# A runtime demote that cannot revoke durable state writes its revocation
+# immediately: the tombstone in the control directory survives crashes,
+# blocked artifacts, and reloads, and the snapshot and lineage are never
+# deleted.
+subtest 'an unrevoked runtime demote revokes through an independent tombstone' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/tombstone.pthread-trigger";
+    unlink $trigger;
+    my @pre = (ld_preload => $pthread_preload,
+               env => { PTHREAD_FAIL_TRIGGER => $trigger });
+
+    my $s = start_server('tombstone-revocation', %base, @pre);
+    warm($s);
+    stop_server($s);
+
+    my $t = start_server('tombstone-revocation', %base, @pre);
+    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the demote');
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+
+    chmod 0777, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot open the state directories: $!";
+    write_file($trigger, '');
+    my @pids = live_workers($t);
+    kill 'TERM', $pids[0];
+    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
+          'the master did not respawn the worker', 20);
+    unlink $trigger;
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'the demoted run passes through');
+
+    # The revocation was written immediately, before any shutdown.
+    ok(-f tombstone_path($t), 'the tombstone exists before the shutdown');
+    my $tomb = eval { read_file(tombstone_path($t)) } || '';
+    like($tomb, qr/\Q$t->{root}\/purge-state\E/,
+         'the tombstone names its state path');
+
+    stop_server($t);
+    ok(-e generation_state_path($t),
+       'the shutdown never deletes the snapshot');
+    ok(-e lineage_path($t), 'the shutdown never deletes the lineage record');
+
+    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
+    chmod 0755, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot repair the state directories: $!";
+
+    my $r = start_server('tombstone-revocation', %base, @pre);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the final trusted start cannot restore the revoked state');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object never comes back');
+    like(read_file("$r->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*operator/s,
+         'the refusal names the operator reset');
+    warm($r);
+    stop_server($r);
+
+    # Operator reset: removing the tombstone (and the revoked state, as
+    # documented) starts a fresh lineage and warm restarts work again.
+    unlink tombstone_path($r);
+    unlink glob("$r->{root}/purge-state/*");
+    unlink "$r->{root}/purge-state/.lock", lineage_path($r);
+
+    my $w = start_server('tombstone-revocation', %base, @pre);
+    is(request($w, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the reset run starts cold');
+    warm($w);
+    my $w_epoch = namespace_view($w, 'objects')->{epoch};
+    stop_server($w);
+    my $v = start_server('tombstone-revocation', %base, @pre);
+    is(namespace_view($v, 'objects')->{epoch}, $w_epoch,
+       'after the operator reset the warm restart works again');
+    stop_server($v);
+};
+
+# The tombstone survives a crash of the demoted master.
+subtest 'the revocation survives a crash of the demoted master' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/tombstone-crash.pthread-trigger";
+    unlink $trigger;
+    my @pre = (ld_preload => $pthread_preload,
+               env => { PTHREAD_FAIL_TRIGGER => $trigger });
+
+    my $s = start_server('tombstone-crash', %base, @pre);
+    warm($s);
+    stop_server($s);
+    my $t = start_server('tombstone-crash', %base, @pre);
+    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the demote');
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+
+    chmod 0777, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot open the state directories: $!";
+    write_file($trigger, '');
+    my @pids = live_workers($t);
+    kill 'TERM', $pids[0];
+    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
+          'the master did not respawn the worker', 20);
+    unlink $trigger;
+    ok(-f tombstone_path($t), 'the tombstone was written before the crash');
+
+    # Crash: the shutdown never runs.
+    my $master = $t->{pid};
+    kill 'KILL', -$master;
+    waitpid($master, 0);
+    delete $t->{pid};
+    $t->{stopped} = [];
+    stop_origin($t);
+    ok(-f tombstone_path($t), 'the tombstone survived the crash');
+
+    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
+    chmod 0755, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot repair the state directories: $!";
+
+    my $r = start_server('tombstone-crash', %base, @pre);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the crashed demote still cannot be restored');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object stays purged after the crash');
+    stop_server($r);
+    unlink tombstone_path($r);
+};
+
+# Tombstone writes cannot be blocked by games in the untrusted state
+# directory: the attacker saves the authentic files, blocks the paths with
+# non-empty directories, and restores everything afterwards.
+subtest 'blocked revocation artifacts still leave the tombstone effective' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/tombstone-blocked.pthread-trigger";
+    unlink $trigger;
+    my @pre = (ld_preload => $pthread_preload,
+               env => { PTHREAD_FAIL_TRIGGER => $trigger });
+
+    my $s = start_server('tombstone-blocked', %base, @pre);
+    warm($s);
+    stop_server($s);
+    my $t = start_server('tombstone-blocked', %base, @pre);
+    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the demote');
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+
+    # The window: both directories writable; the authentic files are
+    # saved away and replaced with non-empty directories, so even the
+    # poison rename fails.
+    chmod 0777, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot open the state directories: $!";
+    my $state = generation_state_path($t);
+    rename $state, "$t->{root}/saved-state" or die "cannot save the snapshot: $!";
+    rename lineage_path($t), "$t->{root}/saved-lineage"
+        or die "cannot save the lineage record: $!";
+    mkdir "$state.d" or die $!;
+    mkdir lineage_path($t) . ".d" or die $!;
+    write_file("$state.d/keep", '');
+    write_file(lineage_path($t) . ".d/keep", '');
+    rename "$state.d", $state or die $!;
+    rename lineage_path($t) . ".d", lineage_path($t) or die $!;
+
+    write_file($trigger, '');
+    my @pids = live_workers($t);
+    kill 'TERM', $pids[0];
+    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
+          'the master did not respawn the worker', 20);
+    unlink $trigger;
+    ok(-f tombstone_path($t),
+       'the tombstone was written despite the blocked artifacts');
+
+    stop_server($t);
+
+    # The attacker removes the blockers, restores the authentic files,
+    # and deletes the running marker.
+    unlink "$state/keep", lineage_path($t) . "/keep";
+    rmdir $state or die $!;
+    rmdir lineage_path($t) or die $!;
+    rename "$t->{root}/saved-state", $state or die $!;
+    rename "$t->{root}/saved-lineage", lineage_path($t) or die $!;
+    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
+    chmod 0755, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot repair the state directories: $!";
+
+    my $r = start_server('tombstone-blocked', %base, @pre);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the restored authentic pair is still refused');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object never comes back');
+    stop_server($r);
+    unlink tombstone_path($r);
+};
+
+# The revocation state survives a reload of the demoted master.
+subtest 'the revocation survives a reload of the demoted master' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my @watchdog = (expected_severe => [
+        qr/\[alert\].*cannot create the shutdown watchdog/,
+        qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
+        qr/\[alert\].*shutdown watchdog is unavailable/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
+                @watchdog);
+    my $trigger = "$base/tombstone-reload.pthread-trigger";
+    unlink $trigger;
+    my @pre = (ld_preload => $pthread_preload,
+               env => { PTHREAD_FAIL_TRIGGER => $trigger });
+
+    my $s = start_server('tombstone-reload', %base, @pre);
+    warm($s);
+    stop_server($s);
+    my $t = start_server('tombstone-reload', %base, @pre);
+    is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the demote');
+    my $epoch = namespace_view($t, 'objects')->{epoch};
+
+    chmod 0777, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot open the state directories: $!";
+    write_file($trigger, '');
+    my @pids = live_workers($t);
+    kill 'TERM', $pids[0];
+    await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
+          'the master did not respawn the worker', 20);
+    unlink $trigger;
+    ok(-f tombstone_path($t), 'the tombstone was written before the reload');
+
+    reload_server($t);
+    is(namespace_view($t, 'objects')->{persistence}, 'disabled',
+       'the reload keeps the disabled mode');
+    stop_server($t);
+
+    unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
+    chmod 0755, $t->{root}, "$t->{root}/purge-state"
+        or die "cannot repair the state directories: $!";
+
+    my $r = start_server('tombstone-reload', %base, @pre);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the reloaded demote still cannot be restored');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object stays purged after the reload');
+    stop_server($r);
+    unlink tombstone_path($r);
 };
 
 done_testing();

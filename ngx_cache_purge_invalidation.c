@@ -38,6 +38,7 @@ struct ngx_http_cache_purge_generation_s {
      */
     ngx_uint_t                   persistence;
     ngx_uint_t                   degraded_reason;
+    ngx_uint_t                   quarantine;
     ngx_str_t                    state_path;
     ngx_http_cache_purge_rule_t  *exact, *prefix, *allocated, *tail, *garbage;
 };
@@ -99,7 +100,7 @@ static void ngx_http_cache_purge_generation_reset(
 #define NGX_CACHE_PURGE_LOCK_NAME      ".lock"
 #define NGX_CACHE_PURGE_STATE_MAGIC    0x4e435047u  /* "NCPG" */
 #define NGX_CACHE_PURGE_STATE_VERSION  2
-#define NGX_CACHE_PURGE_NAMESPACE_VERSION  6
+#define NGX_CACHE_PURGE_NAMESPACE_VERSION  7
 #define NGX_CACHE_PURGE_STATE_MAX      (64 * 1024 * 1024)
 #define NGX_CACHE_PURGE_STATE_HEADER   64
 #define NGX_CACHE_PURGE_STATE_CRC      56
@@ -704,6 +705,19 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 #define NGX_CACHE_PURGE_LINEAGE_SIZE     58
 #define NGX_CACHE_PURGE_LINEAGE_DIGEST   (NGX_CACHE_PURGE_LINEAGE_SIZE - 24)
 
+/*
+ * Independent revocation records.  A runtime demote that cannot revoke
+ * durable state writes a tombstone into a dedicated master-private
+ * control directory -- a fixed system location, not a sibling of the
+ * state directory, so games against the state directory or its parent
+ * cannot block or roll the revocation back.  Tombstones are never
+ * deleted by the module; removing one is the documented operator reset.
+ */
+#define NGX_CACHE_PURGE_CONTROL_DIR      "/var/lib/ngx-cache-purge"
+#define NGX_CACHE_PURGE_TOMB_SUFFIX      ".tomb"
+#define NGX_CACHE_PURGE_TOMB_MAGIC       0x50345554u  /* "P4UT" */
+#define NGX_CACHE_PURGE_TOMB_VERSION     1
+
 static ngx_int_t
 ngx_http_cache_purge_lineage_path(ngx_http_cache_purge_namespace_t *ns,
     u_char *buf, size_t size)
@@ -1132,6 +1146,265 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
     return NGX_OK;
 }
 #endif
+
+
+static ngx_int_t
+ngx_http_cache_purge_control_dir_ready(void)
+{
+    u_char           path[NGX_MAX_PATH + 1];
+    ngx_file_info_t  fi;
+
+    ngx_cpystrn(path, (u_char *) NGX_CACHE_PURGE_CONTROL_DIR, sizeof(path));
+
+    if (ngx_file_info(path, &fi) == NGX_FILE_ERROR) {
+        if (ngx_errno != NGX_ENOENT) {
+            return NGX_ERROR;
+        }
+        if (ngx_create_dir(path, 0700) == NGX_FILE_ERROR) {
+            ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, ngx_errno,
+                          "ngx_cache_purge: cannot create the control "
+                          "directory \"%s\"", path);
+            return NGX_ERROR;
+        }
+        if (ngx_file_info(path, &fi) == NGX_FILE_ERROR) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (!ngx_is_dir(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & (S_IWGRP|S_IWOTH)) != 0)
+    {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_tombstone_path(ngx_http_cache_purge_namespace_t *ns,
+    u_char *buf, size_t size)
+{
+    u_char      hash[20];
+    ngx_sha1_t  sha;
+    u_char     *p, *last;
+
+    if (sizeof(NGX_CACHE_PURGE_CONTROL_DIR) - 1 + 1 + 40
+        + sizeof(NGX_CACHE_PURGE_TOMB_SUFFIX) > size)
+    {
+        return NGX_ERROR;
+    }
+
+    ngx_sha1_init(&sha);
+    ngx_sha1_update(&sha, ns->state_path->name.data, ns->state_path->name.len);
+    ngx_sha1_final(hash, &sha);
+
+    last = buf + size;
+    p = ngx_cpymem(buf, NGX_CACHE_PURGE_CONTROL_DIR,
+                   sizeof(NGX_CACHE_PURGE_CONTROL_DIR) - 1);
+    *p++ = '/';
+    p = ngx_hex_dump(p, hash, 20);
+    p = ngx_cpymem(p, NGX_CACHE_PURGE_TOMB_SUFFIX,
+                   sizeof(NGX_CACHE_PURGE_TOMB_SUFFIX) - 1);
+    if (p >= last) {
+        return NGX_ERROR;
+    }
+    *p = '\0';
+    return NGX_OK;
+}
+
+
+/*
+ * Write the revocation record immediately, while the demoting master is
+ * still alive: a later crash or reload must not lose it.  The write is
+ * best effort with real error reporting; the caller mirrors the state
+ * into shared memory when it fails.
+ */
+static ngx_int_t
+ngx_http_cache_purge_tombstone_write(ngx_http_cache_purge_namespace_t *ns)
+{
+    u_char      path[NGX_MAX_PATH + 1];
+    u_char      tmp[NGX_MAX_PATH + 1];
+    u_char      record[12 + NGX_MAX_PATH];
+    u_char     *p;
+    ngx_fd_t    fd;
+    ssize_t     n;
+    size_t      total;
+
+    if (ngx_http_cache_purge_control_dir_ready() != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\": cannot prepare "
+                      "the control directory \"" NGX_CACHE_PURGE_CONTROL_DIR
+                      "\" for the revocation record", &ns->name);
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_cache_purge_tombstone_path(ns, path, sizeof(path))
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    p = ngx_snprintf(tmp, sizeof(tmp) - 1, "%s.%P.tmp", path, ngx_pid);
+    if (p >= tmp + sizeof(tmp) - 1) {
+        return NGX_ERROR;
+    }
+    *p = '\0';
+
+    /* A stale tmp from an earlier attempt must not fail the revocation. */
+    (void) ngx_delete_file(tmp);
+
+    fd = ngx_open_file(tmp, NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+                       NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot create \"%s\"", tmp);
+        return NGX_ERROR;
+    }
+
+    (void) ngx_http_cache_purge_put32(record, NGX_CACHE_PURGE_TOMB_MAGIC);
+    (void) ngx_http_cache_purge_put32(record + 4, NGX_CACHE_PURGE_TOMB_VERSION);
+    (void) ngx_http_cache_purge_put32(record + 8,
+                                      (uint32_t) ns->state_path->name.len);
+    ngx_memcpy(record + 12, ns->state_path->name.data,
+               ns->state_path->name.len);
+
+    total = 12 + ns->state_path->name.len;
+    n = ngx_write_fd(fd, record, total);
+    if (n != (ssize_t) total) {
+        (void) ngx_close_file(fd);
+        (void) ngx_delete_file(tmp);
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot write \"%s\"", tmp);
+        return NGX_ERROR;
+    }
+
+    if (fsync(fd) == -1) {
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot sync \"%s\"", tmp);
+        (void) ngx_close_file(fd);
+        (void) ngx_delete_file(tmp);
+        return NGX_ERROR;
+    }
+    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot close \"%s\"", tmp);
+        (void) ngx_delete_file(tmp);
+        return NGX_ERROR;
+    }
+    if (ngx_rename_file(tmp, path) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot replace \"%s\"", path);
+        (void) ngx_delete_file(tmp);
+        return NGX_ERROR;
+    }
+
+    /*
+     * Directory fsync for the rename is best effort: the tombstone file
+     * itself is already fsynced, and a filesystem that refuses directory
+     * fsync must not turn the revocation into a failure.
+     */
+    {
+        ngx_fd_t  dfd;
+
+        dfd = ngx_open_file((u_char *) NGX_CACHE_PURGE_CONTROL_DIR,
+                            NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+        if (dfd != NGX_INVALID_FILE) {
+            if (fsync(dfd) == -1) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot sync the control "
+                              "directory for the revocation record");
+            }
+            if (ngx_close_file(dfd) == NGX_FILE_ERROR) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot close the control "
+                              "directory after the revocation record");
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * NGX_OK: no tombstone forbids the restore (or the control directory
+ * does not exist yet, so nothing was ever revoked).  NGX_DECLINED: a
+ * tombstone names this state path, or the control directory itself is
+ * not master-private; either way automatic restore must not happen.
+ */
+static ngx_int_t
+ngx_http_cache_purge_tombstone_check(ngx_http_cache_purge_namespace_t *ns)
+{
+    u_char           path[NGX_MAX_PATH + 1];
+    u_char           header[12];
+    u_char           stored[NGX_MAX_PATH + 1];
+    uint32_t         len;
+    ngx_fd_t         fd;
+    ssize_t          n;
+    ngx_file_info_t  fi;
+    ngx_err_t        err;
+
+    if (ngx_file_info((u_char *) NGX_CACHE_PURGE_CONTROL_DIR, &fi)
+        == NGX_FILE_ERROR)
+    {
+        return ngx_errno == NGX_ENOENT ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (!ngx_is_dir(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & (S_IWGRP|S_IWOTH)) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_tombstone_path(ns, path, sizeof(path))
+        != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
+    fd = ngx_open_file(path, NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+                       |NGX_CACHE_PURGE_OPEN_NONBLOCK,
+                       NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
+        err = ngx_errno;
+        return err == NGX_ENOENT ? NGX_OK : NGX_DECLINED;
+    }
+
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
+        || !ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0)
+    {
+        (void) ngx_close_file(fd);
+        return NGX_DECLINED;
+    }
+
+    n = ngx_read_fd(fd, header, sizeof(header));
+    if (n != (ssize_t) sizeof(header)
+        || ngx_http_cache_purge_get32(header) != NGX_CACHE_PURGE_TOMB_MAGIC
+        || ngx_http_cache_purge_get32(header + 4) != NGX_CACHE_PURGE_TOMB_VERSION)
+    {
+        (void) ngx_close_file(fd);
+        return NGX_DECLINED;
+    }
+
+    len = ngx_http_cache_purge_get32(header + 8);
+    if (len == 0 || len > sizeof(stored) - 1) {
+        (void) ngx_close_file(fd);
+        return NGX_DECLINED;
+    }
+
+    n = ngx_read_fd(fd, stored, len);
+    (void) ngx_close_file(fd);
+    if (n != (ssize_t) len
+        || len != ns->state_path->name.len
+        || ngx_memcmp(stored, ns->state_path->name.data, len) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+    return NGX_DECLINED;
+}
 
 
 static ngx_int_t
@@ -2213,7 +2486,12 @@ ngx_http_cache_purge_generation_boot_namespace(
          * restored; the run starts cold and rebuilds the record, and the
          * operator resets the state to get warm restarts back.
          */
-        lineage = ngx_http_cache_purge_state_parent_trusted(ns);
+        lineage = ns->quarantine || state->quarantine
+                  ? NGX_DECLINED
+                  : ngx_http_cache_purge_tombstone_check(ns);
+        if (lineage == NGX_OK) {
+            lineage = ngx_http_cache_purge_state_parent_trusted(ns);
+        }
         if (lineage == NGX_OK) {
             lineage = ngx_http_cache_purge_lineage_check(ns);
         }
@@ -2225,12 +2503,13 @@ ngx_http_cache_purge_generation_boot_namespace(
                           "ngx_cache_purge: namespace \"%V\": refusing to "
                           "restore the persisted state; the state directory "
                           "cannot prove that no untrusted run happened since "
-                          "the snapshot was committed (poisoned, missing or "
-                          "mismatched trusted lineage record, or an "
-                          "untrusted parent directory); starting cold with a "
-                          "new epoch; to re-enable warm restarts, delete the "
-                          "state files or configure a new state path and "
-                          "restart nginx", &ns->name);
+                          "the snapshot was committed (revoked by a runtime "
+                          "demote, poisoned or mismatched trusted lineage "
+                          "record, or an untrusted parent directory); "
+                          "starting cold with a new epoch; to re-enable "
+                          "warm restarts, the operator deletes the state "
+                          "files or configures a new state path and "
+                          "restarts nginx", &ns->name);
         }
         /* NGX_AGAIN: nothing committed yet; start cold silently. */
 #endif
@@ -2394,39 +2673,6 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
         namespaces = cmcf->namespaces.elts;
 
         for (i = 0; i < cmcf->namespaces.nelts; i++) {
-#if !(NGX_WIN32)
-            if (namespaces[i]->persistence == NGX_CACHE_PURGE_PERSISTENCE_DISABLED
-                && namespaces[i]->quarantine)
-            {
-                u_char  state_path[NGX_MAX_PATH + 1];
-                u_char  lineage_path[NGX_MAX_PATH + 1];
-
-                if (ngx_http_cache_purge_state_path(namespaces[i],
-                                                    NGX_CACHE_PURGE_STATE_SUFFIX,
-                                                    0, state_path,
-                                                    sizeof(state_path)) == NGX_OK)
-                {
-                    (void) ngx_delete_file(state_path);
-                }
-                if (ngx_http_cache_purge_lineage_path(namespaces[i],
-                                                      lineage_path,
-                                                      sizeof(lineage_path))
-                    == NGX_OK)
-                {
-                    if (ngx_delete_file(lineage_path) == NGX_FILE_ERROR) {
-                        (void) rmdir((const char *) lineage_path);
-                    }
-                }
-                ngx_log_error(NGX_LOG_WARN, namespaces[i]->zone->shm.log, 0,
-                              "ngx_cache_purge: namespace \"%V\": the "
-                              "durable state was quarantined because a "
-                              "runtime demote could not revoke it; "
-                              "automatic restore is disabled until the "
-                              "operator resets the state or configures a "
-                              "new state path",
-                              &namespaces[i]->name);
-            }
-#endif
             /* Degraded and disabled namespaces own no on-disk artifacts. */
             if (namespaces[i]->persistence != NGX_CACHE_PURGE_PERSISTENCE_ACTIVE)
             {
@@ -2636,6 +2882,7 @@ ngx_http_cache_purge_generation_init(ngx_shm_zone_t *zone, void *data)
          */
         ns->persistence = state->persistence;
         ns->degraded_reason = state->degraded_reason;
+        ns->quarantine = state->quarantine;
         return NGX_OK;
     }
 
@@ -3225,10 +3472,34 @@ ngx_http_cache_purge_namespace_demote(ngx_http_cache_purge_namespace_t *ns,
     {
         /*
          * The run already accepted uncommitted invalidations and the
-         * durable state could not be revoked: quarantine it at shutdown
-         * so no future boot restores mutations this run lost.
+         * durable state could not be revoked.  Revoke it immediately in
+         * the independent control location so the revocation survives a
+         * crash; mirror it into shared memory for reloads and as the
+         * documented fallback when the write fails.
          */
+        if (ngx_http_cache_purge_tombstone_write(ns) == NGX_OK) {
+            ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                          "ngx_cache_purge: namespace \"%V\": a runtime "
+                          "demote could not revoke durable state; a "
+                          "tombstone in \"" NGX_CACHE_PURGE_CONTROL_DIR
+                          "\" now forbids automatic restore until the "
+                          "operator removes it", &ns->name);
+        } else {
+            ngx_log_error(NGX_LOG_ERR, ns->zone->shm.log, 0,
+                          "ngx_cache_purge: namespace \"%V\": could not "
+                          "record the revocation; automatic restore stays "
+                          "disabled until the operator resets the state",
+                          &ns->name);
+        }
         ns->quarantine = 1;
+        if (ns->shared != NULL) {
+            ngx_slab_pool_t  *slab;
+
+            slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
+            ngx_shmtx_lock(&slab->mutex);
+            ns->shared->quarantine = 1;
+            ngx_shmtx_unlock(&slab->mutex);
+        }
         (void) ngx_http_cache_purge_namespace_disable_cache(ns, reason);
         return;
     }
