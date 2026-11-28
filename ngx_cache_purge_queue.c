@@ -1348,18 +1348,24 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
         return ngx_http_cache_purge_reply(r, NGX_PURGE_RESULT_INTERNAL_ERROR);
     }
 
-    /* Generation state per namespace (one snapshot each, taken under that
+    /*
+     * Generation state per namespace (one snapshot each, taken under that
      * namespace's own lock). It lets a tool that reads cache files classify
      * them without guessing; see "Reading cache files in generation mode" in
      * docs/OPERATIONS.md. A list that does not fit is cut short and flagged,
      * so a large configuration can never turn the status reply into an error.
-     * The degraded fields are omitted for healthy namespaces, like by_class;
-     * a degraded entry still fits the per-entry budget reserved below. */
+     * The degraded fields are omitted for healthy namespaces, like by_class.
+     * A degraded entry (32-byte name plus "persistence" and
+     * "degraded_reason") can reach 224 bytes, more than the historic
+     * NGX_CACHE_PURGE_STATUS_NS_MAX reserve, so the truncation check uses a
+     * wider per-entry budget and never starts an entry that cannot fit.
+     */
+#define NGX_CACHE_PURGE_STATUS_NS_DEGRADED  (NGX_CACHE_PURGE_STATUS_NS_MAX + 80)
     p = ngx_snprintf(p, last - p, ",\"namespaces\":[");
     namespaces = cmcf->namespaces.elts;
     complete = 1;
     for (i = 0; i < cmcf->namespaces.nelts; i++) {
-        if ((size_t) (last - p) < NGX_CACHE_PURGE_STATUS_NS_MAX
+        if ((size_t) (last - p) < NGX_CACHE_PURGE_STATUS_NS_DEGRADED
                                   + NGX_CACHE_PURGE_STATUS_NS_TAIL)
         {
             complete = 0;

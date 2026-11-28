@@ -1104,7 +1104,10 @@ subtest 'status namespace list is bounded and reports when it is cut short' => s
     ok(!$v->{namespaces_complete}, 'a list that does not fit says so');
     my $got = $names->($v);
     cmp_ok(scalar @$got, '<', scalar @all, 'the list was cut short');
-    cmp_ok(scalar @$got, '>=', 40, 'a useful part of the list is still reported');
+    # The per-entry reserve includes the degraded fields (NGX_CACHE_PURGE
+    # _STATUS_NS_MAX + margin), so fewer entries fit than with the legacy
+    # 208-byte reserve; the guarantee is a useful prefix, never an error.
+    cmp_ok(scalar @$got, '>=', 25, 'a useful part of the list is still reported');
     is_deeply($got, [ @all[0 .. $#$got] ], 'the reported part is the configuration-order prefix');
     is_deeply([ grep { $_->{epoch} !~ /^\d{10}\z/
                        || $_->{baseline} !~ /^[0-9a-f]{16}\z/
@@ -1112,6 +1115,7 @@ subtest 'status namespace list is bounded and reports when it is cut short' => s
               'the cut never leaves a partial entry');
     stop_server($s);
 };
+
 
 subtest 'FastCGI SCGI and uWSGI use real native caches with generation keys' => sub {
     for my $protocol (qw(fastcgi scgi uwsgi)) {
@@ -2902,16 +2906,28 @@ subtest 'a state directory writable by others runs non-persistent' => sub {
     my $view = namespace_view($s, 'objects');
     is($view->{persistence}, 'degraded', 'the namespace runs degraded');
     is($view->{degraded_reason}, 'state-directory', 'the directory is the reason');
-    ok(!-e running_marker_path($s),
-       'nothing is written into the untrusted directory');
+    ok(-e running_marker_path($s),
+       'the degraded boot dirties the namespace for the next start');
     ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
+    ok(!-e generation_state_path($s), 'no snapshot is written');
     warm($s);
     is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
        'caching keeps working in memory');
+
+    reload_server($s);
+    my $reloaded = namespace_view($s, 'objects');
+    is($reloaded->{persistence}, 'degraded', 'reload keeps the degraded mode');
+    is($reloaded->{degraded_reason}, 'state-directory',
+       'reload keeps the degraded reason');
+    is($reloaded->{epoch}, $view->{epoch}, 'reload keeps the in-memory epoch');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'caching keeps working across the reload');
     is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
-       'invalidation keeps working in memory');
+       'invalidation keeps working across the reload');
+
     stop_server($s);
-    ok(!-e running_marker_path($s), 'shutdown writes no running marker');
+    ok(-e running_marker_path($s),
+       'the degraded shutdown leaves the dirty marker behind');
     ok(!-e generation_state_path($s), 'shutdown writes no snapshot');
     is_deeply([epoch_files($s)], [], 'shutdown writes no epoch marker');
 };
@@ -2949,8 +2965,8 @@ subtest 'state directory mode checks group and other writes independently' => su
              "a directory writable by $label is demoted");
         is(namespace_view($s, 'objects')->{persistence}, 'degraded',
            "a directory writable by $label runs non-persistent");
-        ok(!-e running_marker_path($s),
-           "a directory writable by $label receives no running marker");
+        ok(-e running_marker_path($s),
+           "a directory writable by $label is dirtied for the next start");
         is(request($s, '/cache/warm')->{status}, 200,
            "a directory writable by $label keeps serving");
         stop_server($s);
@@ -2999,8 +3015,8 @@ subtest 'state directory ownership is enforced' => sub {
          'a foreign-owned directory is demoted');
     is(namespace_view($s, 'objects')->{persistence}, 'degraded',
        'the foreign-owned directory runs non-persistent');
-    ok(!-e running_marker_path($s),
-       'the foreign-owned directory is not modified');
+    ok(-e running_marker_path($s),
+       'the degraded boot still dirties the writable directory');
     stop_server($s);
 };
 
@@ -3087,16 +3103,28 @@ subtest 'same-UID master and workers run non-persistent' => sub {
     is($view->{persistence}, 'degraded', 'the namespace runs degraded');
     is($view->{degraded_reason}, 'same-uid', 'same-UID is the reason');
     ok(!-e "$s->{root}/purge-state/.lock", 'no state lock is taken');
-    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
-       'the state directory stays untouched');
+    ok(-e running_marker_path($s),
+       'the degraded boot dirties the namespace for the next start');
+    ok(!-e generation_state_path($s), 'no snapshot is written');
     warm($s);
     is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
        'caching keeps working in memory');
+
+    # A reload re-evaluates nothing: mode, reason and epoch are inherited.
+    reload_server($s);
+    my $reloaded = namespace_view($s, 'objects');
+    is($reloaded->{persistence}, 'degraded', 'reload keeps the degraded mode');
+    is($reloaded->{degraded_reason}, 'same-uid', 'reload keeps the reason');
+    is($reloaded->{epoch}, $view->{epoch}, 'reload keeps the in-memory epoch');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'caching keeps working across the reload');
     is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
-       'invalidation keeps working in memory');
+       'invalidation keeps working across the reload');
+
     stop_server($s);
-    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
-       'shutdown persists nothing');
+    ok(-e running_marker_path($s),
+       'the degraded shutdown leaves the dirty marker behind');
+    ok(!-e generation_state_path($s), 'shutdown persists no snapshot');
 
     my $again = start_server('same-uid', %options);
     isnt(namespace_view($again, 'objects')->{epoch}, $view->{epoch},
@@ -3106,29 +3134,46 @@ subtest 'same-UID master and workers run non-persistent' => sub {
     stop_server($again);
 };
 
-# A snapshot written by a trusted run must not be restored once the trust
-# boundary is gone: same-UID boot ignores the directory entirely.
-subtest 'same-UID boot never restores persisted state' => sub {
+# A snapshot written by a trusted run must not come back to life after a
+# degraded run: the degraded boot dirties the namespace, so the next trusted
+# start rotates instead of restoring, and invalidated entries stay dead.
+subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $s = start_server('uid-snapshot', %trusted);
     warm($s);
-    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
-       'the trusted run records an invalidation');
     my $epoch = namespace_view($s, 'objects')->{epoch};
+    ok(-e running_marker_path($s), 'the trusted boot creates the dirty marker');
     stop_server($s);
     ok(-e generation_state_path($s), 'the trusted run committed a snapshot');
+    ok(!-e running_marker_path($s),
+       'the trusted shutdown claims the snapshot clean');
 
     my $u = start_server('uid-snapshot', %trusted, worker_user => 'root',
                          expected_severe => [ qr/\[alert\].*run as the same user/ ]);
     my $view = namespace_view($u, 'objects');
     is($view->{persistence}, 'degraded', 'the same-UID run runs degraded');
-    isnt($view->{epoch}, $epoch, 'the persisted epoch is never reused');
-    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
-       'the invalidated entry stays unreachable');
-    ok(-e generation_state_path($u), 'the on-disk artifacts are left in place');
+    isnt($view->{epoch}, $epoch, 'the persisted epoch is not reused');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 200,
+       'new invalidation activity happens during the degraded run');
+    ok(-e running_marker_path($u),
+       'the degraded boot re-dirties the namespace');
     stop_server($u);
+    ok(-e running_marker_path($u),
+       'the degraded shutdown leaves the dirty marker behind');
+    ok(-e generation_state_path($u),
+       'the degraded run never rewrites the snapshot');
+
+    my $t = start_server('uid-snapshot', %trusted,
+                         expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    my $back = namespace_view($t, 'objects');
+    ok(!exists $back->{persistence}, 'the trusted run serves with persistence');
+    isnt($back->{epoch}, $epoch,
+         'the trusted restart rotates instead of restoring the stale snapshot');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the cached object of the old epoch is not resurrected');
+    stop_server($t);
 };
 
 # getrandom(2) fails hard: the master cannot mint a safe new epoch, so the
@@ -3189,12 +3234,56 @@ C
     my $refresh = request($s, '/refresh', 'REFRESH', { 'X-Refresh-Key' => 'host:/warm' });
     is($refresh->{status}, 500, 'refresh is refused while the cache is disabled');
 
-    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
-       'the state directory stays untouched');
+    ok(!-d "$s->{root}/purge-state",
+       'the state directory is never created, locks and markers included');
+
+    # Reload re-evaluates nothing: the cache stays disabled and untouched.
+    reload_server($s);
+    my $reloaded = namespace_view($s, 'objects');
+    is($reloaded->{persistence}, 'disabled', 'reload keeps the cache disabled');
+    is($reloaded->{degraded_reason}, 'no-entropy', 'reload keeps the reason');
+    my $r = request($s, '/cache/warm');
+    is($r->{headers}{'x-cache'}, 'BYPASS', 'requests keep passing through');
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge stays refused across the reload');
 
     stop_server($s);
-    ok(!-d "$s->{root}/purge-state" || !glob("$s->{root}/purge-state/*"),
-       'shutdown writes no snapshot, marker or epoch');
+    ok(!-d "$s->{root}/purge-state",
+       'shutdown writes no snapshot, marker, epoch or lock');
+};
+
+# Degraded and disabled entries carry persistence fields; near the 8 KiB
+# reply boundary the list must truncate cleanly instead of failing the reply.
+subtest 'degraded entries near the status reply boundary stay well formed' => sub {
+    my $name = 'state-budget';
+    for my $i (1 .. 60) {
+        my $dir = "$base/$name/purge-state-" . sprintf('%02d', $i);
+        make_path($dir);
+        chmod 0777, $dir or die "cannot open $dir: $!";
+    }
+    my $s = start_server($name, workers => 1, strict => 1,
+                         extra_namespaces => 60);
+    my $r = request($s, '/status-a');
+    is($r->{status}, 200,
+       'a reply full of degraded entries never turns into an error');
+    cmp_ok(length $r->{content}, '<', 8192, 'the reply stays inside the buffer');
+    my $v = status($s);
+    ok(!$v->{namespaces_complete}, 'the list says it was cut short');
+    my @reported = @{ $v->{namespaces} };
+    cmp_ok(scalar @reported, '<', 61, 'not every namespace fit');
+    cmp_ok(scalar @reported, '>=', 20, 'a useful prefix is reported');
+    for my $entry (@reported) {
+        if ($entry->{name} eq 'objects') {
+            ok(!exists $entry->{persistence},
+               'the healthy entry keeps the legacy shape');
+        } else {
+            is($entry->{persistence}, 'degraded',
+               "degraded entry $entry->{name} exposes its mode");
+            is($entry->{degraded_reason}, 'state-directory',
+               "degraded entry $entry->{name} exposes its reason");
+        }
+    }
+    stop_server($s);
 };
 
 done_testing();

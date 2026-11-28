@@ -28,6 +28,14 @@ struct ngx_http_cache_purge_generation_s {
     ngx_flag_t                   draining;
     uint64_t                     serial, baseline, full;
     u_char                       epoch[10];
+    /*
+     * Mirror of the namespace persistence mode and degraded reason.  Boot
+     * decides them once per run; a reload never re-evaluates, it inherits
+     * them from here so a degraded or disabled namespace can never silently
+     * resume persistence or caching.
+     */
+    ngx_uint_t                   persistence;
+    ngx_uint_t                   degraded_reason;
     ngx_str_t                    state_path;
     ngx_http_cache_purge_rule_t  *exact, *prefix, *allocated, *tail, *garbage;
 };
@@ -89,7 +97,7 @@ static void ngx_http_cache_purge_generation_reset(
 #define NGX_CACHE_PURGE_LOCK_NAME      ".lock"
 #define NGX_CACHE_PURGE_STATE_MAGIC    0x4e435047u  /* "NCPG" */
 #define NGX_CACHE_PURGE_STATE_VERSION  2
-#define NGX_CACHE_PURGE_NAMESPACE_VERSION  5
+#define NGX_CACHE_PURGE_NAMESPACE_VERSION  6
 #define NGX_CACHE_PURGE_STATE_MAX      (64 * 1024 * 1024)
 #define NGX_CACHE_PURGE_STATE_HEADER   64
 #define NGX_CACHE_PURGE_STATE_CRC      56
@@ -1449,6 +1457,8 @@ ngx_http_cache_purge_namespace_disable_cache(
 
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
     ns->degraded_reason = reason;
+    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
+    state->degraded_reason = reason;
 
     ngx_log_error(NGX_LOG_ALERT, ns->pool->log, 0,
                   "ngx_cache_purge: namespace \"%V\": no safe cache epoch can "
@@ -1476,10 +1486,22 @@ static const ngx_str_t  ngx_http_cache_purge_degraded_reasons[] = {
 
 
 /*
- * Run without persistence: no state lock, no running marker, no snapshot
- * restore or write, and no watchdog persistence for this namespace.  The
- * in-memory epoch keeps invalidation semantics intact.  When even that
- * epoch cannot be minted, escalate to disabling the cache instead.
+ * Run without persistence: no state lock, no snapshot restore or write, and
+ * no watchdog persistence for this namespace.  The in-memory epoch keeps
+ * invalidation semantics intact.
+ *
+ * A degraded run invalidates in memory only, so the next trusted start must
+ * not silently restore a snapshot whose continuity this run broke: the boot
+ * leaves the dirty running marker behind (the degraded shutdown never
+ * removes it), which forces the next start to rotate the epoch.  When the
+ * directory cannot record even that signal, in-memory invalidations could
+ * be lost without any trace, so the namespace is disabled instead: nothing
+ * mutates, and restoring the previous snapshot stays provably safe.
+ *
+ * On Windows there is no CSPRNG epoch source in this module, and caching
+ * under a predictable epoch would make previously invalidated entries
+ * reachable again, so a degraded namespace disables its cache and passes
+ * through instead.
  */
 static ngx_int_t
 ngx_http_cache_purge_namespace_degraded_boot(ngx_http_cache_purge_namespace_t *ns,
@@ -1487,16 +1509,33 @@ ngx_http_cache_purge_namespace_degraded_boot(ngx_http_cache_purge_namespace_t *n
 {
     ngx_http_cache_purge_generation_t  *state = ns->shared;
 
+#if (NGX_WIN32)
+    return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+#else
+    {
+        u_char  dir[NGX_MAX_PATH + 1];
+
+        if (ns->state_path->name.len + 1 > sizeof(dir)) {
+            return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+        }
+        ngx_memcpy(dir, ns->state_path->name.data, ns->state_path->name.len);
+        dir[ns->state_path->name.len] = '\0';
+        if (ngx_create_dir(dir, 0700) == NGX_FILE_ERROR
+            && ngx_errno != NGX_EEXIST)
+        {
+            return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+        }
+    }
+    if (ngx_http_cache_purge_running_create(ns) != NGX_OK) {
+        return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+    }
+#endif
+
     ngx_http_cache_purge_generation_reset(state);
     state->baseline = state->serial = 1;
     state->full = 0;
 
-#if (NGX_WIN32)
-    ngx_memcpy(state->epoch, "0000000000", 10);
-    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
-    ns->degraded_reason = reason;
-    return NGX_OK;
-#else
+#if !(NGX_WIN32)
     if (ngx_http_cache_purge_epoch_digits(state->epoch, ns->zone->shm.log)
         != NGX_OK)
     {
@@ -1507,12 +1546,15 @@ ngx_http_cache_purge_namespace_degraded_boot(ngx_http_cache_purge_namespace_t *n
 
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
     ns->degraded_reason = reason;
+    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+    state->degraded_reason = reason;
 
     ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
                   "ngx_cache_purge: namespace \"%V\": running "
                   "non-persistent for this run (%V); snapshot restore and "
                   "write, the state lock and the shutdown watchdog are "
-                  "skipped, cache invalidation keeps working in memory",
+                  "skipped, the dirty marker forces the next start to "
+                  "rotate, cache invalidation keeps working in memory",
                   &ns->name,
                   &ngx_http_cache_purge_degraded_reasons[
                       reason < sizeof(ngx_http_cache_purge_degraded_reasons)
@@ -1547,6 +1589,9 @@ ngx_http_cache_purge_generation_boot_namespace(
     ngx_slab_pool_t                    *slab;
     ngx_flag_t                          too_large;
     ngx_uint_t                          reason;
+#if !(NGX_WIN32)
+    u_char                              probe[10];
+#endif
     ngx_int_t                           rc;
 
     if (state == NULL) {
@@ -1559,6 +1604,18 @@ ngx_http_cache_purge_generation_boot_namespace(
     slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
 
 #if !(NGX_WIN32)
+    /*
+     * Probe the OS CSPRNG before anything touches the state directory:
+     * without randomness no safe epoch exists, and the namespace is
+     * disabled without leaving a single artifact on disk.
+     */
+    if (ngx_http_cache_purge_epoch_digits(probe, ns->zone->shm.log)
+        != NGX_OK)
+    {
+        return ngx_http_cache_purge_namespace_disable_cache(
+            ns, NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY);
+    }
+
     if (same_uid) {
         /*
          * The owner/mode checks cannot separate a compromised worker from
@@ -1581,6 +1638,15 @@ ngx_http_cache_purge_generation_boot_namespace(
     }
 
     if (ngx_http_cache_purge_state_lock(ns, &reason) != NGX_OK) {
+        if (reason == NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION) {
+            /*
+             * Another live master owns the state: a dirty marker written
+             * here could not be attributed reliably, so refuse to mutate
+             * at all and pass through instead.
+             */
+            return ngx_http_cache_purge_namespace_disable_cache(
+                ns, NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION);
+        }
         return ngx_http_cache_purge_namespace_degraded_boot(ns, reason);
     }
 #endif
@@ -1678,6 +1744,9 @@ ngx_http_cache_purge_generation_boot_namespace(
     }
 
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+    ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
+    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+    state->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
     return NGX_OK;
 }
 
@@ -1904,6 +1973,14 @@ ngx_http_cache_purge_generation_init(ngx_shm_zone_t *zone, void *data)
             /* The lock outlives the old cycle that owns its descriptor. */
             ns->lock_fd = old->lock_fd;
         }
+        /*
+         * A reload never re-evaluates the environment: the mode and reason
+         * decided at boot live in the shared state and are inherited here,
+         * so a degraded or disabled namespace cannot silently resume
+         * persistence, snapshot writes or caching.
+         */
+        ns->persistence = state->persistence;
+        ns->degraded_reason = state->degraded_reason;
         return NGX_OK;
     }
 
@@ -1928,6 +2005,8 @@ ngx_http_cache_purge_generation_init(ngx_shm_zone_t *zone, void *data)
 
     slab->data = state;
     ns->shared = state;
+    ns->persistence = state->persistence;
+    ns->degraded_reason = state->degraded_reason;
     return NGX_OK;
 }
 
@@ -2409,6 +2488,10 @@ ngx_http_cache_purge_namespace_demote(ngx_http_cache_purge_namespace_t *ns,
     }
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
     ns->degraded_reason = reason;
+    if (ns->shared != NULL) {
+        ns->shared->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+        ns->shared->degraded_reason = reason;
+    }
 }
 
 
