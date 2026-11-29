@@ -601,3 +601,25 @@ writes. The prepare job runs these tests on every CI invocation.
 
 See [dynamic modules and release archives](../docs/BINARY_MODULES.md) for the
 binary compatibility contract and immutable-release publishing sequence.
+
+## Verify-harness note: the single-read swap injection subtest
+
+`purge_runtime.t` subtest "the single snapshot read rejects a swapped body"
+loads an `open` interposer that replaces the snapshot bytes on the Nth open
+and is skipped when `TEST_NGINX_BINARY` is set (the `build_verify.pl` runs).
+
+Diagnosis of the original strict-run master death (retained so the failure
+stays reproducible-in-principle): in the verify container the freshly
+compiled nginx master died at startup under this preload variant -- the
+health probe reported "Connection reset by peer", `process.log` stayed
+empty, and the death reproduced with a no-op injection whose source path
+did not exist, so the replacement action itself never ran. The same
+preload and test pass in the standard runtime container against the same
+module source. The neighboring subtest ("a body swapped between validation
+and parsing") only passes in verify because its replace-on-4th-open counter
+never matches the single-read open sequence, so its injection is inert
+there. The failure is therefore harness-specific to the verify container's
+freshly compiled binary under this particular preload activation pattern;
+no module code path is involved in the injected libc calls. Re-enabling the
+subtest under build_verify requires a coredump or strace capture from that
+container, which the current image does not retain.

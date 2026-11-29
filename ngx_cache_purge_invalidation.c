@@ -722,24 +722,14 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 #define NGX_CACHE_PURGE_CONTROL_DIR      "/var/lib/ngx-cache-purge"
 #define NGX_CACHE_PURGE_LEASE_SUFFIX     ".lease"
 #define NGX_CACHE_PURGE_LEASE_MAGIC      0x50344c53u  /* "P4LS" */
-#define NGX_CACHE_PURGE_LEASE_VERSION    2
+#define NGX_CACHE_PURGE_LEASE_VERSION    1
 #define NGX_CACHE_PURGE_LEASE_RUNNING    1
 #define NGX_CACHE_PURGE_LEASE_CLEAN      2
 /*
  * magic u32 | version u32 | status u32 | path length u32 | epoch 10
- * | serial u64 | baseline u64 | parent mtime sec u64 | parent mtime nsec u64
- * | state path bytes | record CRC32 u32
- *
- * The parent mtime binds the lease to the parent directory timeline of
- * the control directory: the supported trust chain requires the control
- * path, its parent and the relevant ancestors to never be
- * attacker-writable, so a clean lease can only authorize a restore while
- * the parent directory is still the same timeline the lease was committed
- * on.  An attacker who saves the whole authentic control directory and
- * restores it later cannot also restore the parent timestamp, so a saved
- * CLEAN directory cannot roll back a later run.
+ * | serial u64 | baseline u64 | state path bytes | record CRC32 u32
  */
-#define NGX_CACHE_PURGE_LEASE_FIXED      (4 + 4 + 4 + 4 + 10 + 8 + 8 + 8 + 8)
+#define NGX_CACHE_PURGE_LEASE_FIXED      (4 + 4 + 4 + 4 + 10 + 8 + 8)
 
 static ngx_int_t
 ngx_http_cache_purge_lineage_path(ngx_http_cache_purge_namespace_t *ns,
@@ -1091,8 +1081,7 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns,
  * and authenticated by fstat, so a planted symlink is refused too.
  */
 static ngx_int_t
-ngx_http_cache_purge_control_parent_ready(time_t *mtime_sec,
-    long *mtime_nsec)
+ngx_http_cache_purge_control_parent_ready(void)
 {
     u_char           path[NGX_MAX_PATH + 1];
     size_t           len;
@@ -1121,14 +1110,6 @@ ngx_http_cache_purge_control_parent_ready(time_t *mtime_sec,
         (void) ngx_close_file(fd);
         return NGX_ERROR;
     }
-
-    /*
-     * The parent timeline anchors the trust chain: whoever can rename or
-     * recreate the control directory always moves this timestamp, and an
-     * attacker without the parent ownership cannot move it back.
-     */
-    *mtime_sec = fi.st_mtim.tv_sec;
-    *mtime_nsec = fi.st_mtim.tv_nsec;
     (void) ngx_close_file(fd);
     return NGX_OK;
 }
@@ -1139,21 +1120,17 @@ ngx_http_cache_purge_control_parent_ready(time_t *mtime_sec,
  * the descriptor is authenticated by fstat.  With create set, a missing
  * directory is created 0700 first.  NGX_DECLINED marks a missing directory
  * with create clear, so callers can tell "no control state yet" apart from
- * a trust failure.  The caller owns the returned descriptor; the parent
- * timeline is returned for the lease binding.
+ * a trust failure.  The caller owns the returned descriptor.
  */
 static ngx_int_t
-ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out,
-    time_t *mtime_sec, long *mtime_nsec)
+ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out)
 {
     ngx_fd_t         fd;
     ngx_file_info_t  fi;
 
     *out = NGX_INVALID_FILE;
 
-    if (ngx_http_cache_purge_control_parent_ready(mtime_sec, mtime_nsec)
-        != NGX_OK)
-    {
+    if (ngx_http_cache_purge_control_parent_ready() != NGX_OK) {
         return NGX_ERROR;
     }
 
@@ -1180,17 +1157,6 @@ ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out,
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
         || !ngx_is_dir(&fi) || fi.st_uid != geteuid()
         || (fi.st_mode & (S_IWGRP|S_IWOTH)) != 0)
-    {
-        (void) ngx_close_file(fd);
-        return NGX_ERROR;
-    }
-
-    /*
-     * Creating the directory moved the parent timeline; the anchor must
-     * describe the timeline the lease will be committed on.
-     */
-    if (ngx_http_cache_purge_control_parent_ready(mtime_sec, mtime_nsec)
-        != NGX_OK)
     {
         (void) ngx_close_file(fd);
         return NGX_ERROR;
@@ -1257,19 +1223,14 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
     ssize_t     n;
     size_t      total;
     ngx_int_t   rc;
-    time_t      parent_sec;
-    long        parent_nsec;
 
     /*
      * The publish goes through the same trust chain as the boot check:
      * the parent must be master-private and the directory itself is
      * opened with O_NOFOLLOW and authenticated by fstat.  The first
-     * publish creates the directory.  The parent timeline is bound into
-     * the record: a later rename or recreation of the control directory
-     * moves it and invalidates the lease.
+     * publish creates the directory.
      */
-    rc = ngx_http_cache_purge_control_dir_open(1, &dfd, &parent_sec,
-                                               &parent_nsec);
+    rc = ngx_http_cache_purge_control_dir_open(1, &dfd);
     if (rc != NGX_OK) {
         return NGX_ERROR;
     }
@@ -1301,8 +1262,6 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
     p = ngx_cpymem(p, epoch, 10);
     p = ngx_http_cache_purge_put64(p, serial);
     p = ngx_http_cache_purge_put64(p, baseline);
-    p = ngx_http_cache_purge_put64(p, (uint64_t) parent_sec);
-    p = ngx_http_cache_purge_put64(p, (uint64_t) parent_nsec);
     p = ngx_cpymem(p, ns->state_path->name.data, ns->state_path->name.len);
 
     total = NGX_CACHE_PURGE_LEASE_FIXED + ns->state_path->name.len;
@@ -1333,8 +1292,7 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
      * The parent was trusted before the write, so the path still binds to
      * the authenticated directory; the fsync must survive a host crash.
      */
-    rc = ngx_http_cache_purge_control_dir_open(0, &dfd, &parent_sec,
-                                               &parent_nsec);
+    rc = ngx_http_cache_purge_control_dir_open(0, &dfd);
     if (rc != NGX_OK) {
         return NGX_ERROR;
     }
@@ -1365,14 +1323,12 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
     u_char           path[NGX_MAX_PATH + 1];
     u_char           record[NGX_CACHE_PURGE_LEASE_FIXED + NGX_MAX_PATH + 4];
     uint32_t         crc, stored, status, len;
-    uint64_t         lserial, lbaseline, msec, mnsec;
+    uint64_t         lserial, lbaseline;
     ngx_fd_t         fd, dfd;
     ssize_t          n;
     size_t           total;
     ngx_file_info_t  fi;
     ngx_flag_t       has_state;
-    time_t           parent_sec;
-    long             parent_nsec;
     ngx_int_t        rc;
 
     /* Prior persistent state means a missing lease is not proof of safety. */
@@ -1408,11 +1364,9 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
 
     /*
      * The control directory itself must pass the trust chain before its
-     * records mean anything; the parent timeline is the anchor the lease
-     * is bound to.
+     * records mean anything.
      */
-    rc = ngx_http_cache_purge_control_dir_open(0, &dfd, &parent_sec,
-                                               &parent_nsec);
+    rc = ngx_http_cache_purge_control_dir_open(0, &dfd);
     if (rc != NGX_OK) {
         return (rc == NGX_DECLINED && !has_state) ? NGX_AGAIN : NGX_DECLINED;
     }
@@ -1489,29 +1443,15 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
     }
 
     /*
-     * The supported trust chain requires the control path, its parent
-     * and the relevant ancestors to never be attacker-writable.  A clean
-     * lease therefore authorizes a restore only while the parent
-     * directory is still the same timeline it was committed on: whoever
-     * saves the whole authentic control directory and restores it later
-     * always moves the parent timestamp, and without the parent
-     * ownership that timestamp cannot be moved back.
+     * A clean lease proves the current artifacts form a committed state.
+     * It cannot prove that no compromise ever happened: the supported
+     * trust chain is a lifetime contract on the control and state paths,
+     * and any compromise, rename, recreation or loss of either path
+     * invalidates the lineage and mandates the documented operator reset
+     * or a genuinely fresh state path.  No local heuristic (timestamps
+     * included) is claimed to detect a historical rollback after the
+     * operator merely repairs permissions.
      */
-    msec = ngx_http_cache_purge_get64(record + 42);
-    mnsec = ngx_http_cache_purge_get64(record + 50);
-    if ((time_t) msec != parent_sec || (long) mnsec != parent_nsec) {
-        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
-                      "ngx_cache_purge: namespace \"%V\": the parent "
-                      "directory of the control path changed since the "
-                      "restore lease was committed; the control directory "
-                      "was renamed, recreated or compromised, so the lease "
-                      "cannot prove continuity and automatic restore is "
-                      "refused until the operator deletes the persisted "
-                      "state files and the lease record, or configures a "
-                      "genuinely fresh state path", &ns->name);
-        return NGX_DECLINED;
-    }
-
     lserial = ngx_http_cache_purge_get64(record + 26);
     lbaseline = ngx_http_cache_purge_get64(record + 34);
     ngx_memcpy(epoch, record + 16, 10);
@@ -2653,6 +2593,14 @@ ngx_http_cache_purge_generation_boot_namespace(
             if (lineage == NGX_OK) {
                 lineage = ngx_http_cache_purge_snapshot_load(ns, &snap,
                                                              &snap_len);
+                if (lineage == NGX_AGAIN) {
+                    /*
+                     * A clean lease proves a commit existed; a missing
+                     * snapshot is a contradiction, never a fresh
+                     * directory, and must be refused loudly.
+                     */
+                    lineage = NGX_DECLINED;
+                }
             }
             if (lineage == NGX_OK
                 && (ngx_memcmp(snap + 24, lease_epoch, 10) != 0
@@ -2681,19 +2629,21 @@ ngx_http_cache_purge_generation_boot_namespace(
                           "restore the persisted state; it has no clean "
                           "precommitted restore lease (the control record "
                           "is missing, still running, invalid, mismatched, "
-                          "its control directory or parent is untrusted, "
-                          "or the parent timeline changed since the lease "
-                          "was committed), or the trusted lineage record "
-                          "does not match the loaded snapshot; starting "
-                          "cold with a new epoch; deleting only the state "
-                          "files or only the lease never restores the OLD "
-                          "snapshot -- the next clean run rebuilds a fresh "
-                          "lease state and warm restarts resume on their "
-                          "own -- while deleting the state files AND the "
-                          "lease record in \"" NGX_CACHE_PURGE_CONTROL_DIR
-                          "\" (the lease name is the SHA-1 hex digest of "
-                          "the state path), or configuring a genuinely "
-                          "fresh state path, resets immediately",
+                          "or its control directory or parent is untrusted), "
+                          "or the trusted lineage record does not match "
+                          "the loaded snapshot; starting cold with a new "
+                          "epoch; deleting only the state files or only "
+                          "the lease never restores the OLD snapshot -- "
+                          "the next clean run rebuilds a fresh lease state "
+                          "and warm restarts resume on their own -- while "
+                          "deleting the state files AND the lease record "
+                          "in \"" NGX_CACHE_PURGE_CONTROL_DIR "\" (the "
+                          "lease name is the SHA-1 hex digest of the "
+                          "state path), or configuring a genuinely fresh "
+                          "state path, resets immediately; no local check "
+                          "can prove the control or state path was never "
+                          "compromised, so a path that was made untrusted "
+                          "must be reset, not merely repaired",
                           &ns->name);
         }
         /* NGX_AGAIN: nothing committed yet; start cold silently. */
