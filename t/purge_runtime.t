@@ -4224,14 +4224,18 @@ static void maybe_replace(int dirfd, const char *path)
         const char *wlimit = getenv("OPEN_REPLACE_WRITE_LIMIT");
         long        limit = wlimit && *wlimit ? atol(wlimit) : -1;
         while (off < total) {
+            size_t chunk = (size_t) (total - off);
             if (wfail && *wfail) {
                 w = -1;
             } else {
-                w = write(tfd, buf + off, total - off);
+                if (limit >= 0 && (long long) off + chunk > limit) {
+                    chunk = limit > off ? (size_t) (limit - off) : 0;
+                }
+                if (chunk == 0) { errno = EIO; w = -1; }
+                else { w = write(tfd, buf + off, chunk); }
             }
             if (w <= 0) { break; }
             off += w;
-            if (limit >= 0 && off >= limit && off < total) { break; }
         }
     }
     /*
