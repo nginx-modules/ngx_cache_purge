@@ -1192,7 +1192,9 @@ static ngx_int_t
 ngx_http_cache_purge_lineage_digest(ngx_http_cache_purge_namespace_t *ns,
     u_char digest[20])
 {
+#if !(NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
     u_char           path[NGX_MAX_PATH + 1];
+#endif
     u_char           buf[4096];
     ngx_sha1_t       sha;
     ngx_fd_t         fd;
