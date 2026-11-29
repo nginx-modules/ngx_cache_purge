@@ -4254,9 +4254,13 @@ static void maybe_replace(int dirfd, const char *path)
         /*
          * The source close is independent of the read outcome and runs
          * exactly once after every successful source open: an error path
-         * must never leak the descriptor.
+         * must never leak the descriptor.  The close result is saved
+         * first so a short-circuited condition can never skip it.
          */
-        if (read_failed || close(sfd) != 0) { free(buf); return; }
+        {
+            int close_failed = close(sfd) != 0;
+            if (read_failed || close_failed) { free(buf); return; }
+        }
     }
     if (dirfd == AT_FDCWD) {
         tfd = real_open(path, O_WRONLY);
