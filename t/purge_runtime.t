@@ -4200,7 +4200,12 @@ static void maybe_replace(int dirfd, const char *path)
     while ((r = read(sfd, buf + total, 64 * 1024 * 1024 - total)) > 0) {
         total += r;
     }
-    close(sfd);
+    /*
+     * A source read error or a failed source close fails the whole
+     * operation: the contract is a complete byte-for-byte replacement or
+     * nothing counted at all.
+     */
+    if (r < 0 || close(sfd) != 0) { free(buf); return; }
     if (dirfd == AT_FDCWD) {
         tfd = real_open(path, O_WRONLY);
     } else {
@@ -4208,12 +4213,34 @@ static void maybe_replace(int dirfd, const char *path)
     }
     if (tfd < 0) { free(buf); return; }
     off = 0;
-    while (off < total) {
-        w = write(tfd, buf + off, total - off);
-        if (w <= 0) { break; }
-        off += w;
+    {
+        /*
+         * Directed fault modes for the write-failure regressions:
+         * WRITE_FAIL makes the very first target write fail with EIO;
+         * WRITE_LIMIT stops the target write once the given offset is
+         * reached, leaving provably partial target bytes behind.
+         */
+        const char *wfail = getenv("OPEN_REPLACE_WRITE_FAIL");
+        const char *wlimit = getenv("OPEN_REPLACE_WRITE_LIMIT");
+        long        limit = wlimit && *wlimit ? atol(wlimit) : -1;
+        while (off < total) {
+            if (wfail && *wfail) {
+                w = -1;
+            } else {
+                w = write(tfd, buf + off, total - off);
+            }
+            if (w <= 0) { break; }
+            off += w;
+            if (limit >= 0 && off >= limit && off < total) { break; }
+        }
     }
-    if (close(tfd) == 0) { record_fire(); }
+    /*
+     * The target is always closed.  The success statistic requires the
+     * whole source consumed, the whole target written (a short or failed
+     * write may leave partial target bytes but must never report a hit),
+     * and a clean target close.
+     */
+    if (close(tfd) == 0 && off == total) { record_fire(); }
     free(buf);
 }
 int open(const char *path, int flags, ...)
@@ -5896,6 +5923,111 @@ subtest 'a degraded epoch error without a reliable revocation stays disabled' =>
     stop_server($f);
 
     rmdir lineage_path($f) or die "cannot free the lineage path: $!";
+};
+
+
+
+subtest 'a short or failed swap write never records a success hit' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
+        if $ENV{TEST_NGINX_VERIFY};
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+
+    # WRITE_FAIL: the very first target write fails.  The snapshot must
+    # stay byte-identical and no success statistic may appear.
+    {
+        my $name = 'swap-write-fail';
+        my $s = start_server($name, %trusted);
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        my $body = read_file(generation_state_path($s));
+        stop_server($s);
+
+        my $forged = $body;
+        substr($forged, 56, 4) = pack('N', 0);
+        substr($forged, 56, 4) = pack('N', crc32($forged) ^ 0xFFFFFFFF);
+        write_file("$s->{root}/forged-snapshot", $forged);
+
+        my $stats = "$base/$name.replace-stats";
+        unlink $stats;
+        my $t = start_server($name, %trusted,
+                             ld_preload => $open_replace_preload,
+                             env => {
+                                 OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                     . '.state',
+                                 OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
+                                 OPEN_REPLACE_AT => 1,
+                                 OPEN_REPLACE_STATS => $stats,
+                                 OPEN_REPLACE_WRITE_FAIL => 1,
+                             });
+        ok(!-e $stats, 'a failed write records no success hit');
+        is(read_file(generation_state_path($t)), $body,
+           'the failed write left the snapshot bytes untouched');
+        is(namespace_view($t, 'objects')->{epoch}, $epoch,
+           'the untouched snapshot restores normally');
+        stop_server($t);
+    }
+
+    # WRITE_LIMIT: the target write stops mid-file.  Provably partial
+    # forged bytes land, the corrupted body is refused and the epoch
+    # rotates -- but the success statistic must stay absent.
+    {
+        my $name = 'swap-short-write';
+        my $s = start_server($name, %trusted);
+        warm($s);
+        is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+           'the trusted run purges the object');
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        stop_server($s);
+
+        my $forged = read_file(generation_state_path($s));
+        my $ns_len = unpack('N', substr($forged, 8, 4));
+        my $count = unpack('N', substr($forged, 12, 4));
+        my $off = 64 + $ns_len;
+        my $found = 0;
+        for (1 .. $count) {
+            my $len = unpack('n', substr($forged, $off + 1, 2));
+            my $gen = unpack('Q>', substr($forged, $off + 3, 8));
+            my $key = substr($forged, $off + 11, $len);
+            if ($key eq '/cache/warm' && $gen == 2) {
+                substr($forged, $off + 3, 8) = pack('Q>', 1);
+                $found = 1;
+            }
+            $off += 11 + $len;
+        }
+        ok($found, 'the fixture found the purged rule in the snapshot');
+        substr($forged, 56, 4) = pack('N', 0);
+        substr($forged, 56, 4) = pack('N', crc32($forged));
+        write_file("$s->{root}/forged-snapshot", $forged);
+
+        my $stats = "$base/$name.replace-stats";
+        unlink $stats;
+        my $t = start_server($name, %trusted,
+                             ld_preload => $open_replace_preload,
+                             env => {
+                                 OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                     . '.state',
+                                 OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
+                                 OPEN_REPLACE_AT => 1,
+                                 OPEN_REPLACE_STATS => $stats,
+                                 OPEN_REPLACE_WRITE_LIMIT => 64,
+                             });
+        ok(!-e $stats, 'a short write records no success hit');
+        my $mixed = read_file(generation_state_path($t));
+        is(substr($mixed, 56, 4), substr($forged, 56, 4),
+           'the forged CRC prefix landed on disk');
+        isnt(substr($mixed, 56, 4), substr(read_file(generation_state_path($s)),
+                                           56, 4),
+             'the landed bytes really are the forged prefix');
+        isnt($mixed, $forged, 'the full forged body did not land');
+        isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
+             'the corrupted body is refused and the epoch rotates');
+        like(read_file("$t->{root}/error.log"),
+             qr/\[warn\].*refusing to restore.*lease/s,
+             'the refusal is explicit in the log');
+        stop_server($t);
+    }
 };
 
 
