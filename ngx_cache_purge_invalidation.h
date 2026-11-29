@@ -26,11 +26,11 @@ typedef struct {
     ngx_uint_t                          degraded_reason;
     /*
      * Set when a runtime demote could not revoke durable state: the
-     * shutdown then quarantines (deletes) the snapshot and the lineage
-     * record so no future boot can restore mutations this run accepted
-     * but never committed.  Boot-time disables never set this: they
-     * accepted no mutations, so the previous committed state stays
-     * restorable.
+     * precommitted running restore lease (written before the run accepted
+     * its first mutation) is left in place, so no future boot can restore
+     * mutations this run accepted but never committed.  Boot-time disables
+     * never set this: they accepted no mutations, so the previous committed
+     * state stays restorable.
      */
     ngx_flag_t                          quarantine;
 } ngx_http_cache_purge_namespace_t;
@@ -129,6 +129,7 @@ void ngx_http_cache_purge_generation_view(
 #define NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY        6
 #define NGX_CACHE_PURGE_DEGRADED_WATCHDOG          7
 #define NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY  8
+#define NGX_CACHE_PURGE_DEGRADED_CONTROL_DIRECTORY 9
 
 ngx_uint_t ngx_http_cache_purge_namespace_persistence(
     ngx_http_cache_purge_namespace_t *ns);

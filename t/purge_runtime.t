@@ -3198,7 +3198,7 @@ subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the cached object of the old epoch is not resurrected');
     like(read_file("$t->{root}/error.log"),
-         qr/\[warn\].*refusing to restore the persisted state.*no untrusted run happened/s,
+         qr/\[warn\].*refusing to restore the persisted state.*restore lease.*lineage record does not match/s,
          'the trusted restart names the lineage refusal');
     stop_server($t);
 };
@@ -3648,7 +3648,7 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
         qr/\[alert\].*cannot create the shutdown watchdog/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
-        qr/\[warn\].*revoked.*operator|.*tombstone/,
+        qr/\[warn\].*revoked.*lease/,
     ]);
     my $s = start_server('demote-parent', %base);
     warm($s);
@@ -3677,20 +3677,24 @@ subtest 'a runtime demote disables the cache when the lineage cannot be poisoned
        'purge is refused while the cache is disabled');
     stop_server($u);
 
-    # The unrevoked runtime demote revoked the durable state in the
-    # independent control location; the snapshot and lineage are never
-    # deleted, and the tombstone blocks any later restore.
+    # The unrevoked runtime demote revoked the durable state through the
+    # precommitted running lease; the snapshot and lineage are never
+    # deleted, and the lease still blocks any later restore.
     ok(-e generation_state_path($u), 'the snapshot is never deleted');
     ok(-e "$u->{root}/purge-state.p4-lineage",
        'the lineage record is never deleted');
+    ok(-f lease_path($u), 'the running lease is still in place');
 
     my $t = start_server('demote-parent', @watchdog_alert, %base);
     isnt(namespace_view($t, 'objects')->{epoch}, $s_epoch,
          'the final trusted start rotates instead of restoring');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the revoked state cannot be restored');
+    like(read_file("$t->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*lease/s,
+         'the refusal names the missing clean lease');
     stop_server($t);
-    unlink tombstone_path($t);
+    unlink lease_path($t);
 
     # Parent trusted: the same demote poisons the lineage and keeps the
     # in-memory cache running.
@@ -4012,29 +4016,41 @@ int open64(const char *path, int flags, ...)
                                                : real_open64(path, flags));
 }
 static int (*real_close)(int);
+static long fail_after = -1;
+static long seen_count;
+int close(int fd)
+{
+    size_t i;
+    int inject = 0;
+    if (real_close == NULL) { real_close = dlsym(RTLD_NEXT, "close"); }
+    for (i = 0; i < ntracked; i++) {
+        if (tracked[i] == fd) {
+            const char *cf = getenv("CLOSE_FAIL_SUBSTR");
+            inject = cf && *cf;
+            tracked[i] = tracked[--ntracked];
+            break;
+        }
+    }
+    if (inject) { errno = EIO; return -1; }
+    return real_close(fd);
+}
 int fsync(int fd)
 {
     size_t i;
     if (real_fsync == NULL) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
+    if (fail_after < 0) {
+        const char *after = getenv("FSYNC_FAIL_AFTER");
+        fail_after = after && *after ? atol(after) : 1;
+    }
     if (!getenv("FSYNC_FAIL_OPEN_SUBSTR") && !getenv("FSYNC_FAIL_DIR_SUBSTR")) {
         return real_fsync(fd);
     }
     for (i = 0; i < ntracked; i++) {
-        if (tracked[i] == fd) { errno = EIO; return -1; }
+        if (tracked[i] == fd) {
+            if (++seen_count >= fail_after) { errno = EIO; return -1; }
+        }
     }
     return real_fsync(fd);
-}
-int close(int fd)
-{
-    size_t i;
-    if (real_close == NULL) { real_close = dlsym(RTLD_NEXT, "close"); }
-    if (!getenv("CLOSE_FAIL_SUBSTR") || !*getenv("CLOSE_FAIL_SUBSTR")) {
-        return real_close(fd);
-    }
-    for (i = 0; i < ntracked; i++) {
-        if (tracked[i] == fd) { errno = EIO; return -1; }
-    }
-    return real_close(fd);
 }
 C
     system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
@@ -4213,11 +4229,11 @@ subtest 'repeated separators cannot alias state directories' => sub {
 # authentic -- must be quarantined from future restores.
 # The non-destructive revocation record lives in an independent
 # master-private control location and is never deleted by the module.
-sub tombstone_path {
+sub lease_path {
     my ($s) = @_;
     require Digest::SHA;
     return '/var/lib/ngx-cache-purge/'
-        . Digest::SHA::sha1_hex("$s->{root}/purge-state") . '.tomb';
+        . Digest::SHA::sha1_hex("$s->{root}/purge-state") . '.lease';
 }
 
 # Contradictory committed states are not "nothing committed yet".
@@ -4356,11 +4372,13 @@ subtest 'each unproven-epoch durability failure names its branch' => sub {
     stop_server($k);
 };
 
-# A runtime demote that cannot revoke durable state writes its revocation
-# immediately: the tombstone in the control directory survives crashes,
-# blocked artifacts, and reloads, and the snapshot and lineage are never
-# deleted.
-subtest 'an unrevoked runtime demote revokes through an independent tombstone' => sub {
+# Every persistent run precommits a running restore lease in the control
+# directory before it may accept a mutation, and only a fully committed
+# snapshot turns that lease clean.  A runtime demote therefore revokes
+# restore without writing anything after the fact and without deleting
+# anything: the lease simply stays running, survives crashes, blocked
+# artifacts and reloads, and the snapshot and lineage are never deleted.
+subtest 'an unrevoked runtime demote revokes through the precommitted lease' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my @watchdog = (expected_severe => [
@@ -4368,23 +4386,26 @@ subtest 'an unrevoked runtime demote revokes through an independent tombstone' =
         qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*revoked.*lease/,
     ]);
     my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
                 @watchdog);
-    my $trigger = "$base/tombstone.pthread-trigger";
+    my $trigger = "$base/lease.pthread-trigger";
     unlink $trigger;
     my @pre = (ld_preload => $pthread_preload,
                env => { PTHREAD_FAIL_TRIGGER => $trigger });
 
-    my $s = start_server('tombstone-revocation', %base, @pre);
+    my $s = start_server('lease-revocation', %base, @pre);
     warm($s);
     stop_server($s);
 
-    my $t = start_server('tombstone-revocation', %base, @pre);
+    my $t = start_server('lease-revocation', %base, @pre);
     is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
        'the purge is accepted before the demote');
     my $epoch = namespace_view($t, 'objects')->{epoch};
 
+    # The window: the master still holds the lock, but the directories are
+    # untrusted, so the demote cannot poison the lineage path either.
     chmod 0777, $t->{root}, "$t->{root}/purge-state"
         or die "cannot open the state directories: $!";
     write_file($trigger, '');
@@ -4396,11 +4417,12 @@ subtest 'an unrevoked runtime demote revokes through an independent tombstone' =
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
        'the demoted run passes through');
 
-    # The revocation was written immediately, before any shutdown.
-    ok(-f tombstone_path($t), 'the tombstone exists before the shutdown');
-    my $tomb = eval { read_file(tombstone_path($t)) } || '';
-    like($tomb, qr/\Q$t->{root}\/purge-state\E/,
-         'the tombstone names its state path');
+    # The precommit happened before the first mutation, so the revocation
+    # is already durable: no post-failure write is needed to keep it.
+    ok(-f lease_path($t), 'the running lease exists before the shutdown');
+    my $lease = eval { read_file(lease_path($t)) } || '';
+    like($lease, qr/\Q$t->{root}\/purge-state\E/,
+         'the lease names its state path');
 
     stop_server($t);
     ok(-e generation_state_path($t),
@@ -4411,36 +4433,37 @@ subtest 'an unrevoked runtime demote revokes through an independent tombstone' =
     chmod 0755, $t->{root}, "$t->{root}/purge-state"
         or die "cannot repair the state directories: $!";
 
-    my $r = start_server('tombstone-revocation', %base, @pre);
+    my $r = start_server('lease-revocation', %base, @pre);
     isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
          'the final trusted start cannot restore the revoked state');
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object never comes back');
     like(read_file("$r->{root}/error.log"),
-         qr/\[warn\].*refusing to restore.*operator/s,
+         qr/\[warn\].*refusing to restore.*lease.*operator/s,
          'the refusal names the operator reset');
     warm($r);
     stop_server($r);
 
-    # Operator reset: removing the tombstone (and the revoked state, as
-    # documented) starts a fresh lineage and warm restarts work again.
-    unlink tombstone_path($r);
+    # Operator reset: removing the running lease AND the revoked state, as
+    # documented, starts a fresh lineage and warm restarts work again.
+    unlink lease_path($r);
     unlink glob("$r->{root}/purge-state/*");
     unlink "$r->{root}/purge-state/.lock", lineage_path($r);
 
-    my $w = start_server('tombstone-revocation', %base, @pre);
+    my $w = start_server('lease-revocation', %base, @pre);
     is(request($w, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the reset run starts cold');
     warm($w);
     my $w_epoch = namespace_view($w, 'objects')->{epoch};
     stop_server($w);
-    my $v = start_server('tombstone-revocation', %base, @pre);
+    my $v = start_server('lease-revocation', %base, @pre);
     is(namespace_view($v, 'objects')->{epoch}, $w_epoch,
        'after the operator reset the warm restart works again');
     stop_server($v);
 };
 
-# The tombstone survives a crash of the demoted master.
+# The precommitted lease survives a crash of the demoted master: it was
+# published before the first mutation, so a forced kill loses nothing.
 subtest 'the revocation survives a crash of the demoted master' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
@@ -4449,18 +4472,19 @@ subtest 'the revocation survives a crash of the demoted master' => sub {
         qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*revoked.*lease/,
     ]);
     my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
                 @watchdog);
-    my $trigger = "$base/tombstone-crash.pthread-trigger";
+    my $trigger = "$base/lease-crash.pthread-trigger";
     unlink $trigger;
     my @pre = (ld_preload => $pthread_preload,
                env => { PTHREAD_FAIL_TRIGGER => $trigger });
 
-    my $s = start_server('tombstone-crash', %base, @pre);
+    my $s = start_server('lease-crash', %base, @pre);
     warm($s);
     stop_server($s);
-    my $t = start_server('tombstone-crash', %base, @pre);
+    my $t = start_server('lease-crash', %base, @pre);
     is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
        'the purge is accepted before the demote');
     my $epoch = namespace_view($t, 'objects')->{epoch};
@@ -4473,7 +4497,7 @@ subtest 'the revocation survives a crash of the demoted master' => sub {
     await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
           'the master did not respawn the worker', 20);
     unlink $trigger;
-    ok(-f tombstone_path($t), 'the tombstone was written before the crash');
+    ok(-f lease_path($t), 'the running lease was written before the crash');
 
     # Crash: the shutdown never runs.
     my $master = $t->{pid};
@@ -4482,25 +4506,26 @@ subtest 'the revocation survives a crash of the demoted master' => sub {
     delete $t->{pid};
     $t->{stopped} = [];
     stop_origin($t);
-    ok(-f tombstone_path($t), 'the tombstone survived the crash');
+    ok(-f lease_path($t), 'the running lease survived the crash');
 
     unlink "$t->{root}/purge-state/" . namespace_token('objects') . ".running";
     chmod 0755, $t->{root}, "$t->{root}/purge-state"
         or die "cannot repair the state directories: $!";
 
-    my $r = start_server('tombstone-crash', %base, @pre);
+    my $r = start_server('lease-crash', %base, @pre);
     isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
          'the crashed demote still cannot be restored');
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object stays purged after the crash');
     stop_server($r);
-    unlink tombstone_path($r);
+    unlink lease_path($r);
 };
 
-# Tombstone writes cannot be blocked by games in the untrusted state
+# Lease revocation cannot be blocked by games in the untrusted state
 # directory: the attacker saves the authentic files, blocks the paths with
-# non-empty directories, and restores everything afterwards.
-subtest 'blocked revocation artifacts still leave the tombstone effective' => sub {
+# non-empty directories, and restores everything afterwards; the running
+# lease in the independent control directory still forbids the restore.
+subtest 'blocked revocation artifacts still leave the lease effective' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my @watchdog = (expected_severe => [
@@ -4508,18 +4533,19 @@ subtest 'blocked revocation artifacts still leave the tombstone effective' => su
         qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*revoked.*lease/,
     ]);
     my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
                 @watchdog);
-    my $trigger = "$base/tombstone-blocked.pthread-trigger";
+    my $trigger = "$base/lease-blocked.pthread-trigger";
     unlink $trigger;
     my @pre = (ld_preload => $pthread_preload,
                env => { PTHREAD_FAIL_TRIGGER => $trigger });
 
-    my $s = start_server('tombstone-blocked', %base, @pre);
+    my $s = start_server('lease-blocked', %base, @pre);
     warm($s);
     stop_server($s);
-    my $t = start_server('tombstone-blocked', %base, @pre);
+    my $t = start_server('lease-blocked', %base, @pre);
     is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
        'the purge is accepted before the demote');
     my $epoch = namespace_view($t, 'objects')->{epoch};
@@ -4546,8 +4572,8 @@ subtest 'blocked revocation artifacts still leave the tombstone effective' => su
     await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
           'the master did not respawn the worker', 20);
     unlink $trigger;
-    ok(-f tombstone_path($t),
-       'the tombstone was written despite the blocked artifacts');
+    ok(-f lease_path($t),
+       'the running lease exists despite the blocked artifacts');
 
     stop_server($t);
 
@@ -4562,16 +4588,17 @@ subtest 'blocked revocation artifacts still leave the tombstone effective' => su
     chmod 0755, $t->{root}, "$t->{root}/purge-state"
         or die "cannot repair the state directories: $!";
 
-    my $r = start_server('tombstone-blocked', %base, @pre);
+    my $r = start_server('lease-blocked', %base, @pre);
     isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
          'the restored authentic pair is still refused');
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object never comes back');
     stop_server($r);
-    unlink tombstone_path($r);
+    unlink lease_path($r);
 };
 
-# The revocation state survives a reload of the demoted master.
+# The revocation state survives a reload of the demoted master: the lease
+# lives in the control directory, not in the master's memory.
 subtest 'the revocation survives a reload of the demoted master' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
@@ -4580,18 +4607,19 @@ subtest 'the revocation survives a reload of the demoted master' => sub {
         qr/\[alert\].*cannot restart the shutdown watchdog after fork/,
         qr/\[alert\].*shutdown watchdog is unavailable/,
         qr/\[alert\].*no safe cache epoch can be established/,
+        qr/\[warn\].*revoked.*lease/,
     ]);
     my %base = (workers => 1, strict => 1, throttle => '60s', daemon => 0,
                 @watchdog);
-    my $trigger = "$base/tombstone-reload.pthread-trigger";
+    my $trigger = "$base/lease-reload.pthread-trigger";
     unlink $trigger;
     my @pre = (ld_preload => $pthread_preload,
                env => { PTHREAD_FAIL_TRIGGER => $trigger });
 
-    my $s = start_server('tombstone-reload', %base, @pre);
+    my $s = start_server('lease-reload', %base, @pre);
     warm($s);
     stop_server($s);
-    my $t = start_server('tombstone-reload', %base, @pre);
+    my $t = start_server('lease-reload', %base, @pre);
     is(request($t, '/cache/warm', 'PURGE')->{status}, 200,
        'the purge is accepted before the demote');
     my $epoch = namespace_view($t, 'objects')->{epoch};
@@ -4604,7 +4632,7 @@ subtest 'the revocation survives a reload of the demoted master' => sub {
     await(sub { my @w = live_workers($t); grep { $_ != $pids[0] } @w },
           'the master did not respawn the worker', 20);
     unlink $trigger;
-    ok(-f tombstone_path($t), 'the tombstone was written before the reload');
+    ok(-f lease_path($t), 'the running lease was written before the reload');
 
     reload_server($t);
     is(namespace_view($t, 'objects')->{persistence}, 'disabled',
@@ -4615,13 +4643,255 @@ subtest 'the revocation survives a reload of the demoted master' => sub {
     chmod 0755, $t->{root}, "$t->{root}/purge-state"
         or die "cannot repair the state directories: $!";
 
-    my $r = start_server('tombstone-reload', %base, @pre);
+    my $r = start_server('lease-reload', %base, @pre);
     isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
          'the reloaded demote still cannot be restored');
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object stays purged after the reload');
     stop_server($r);
-    unlink tombstone_path($r);
+    unlink lease_path($r);
+};
+
+# The control location has a real trust chain: with prior persistent state,
+# a missing control directory is not proof of safety.  The attacker moves
+# the whole control directory away before the next start.
+subtest 'a renamed-away control directory cannot make prior state restorable' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('lease-moved', %base);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the move');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    ok(-f lease_path($s), 'the clean lease was committed');
+
+    rename '/var/lib/ngx-cache-purge', '/var/lib/ngx-cache-purge-held'
+        or die "cannot move the control directory: $!";
+
+    my $r = start_server('lease-moved', %base,
+                         expected_severe => [
+                             qr/\[warn\].*refusing to restore.*lease/,
+                         ]);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the start without the control directory rotates');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the prior state is not restored');
+    like(read_file("$r->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*lease/s,
+         'the missing control directory is refused loudly');
+    stop_server($r);
+
+    # The restarted run rebuilt a fresh control directory for its own
+    # lease; drop it and bring the original directory back.
+    system('rm', '-rf', '/var/lib/ngx-cache-purge') == 0
+        or die "cannot drop the rebuilt control directory: $!";
+    rename '/var/lib/ngx-cache-purge-held', '/var/lib/ngx-cache-purge'
+        or die "cannot restore the control directory: $!";
+    unlink lease_path($r);
+    unlink glob("$r->{root}/purge-state/*");
+    unlink "$r->{root}/purge-state/.lock", lineage_path($r);
+};
+
+# A symbolic link planted at the control directory path is not followed:
+# the start must fail closed instead of trusting an unrelated location.
+subtest 'a symlink replacement of the control directory is refused' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('lease-link', %base);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    ok(-f lease_path($s), 'the clean lease was committed');
+
+    system('rm', '-rf', '/var/lib/ngx-cache-purge') == 0
+        or die "cannot clear the control directory: $!";
+    symlink '/tmp/unrelated', '/var/lib/ngx-cache-purge'
+        or die "cannot link the control directory: $!";
+
+    my $r = start_server('lease-link', %base,
+                         expected_severe => [
+                             qr/\[warn\].*refusing to restore.*lease/,
+                             qr/\[alert\].*cannot precommit.*lease/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the linked control directory cannot authorize a restore');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'the cache stays disabled behind the linked control directory');
+    is(request($r, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused behind the linked control directory');
+    like(read_file("$r->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*lease/s,
+         'the linked control directory is refused loudly');
+    stop_server($r);
+
+    unlink '/var/lib/ngx-cache-purge';
+    unlink glob("$r->{root}/purge-state/*");
+    unlink "$r->{root}/purge-state/.lock", lineage_path($r);
+};
+
+# Only a fully committed snapshot may turn the lease clean.  When the clean
+# transition itself fails (here: the file fsync of the lease record), the
+# lease stays running and the next start refuses to restore even though the
+# snapshot and lineage were committed.
+subtest 'a failed clean transition keeps the lease non-restorable' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $digest = Digest::SHA::sha1_hex("$base/lease-fsync/purge-state");
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('lease-fsync', %base,
+                         ld_preload => $fsync_preload,
+                         env => {
+                             FSYNC_FAIL_OPEN_SUBSTR => $digest,
+                             FSYNC_FAIL_AFTER => 2,
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*cannot commit the clean restore lease/,
+                         ]);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted with the precommitted lease');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    ok(-f lease_path($s), 'the running lease was precommitted');
+    stop_server($s);
+
+    # The snapshot and lineage committed; only the clean transition failed.
+    ok(-e generation_state_path($s), 'the snapshot was committed');
+    ok(-e lineage_path($s), 'the lineage record was committed');
+
+    my $r = start_server('lease-fsync', %base,
+                         expected_severe => [
+                             qr/\[warn\].*refusing to restore.*lease/,
+                         ]);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch,
+         'the committed snapshot is still refused without the clean lease');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object stays purged');
+    stop_server($r);
+    unlink lease_path($r);
+    unlink glob("$r->{root}/purge-state/*");
+    unlink "$r->{root}/purge-state/.lock", lineage_path($r);
+};
+
+# Without the precommit the run may not accept restorable invalidations at
+# all: the cache is disabled and requests pass through.
+subtest 'a run that cannot precommit its lease does not accept mutations' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $digest = Digest::SHA::sha1_hex("$base/lease-precommit/purge-state");
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('lease-precommit', %base,
+                         ld_preload => $open_preload,
+                         env => { OPEN_FAIL_SUBSTR => $digest },
+                         expected_severe => [
+                             qr/\[alert\].*cannot precommit.*lease/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'disabled',
+       'the run cannot start without its precommit');
+    is($view->{degraded_reason}, 'control-directory',
+       'the control directory is the reason');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without the lease');
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused without the lease');
+    stop_server($s);
+};
+
+# The operator reset contract: removing only the lease or only the state
+# never restores warm restarts; both together (or a genuinely fresh state
+# path) do.
+subtest 'the operator reset requires both the state and the lease' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('lease-reset', %base);
+    warm($s);
+    my $epoch0 = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+
+    # Only the lease removed: the committed state stays unrecoverable.
+    unlink lease_path($s);
+    my $a = start_server('lease-reset', %base,
+                         expected_severe => [
+                             qr/\[warn\].*refusing to restore.*lease/,
+                         ]);
+    isnt(namespace_view($a, 'objects')->{epoch}, $epoch0,
+         'the leaseless start rotates instead of restoring');
+    stop_server($a);
+
+    # Only the state removed: the leftover lease must neither resurrect the
+    # deleted state nor block a fresh clean run.
+    unlink glob("$a->{root}/purge-state/*");
+    unlink "$a->{root}/purge-state/.lock", lineage_path($a);
+    my $b = start_server('lease-reset', %base);
+    isnt(namespace_view($b, 'objects')->{epoch}, $epoch0,
+         'the stateless start rotates cold');
+    warm($b);
+    my $epoch_b = namespace_view($b, 'objects')->{epoch};
+    stop_server($b);
+
+    # Both removed: warm restarts work again.
+    unlink lease_path($b);
+    unlink glob("$b->{root}/purge-state/*");
+    unlink "$b->{root}/purge-state/.lock", lineage_path($b);
+    my $c = start_server('lease-reset', %base);
+    is(request($c, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the full reset starts cold');
+    warm($c);
+    my $epoch_c = namespace_view($c, 'objects')->{epoch};
+    stop_server($c);
+    my $d = start_server('lease-reset', %base);
+    is(namespace_view($d, 'objects')->{epoch}, $epoch_c,
+       'after the full operator reset the warm restart works again');
+    stop_server($d);
+};
+
+# The control directory's parent directory is part of the trust chain: an
+# attacker-writable parent can roll the whole control directory away.
+subtest 'an untrusted control parent disables the cache' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    chmod 0777, '/var/lib' or die "cannot open the control parent: $!";
+    my $s = start_server('lease-parent', %base,
+                         expected_severe => [
+                             qr/\[alert\].*cannot precommit.*lease/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    my $view = namespace_view($s, 'objects');
+    is($view->{persistence}, 'disabled',
+       'the run cannot precommit against an untrusted parent');
+    is($view->{degraded_reason}, 'control-directory',
+       'the control directory is the reason');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without the lease');
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused without the lease');
+    stop_server($s);
+    chmod 0755, '/var/lib' or die "cannot repair the control parent: $!";
+
+    # Repairing the parent alone is not proof: the leftover running marker
+    # still forces a cold start, and a clean run rebuilds the lease chain.
+    unlink "$s->{root}/purge-state/" . namespace_token('objects') . ".running";
+    my @precommit_alert = (expected_severe => [
+        qr/\[alert\].*cannot precommit.*lease/,
+        qr/\[alert\].*no safe cache epoch can be established/,
+    ]);
+    my $t = start_server('lease-parent', %base, @precommit_alert);
+    ok(!exists namespace_view($t, 'objects')->{persistence},
+       'the repaired parent allows a fresh precommit');
+    warm($t);
+    my $t_epoch = namespace_view($t, 'objects')->{epoch};
+    stop_server($t);
+    my $u = start_server('lease-parent', %base, @precommit_alert);
+    is(namespace_view($u, 'objects')->{epoch}, $t_epoch,
+       'the repaired control chain restores warm restarts again');
+    stop_server($u);
 };
 
 done_testing();

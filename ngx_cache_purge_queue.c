@@ -1392,6 +1392,7 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
                 ngx_string("no-entropy"),
                 ngx_string("watchdog"),
                 ngx_string("parent-directory"),
+                ngx_string("control-directory"),
                 ngx_string("unknown")
             };
             ngx_str_t  reason =
