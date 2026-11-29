@@ -4160,7 +4160,18 @@ my $open_replace_preload = "$base/open-replace.so";
 #include <unistd.h>
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
 static long seen;
+static void record_fire(void)
+{
+    const char *stats = getenv("OPEN_REPLACE_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (f == NULL) { return; }
+    fprintf(f, "%ld\n", seen);
+    fclose(f);
+}
 static void maybe_replace(const char *path)
 {
     const char *substr = getenv("OPEN_REPLACE_SUBSTR");
@@ -4172,6 +4183,7 @@ static void maybe_replace(const char *path)
     if (!substr || !*substr || !src || !*src || !at || !*at) { return; }
     if (strstr(path, substr) == NULL) { return; }
     if (++seen != atol(at)) { return; }
+    record_fire();
     sfd = real_open(src, O_RDONLY);
     if (sfd < 0) { return; }
     buf = malloc(64 * 1024 * 1024);
