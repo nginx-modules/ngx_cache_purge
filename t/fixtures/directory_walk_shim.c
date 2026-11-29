@@ -55,6 +55,7 @@ typedef struct {
 #define ngx_close_file close
 #define NGX_ENOENT ENOENT
 #define NGX_ELOOP ELOOP
+#define NGX_EMLINK EMLINK
 #define NGX_ENOTDIR ENOTDIR
 #define NGX_ENOMOREFILES 0
 #define NGX_LOG_CRIT 3
@@ -86,6 +87,7 @@ static char *outside_path;
 
 #if (NGX_CACHE_PURGE_HAVE_AT)
 static unsigned swap_directory;
+static int swap_errno;
 static char swap_path[1024], moved_path[1024];
 static int test_openat(int fd, u_char *name, int mode, int create, int access)
 {
@@ -95,6 +97,10 @@ static int test_openat(int fd, u_char *name, int mode, int create, int access)
         swap_directory = 0;
         assert(rename(swap_path, moved_path) == 0);
         assert(symlink(outside_path, swap_path) == 0);
+        if (swap_errno != 0) {
+            errno = swap_errno;
+            return -1;
+        }
     }
     return openat(fd, (char *) name, mode);
 }
