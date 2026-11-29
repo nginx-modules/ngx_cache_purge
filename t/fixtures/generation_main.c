@@ -131,6 +131,10 @@ int main(int argc, char **argv)
         state.full = 0;
         state.exact = state.prefix = NULL;
         state.allocated = state.tail = state.garbage = NULL;
+        state.committed_serial = 1;
+        state.mutation_in_progress = 0;
+        state.poisoned = 0;
+        zone.shm.log = &log;
 
         assert(ngx_http_cache_purge_generation_invalidate(&ns, &one,
                                                           0, NULL) == NGX_OK);
@@ -168,6 +172,20 @@ int main(int argc, char **argv)
 
             assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
                    == NGX_OK);
+
+            /* The mutation evidence gate: unfinished evidence makes the
+             * final snapshot refuse and latch the namespace poisoned for
+             * the rest of the run, and poisoned is sticky. */
+            state.mutation_in_progress = 1;
+            state.committed_serial = state.serial - 1;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            assert(state.poisoned == 1);
+            state.mutation_in_progress = 0;
+            state.committed_serial = state.serial;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            state.poisoned = 0;
 
             f = fopen(victim, "r");
             assert(f != NULL);

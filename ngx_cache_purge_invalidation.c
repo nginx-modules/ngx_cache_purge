@@ -31,6 +31,20 @@ struct ngx_http_cache_purge_generation_s {
     ngx_uint_t                   version;
     ngx_flag_t                   draining;
     uint64_t                     serial, baseline, full;
+    /*
+     * Mutation commit evidence.  A mutation runs as an explicit
+     * begin/change/publish/commit sequence (see
+     * ngx_http_cache_purge_generation_invalidate); mutation_in_progress is
+     * set from the first externally visible step until the commit record,
+     * committed_serial always names the serial of the last fully committed
+     * mutation, and poisoned latches once a snapshot observes an interrupted
+     * mutation with no live mutator left to finish it.  While the evidence
+     * says a mutation is unfinished no snapshot may be published as clean:
+     * a killed worker must never leave a half-mutation behind a clean lease.
+     */
+    uint64_t                     committed_serial;
+    ngx_uint_t                   mutation_in_progress;
+    ngx_uint_t                   poisoned;
     u_char                       epoch[10];
     /*
      * Mirror of the namespace persistence mode and degraded reason.  Boot
@@ -133,7 +147,7 @@ static ngx_int_t ngx_http_cache_purge_state_dir_open(
 #define NGX_CACHE_PURGE_LOCK_NAME      ".lock"
 #define NGX_CACHE_PURGE_STATE_MAGIC    0x4e435047u  /* "NCPG" */
 #define NGX_CACHE_PURGE_STATE_VERSION  2
-#define NGX_CACHE_PURGE_NAMESPACE_VERSION  7
+#define NGX_CACHE_PURGE_NAMESPACE_VERSION  8
 #define NGX_CACHE_PURGE_STATE_MAX      (64 * 1024 * 1024)
 #define NGX_CACHE_PURGE_STATE_HEADER   64
 #define NGX_CACHE_PURGE_STATE_CRC      56
@@ -2826,6 +2840,23 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
 }
 
 
+/*
+ * The mutation evidence gate: a snapshot is the clean claim the next boot
+ * will trust, so it may only serialize a namespace whose every accepted
+ * mutation committed.  An early attempt refuses without latching (a live
+ * mutator may still finish); the final attempt runs after the workers are
+ * gone, so unfinished evidence there means a dead mutator, and the caller
+ * latches the namespace poisoned for the rest of the run.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_generation_evidence_refused(
+    ngx_http_cache_purge_generation_t *state)
+{
+    return state->poisoned || state->mutation_in_progress
+           || state->committed_serial != state->serial;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_generation_persist_locked(
     ngx_http_cache_purge_namespace_t *ns, ngx_flag_t trylock)
@@ -2872,6 +2903,26 @@ ngx_http_cache_purge_generation_persist_locked(
     } else {
         ngx_shmtx_lock(&slab->mutex);
     }
+
+    /*
+     * The mutation evidence gate (see
+     * ngx_http_cache_purge_generation_evidence_refused).  A final snapshot
+     * latches poisoned: at this point the workers are gone, so unfinished
+     * evidence can only mean a dead mutator.
+     */
+    if (ngx_http_cache_purge_generation_evidence_refused(state)) {
+        if (!trylock) {
+            state->poisoned = 1;
+        }
+        ngx_shmtx_unlock(&slab->mutex);
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, 0,
+                      "ngx_cache_purge: namespace \"%V\": refusing to publish "
+                      "a clean snapshot because a generation mutation is "
+                      "unfinished or interrupted; keeping the dirty marker",
+                      &ns->name);
+        return NGX_ERROR;
+    }
+
     if (trylock) {
         /* No mutation may follow the snapshot that drops the dirty marker. */
         state->draining = 1;
@@ -3627,6 +3678,8 @@ ngx_http_cache_purge_namespace_disable_cache(
     slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
     ngx_shmtx_lock(&slab->mutex);
 
+    /* One mutation like any other: begin, change, commit. */
+    state->mutation_in_progress = 1;
     ngx_http_cache_purge_generation_reset(state);
     state->baseline = state->serial = 1;
     state->full = 0;
@@ -3637,6 +3690,8 @@ ngx_http_cache_purge_namespace_disable_cache(
     state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
     state->degraded_reason = reason;
 
+    state->committed_serial = state->serial;
+    state->mutation_in_progress = 0;
     ngx_shmtx_unlock(&slab->mutex);
 
     ngx_log_error(NGX_LOG_ALERT, ns->pool->log, 0,
@@ -4273,6 +4328,9 @@ ngx_http_cache_purge_boot_commit(ngx_http_cache_purge_namespace_t *ns)
         }
         state->full = 0;
         state->draining = 0;
+        state->mutation_in_progress = 0;
+        state->poisoned = 0;
+        state->committed_serial = state->serial;
 
         ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
         ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
@@ -4292,6 +4350,9 @@ ngx_http_cache_purge_boot_commit(ngx_http_cache_purge_namespace_t *ns)
         ngx_http_cache_purge_generation_reset(state);
         state->baseline = state->serial = 1;
         state->full = 0;
+        state->mutation_in_progress = 0;
+        state->poisoned = 0;
+        state->committed_serial = state->serial;
         ngx_memcpy(state->epoch, plan->probe, 10);
 
         ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
@@ -4325,6 +4386,9 @@ ngx_http_cache_purge_boot_commit(ngx_http_cache_purge_namespace_t *ns)
     ngx_http_cache_purge_generation_reset(state);
     state->baseline = state->serial = 1;
     state->full = 0;
+    state->mutation_in_progress = 0;
+    state->poisoned = 0;
+    state->committed_serial = state->serial;
     ngx_memset(state->epoch, '0', 10);
 
     ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
@@ -4969,6 +5033,7 @@ ngx_http_cache_purge_generation_init(ngx_shm_zone_t *zone, void *data)
     }
     state->version = NGX_CACHE_PURGE_NAMESPACE_VERSION;
     state->serial = state->baseline = 1;
+    state->committed_serial = 1;
     state->state_path.len = ns->state_path->name.len;
     state->state_path.data = (u_char *) (state + 1);
     ngx_memcpy(state->state_path.data, ns->state_path->name.data,
@@ -5249,6 +5314,126 @@ ngx_http_cache_purge_generation_decode(ngx_http_cache_purge_namespace_t *ns,
 }
 
 
+/*
+ * Controlled fault-injection seam for the mutation commit protocol, used
+ * only by the runtime test suite.  When the process environment names a
+ * trigger directory through NGX_CACHE_PURGE_MUTATION_HOOK_DIR, a mutation
+ * pauses at each defined intermediate point until "<dir>/<step>.go" appears,
+ * so a test can stop or kill a real worker between the durable mutation
+ * steps.  Every pause happens with the namespace lock released, the seam
+ * never changes mutation semantics, and a bounded wait guarantees that a
+ * crashed test cannot wedge a namespace.  nginx scrubs the environment in
+ * ngx_worker_process_init, so a deployment that ever sets the variable must
+ * also keep it with the standard "env NGX_CACHE_PURGE_MUTATION_HOOK_DIR;"
+ * directive; the module never sets it itself.
+ */
+#if !(NGX_WIN32)
+static ngx_uint_t  ngx_http_cache_purge_mutation_hook_state; /* 0 unknown, 1 armed, 2 absent */
+static u_char      ngx_http_cache_purge_mutation_hook_dir[NGX_MAX_PATH + 1];
+static size_t      ngx_http_cache_purge_mutation_hook_dir_len;
+
+
+static void
+ngx_http_cache_purge_mutation_hook(const char *step)
+{
+    u_char     path[NGX_MAX_PATH + 40];
+    u_char     paused[NGX_MAX_PATH + 40];
+    u_char    *p, *value;
+    unsigned   spins;
+
+    if (ngx_http_cache_purge_mutation_hook_state == 0) {
+        ngx_http_cache_purge_mutation_hook_state = 2;
+        value = (u_char *) getenv("NGX_CACHE_PURGE_MUTATION_HOOK_DIR");
+        if (value != NULL && value[0] != 0) {
+            size_t  len = ngx_strlen(value);
+
+            if (len <= NGX_MAX_PATH) {
+                ngx_memcpy(ngx_http_cache_purge_mutation_hook_dir, value,
+                           len + 1);
+                ngx_http_cache_purge_mutation_hook_dir_len = len;
+                ngx_http_cache_purge_mutation_hook_state = 1;
+            }
+        }
+    }
+
+    if (ngx_http_cache_purge_mutation_hook_state != 1) {
+        return;
+    }
+
+    if (ngx_http_cache_purge_mutation_hook_dir_len + 1 + ngx_strlen(step) + 8
+        > sizeof(path))
+    {
+        return;
+    }
+
+    p = ngx_cpymem(path, ngx_http_cache_purge_mutation_hook_dir,
+                   ngx_http_cache_purge_mutation_hook_dir_len);
+    *p++ = '/';
+    p = ngx_cpymem(p, (const u_char *) step, ngx_strlen(step));
+    ngx_memcpy(p, ".go", 4);
+
+    /*
+     * Advertise the pause: a test waits for this file before killing the
+     * worker, which proves the mutation sits exactly at this step with the
+     * namespace lock released.  p still names the '.' of ".go".
+     */
+    ngx_memcpy(paused, path, (size_t) (p - path));
+    ngx_memcpy(paused + (p - path), ".paused", 8);
+    {
+        ngx_fd_t  fd;
+
+        fd = open((const char *) paused,
+                  O_WRONLY|O_CREAT|O_EXCL|NGX_CACHE_PURGE_OPEN_CLOEXEC,
+                  0600);
+        if (fd != NGX_INVALID_FILE) {
+            (void) ngx_close_file(fd);
+        }
+    }
+
+    /* 30s at 2ms; the loop never refreshes the event-loop clock, so count. */
+    for (spins = 0; spins < 15000; spins++) {
+        if (access((const char *) path, F_OK) == 0) {
+            return;
+        }
+        ngx_msleep(2);
+    }
+
+    ngx_log_error(NGX_LOG_ALERT, ngx_cycle->log, 0,
+                  "ngx_cache_purge: mutation test hook \"%s\" timed out; "
+                  "continuing", path);
+}
+#endif
+
+
+/*
+ * Record the successful end of a mutation.  This is a two-field write that
+ * must land even when a mutation step stalled on a busy lock, so it blocks
+ * briefly instead of giving up: the whole point of the evidence is that it
+ * can never be left half-written behind a clean snapshot.
+ */
+static void
+ngx_http_cache_purge_mutation_complete(ngx_http_cache_purge_generation_t *state,
+    ngx_slab_pool_t *slab)
+{
+    ngx_shmtx_lock(&slab->mutex);
+    state->committed_serial = state->serial;
+    state->mutation_in_progress = 0;
+    ngx_shmtx_unlock(&slab->mutex);
+}
+
+
+/*
+ * One generation mutation is an explicit begin/change/publish/commit
+ * sequence, each step under its own acquisition of the namespace lock.  A
+ * worker killed between the steps therefore releases the lock instead of
+ * wedging the namespace (nginx shared-zone mutexes are not robust), and the
+ * shared evidence records exactly how far the mutation got: no snapshot may
+ * publish clean while mutation_in_progress is set or committed_serial lags
+ * serial, so an interrupted mutation can never end up behind a clean lease.
+ * A draining freeze observed after the begin aborts the mutation with the
+ * evidence completed and nothing published: the purge is reported rejected
+ * and the frozen snapshot truthfully excludes it.
+ */
 ngx_int_t
 ngx_http_cache_purge_generation_invalidate(ngx_http_cache_purge_namespace_t *ns,
     ngx_str_t *key, ngx_flag_t all, ngx_str_t *expected)
@@ -5256,24 +5441,30 @@ ngx_http_cache_purge_generation_invalidate(ngx_http_cache_purge_namespace_t *ns,
     ngx_http_cache_purge_generation_t  *state = ns->shared;
     ngx_http_cache_purge_rule_t        *node, **link;
     ngx_slab_pool_t                    *slab;
-    ngx_uint_t                         n;
-    size_t                             i, len;
-    ngx_flag_t                         prefix;
-    u_char                             c, *epoch;
-    ngx_str_t                          logical;
-    uint64_t                           generation;
+    ngx_uint_t                          n;
+    size_t                              i, len;
+    ngx_flag_t                          prefix, reset;
+    u_char                              c, *epoch;
+    ngx_str_t                           logical;
+    uint64_t                            generation;
 
     if (key->len > NGX_CACHE_PURGE_LOGICAL_KEY_MAX) {
         return NGX_ERROR;
     }
     slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
-    /* Admission holds its own lock. This nested acquisition never waits;
-     * no code acquires the admission lock while holding a namespace lock. */
+
     if (!ngx_shmtx_trylock(&slab->mutex)) {
+        /* Admission holds its own lock. This nested acquisition never
+         * waits; no code acquires the admission lock while holding a
+         * namespace lock. */
         return NGX_AGAIN;
     }
     if (state->draining) {
         ngx_shmtx_unlock(&slab->mutex);
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\" is draining for a "
+                      "shutdown snapshot; the invalidation is rejected",
+                      &ns->name);
         return NGX_ABORT;
     }
     if (expected != NULL
@@ -5292,56 +5483,133 @@ ngx_http_cache_purge_generation_invalidate(ngx_http_cache_purge_namespace_t *ns,
         return NGX_ERROR;
     }
 
+    /* Step 1: begin, serial increment, bounded garbage reclaim. */
     for (n = 0; n < 64 && state->garbage != NULL; n++) {
         node = state->garbage;
         state->garbage = node->allocated;
         ngx_slab_free_locked(slab, node);
     }
+    state->mutation_in_progress = 1;
     state->serial++;
+    generation = state->serial;
     len = key->len;
     prefix = expected == NULL && len != 0 && key->data[len - 1] == '*';
     if (prefix) {
         len--;
     }
-    if (all || len == 0) {
-        ngx_http_cache_purge_generation_reset(state);
-        ngx_shmtx_unlock(&slab->mutex);
-        return NGX_OK;
-    }
-    link = prefix ? &state->prefix : &state->exact;
-    /* Empty selectors returned above; at least one trie node is visited. */
-    i = 0;
-    do {
-        c = prefix ? ngx_tolower(key->data[i]) : key->data[i];
-        while (*link != NULL && (*link)->byte != c) {
-            link = &(*link)->sibling;
-        }
-        if (*link == NULL) {
-            node = ngx_slab_calloc_locked(slab, sizeof(*node));
-            if (node == NULL) {
-                /*
-                 * Bounded memory: pressure broadens invalidation to the
-                 * namespace so an invalidated key never becomes reachable.
-                 * Report it explicitly instead of claiming success.
-                 */
-                ngx_http_cache_purge_generation_reset(state);
-                state->full++;
-                ngx_shmtx_unlock(&slab->mutex);
-                return NGX_CACHE_PURGE_NAMESPACE_FULL;
-            }
-            node->byte = c;
-            node->allocated = state->allocated;
-            state->allocated = node;
-            if (state->tail == NULL) {
-                state->tail = node;
-            }
-            *link = node;
-        }
-        node = *link;
-        link = &node->child;
-    } while (++i < len);
-    node->generation = state->serial;
+    reset = all || len == 0;
     ngx_shmtx_unlock(&slab->mutex);
+
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_mutation_hook("serial");
+#endif
+
+    /* Step 2: apply the rule change.  An interrupted mutation never
+     * publishes: a rule change without its publication stays invisible. */
+    if (!ngx_shmtx_trylock(&slab->mutex)) {
+        ngx_http_cache_purge_mutation_complete(state, slab);
+        return NGX_AGAIN;
+    }
+    if (state->draining) {
+        ngx_shmtx_unlock(&slab->mutex);
+        ngx_http_cache_purge_mutation_complete(state, slab);
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\" is draining for a "
+                      "shutdown snapshot; the invalidation is rejected",
+                      &ns->name);
+        return NGX_ABORT;
+    }
+    if (reset) {
+        ngx_http_cache_purge_generation_reset(state);
+    } else {
+        link = prefix ? &state->prefix : &state->exact;
+        i = 0;
+        do {
+            c = prefix ? ngx_tolower(key->data[i]) : key->data[i];
+            while (*link != NULL && (*link)->byte != c) {
+                link = &(*link)->sibling;
+            }
+            if (*link == NULL) {
+                node = ngx_slab_calloc_locked(slab, sizeof(*node));
+                if (node == NULL) {
+                    /*
+                     * Bounded memory: pressure broadens invalidation to the
+                     * namespace so an invalidated key never becomes
+                     * reachable.  Report it explicitly instead of claiming
+                     * success; the broadened reset is itself a complete,
+                     * committable mutation.
+                     */
+                    ngx_http_cache_purge_generation_reset(state);
+                    state->full++;
+                    state->committed_serial = state->serial;
+                    state->mutation_in_progress = 0;
+                    ngx_shmtx_unlock(&slab->mutex);
+                    return NGX_CACHE_PURGE_NAMESPACE_FULL;
+                }
+                node->byte = c;
+                node->allocated = state->allocated;
+                state->allocated = node;
+                if (state->tail == NULL) {
+                    state->tail = node;
+                }
+                *link = node;
+            }
+            node = *link;
+            link = &node->child;
+        } while (++i < len);
+    }
+    ngx_shmtx_unlock(&slab->mutex);
+
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_mutation_hook("trie");
+#endif
+
+    /*
+     * Step 3: publish the generation.  The node is located again: a
+     * concurrent demote can have reset the trie between the steps, and a
+     * detached garbage node must never be written.
+     */
+    if (!ngx_shmtx_trylock(&slab->mutex)) {
+        ngx_http_cache_purge_mutation_complete(state, slab);
+        return NGX_AGAIN;
+    }
+    if (state->draining) {
+        ngx_shmtx_unlock(&slab->mutex);
+        ngx_http_cache_purge_mutation_complete(state, slab);
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\" is draining for a "
+                      "shutdown snapshot; the invalidation is rejected",
+                      &ns->name);
+        return NGX_ABORT;
+    }
+    if (!reset) {
+        node = NULL;
+        link = prefix ? &state->prefix : &state->exact;
+        for (i = 0; i < len; i++) {
+            c = prefix ? ngx_tolower(key->data[i]) : key->data[i];
+            node = *link;
+            while (node != NULL && node->byte != c) {
+                node = node->sibling;
+            }
+            if (node == NULL) {
+                break;
+            }
+            link = &node->child;
+        }
+        if (node != NULL && i == len) {
+            node->generation = generation;
+        }
+        /* A missing node means the trie was reset concurrently; there is
+         * nothing to publish and the mutation still commits as a no-op. */
+    }
+    ngx_shmtx_unlock(&slab->mutex);
+
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_mutation_hook("publish");
+#endif
+
+    /* Step 4: commit the evidence; the mutation is fully applied. */
+    ngx_http_cache_purge_mutation_complete(state, slab);
     return NGX_OK;
 }
 
@@ -5482,6 +5750,9 @@ ngx_http_cache_purge_generation_view(ngx_http_cache_purge_namespace_t *ns,
     view->baseline = ns->shared->baseline;
     view->full = ns->shared->full;
     view->rules = ns->shared->exact != NULL || ns->shared->prefix != NULL;
+    view->committed_serial = ns->shared->committed_serial;
+    view->mutation_in_progress = ns->shared->mutation_in_progress;
+    view->poisoned = ns->shared->poisoned;
     /* The shared mode: runtime demotes must be visible in every worker. */
     view->persistence = ns->shared->persistence;
     view->degraded_reason = ns->shared->degraded_reason;

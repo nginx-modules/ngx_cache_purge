@@ -172,6 +172,19 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
     run("$tmp/daemon-watchdog");
 };
 
+subtest 'generation mutation evidence gate' => sub {
+    my $invalidation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $invalidation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?ngx_http_cache_purge_boot_plan_t;)/s
+        or die 'missing generation state types';
+    write_file("$tmp/mutation-evidence.c",
+               fixture('mutation_evidence_shim')
+               . "$1\n\n"
+               . function('generation_evidence_refused')
+               . fixture('mutation_evidence_main'));
+    run(@cc, "$tmp/mutation-evidence.c", '-o', "$tmp/mutation-evidence");
+    run("$tmp/mutation-evidence");
+};
+
 subtest 'master persistence registry identity, phases, close-only abandon and staged rollback' => sub {
     my $header = read_file("$root/ngx_cache_purge_persistence.h");
     $header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
@@ -364,6 +377,10 @@ subtest 'generation rules and conditional invalidation' => sub {
     $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
         or die 'missing generation state';
     my $generation_types = $1;
+    my ($hook_state) = $generation
+        =~ /(static ngx_uint_t  ngx_http_cache_purge_mutation_hook_state;.*?static size_t      ngx_http_cache_purge_mutation_hook_dir_len;)/s
+        or die 'missing mutation hook state';
+    $generation_types .= "\n" . $hook_state . "\n";
     my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
     $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
         or die 'missing persistence phase enum';
@@ -389,7 +406,9 @@ subtest 'generation rules and conditional invalidation' => sub {
                    qw(generation_lookup generation_reset generation_decode
                       put32 put64 rule_walk rule_write
                       state_tmp_name state_tmp_create state_tmp_commit
-                      state_tmp_install generation_persist_locked
+                      state_tmp_install generation_evidence_refused
+                      generation_persist_locked
+                      mutation_hook mutation_complete
                       generation_invalidate generation_stale generation_current));
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/generation.c", $code . fixture('generation_main'));

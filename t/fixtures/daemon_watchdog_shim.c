@@ -47,9 +47,9 @@ typedef struct {
 
 static int ngx_core_module;
 static int ngx_http_cache_purge_module;
-static ngx_cycle_t *volatile ngx_cache_purge_shutdown_cycle;
-static volatile ngx_flag_t ngx_cache_purge_shutdown_stop;
-static volatile ngx_flag_t ngx_cache_purge_shutdown_done;
+static ngx_cycle_t *ngx_cache_purge_shutdown_cycle;
+static ngx_flag_t ngx_cache_purge_shutdown_stop;
+static ngx_flag_t ngx_cache_purge_shutdown_done;
 static ngx_flag_t ngx_cache_purge_shutdown_started;
 static ngx_flag_t ngx_cache_purge_atfork_restart;
 static ngx_uint_t watchdog_calls;
@@ -157,9 +157,12 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
     if (ngx_cache_purge_shutdown_started) {
+        /* The newest cycle wins, also for an already running thread. */
+        ngx_cache_purge_shutdown_cycle = cycle;
         return NGX_OK;
     }
     ngx_cache_purge_shutdown_started = 1;
+    ngx_cache_purge_shutdown_cycle = cycle;
     record_lock_event('R');
     watchdog_calls++;
     return NGX_OK;

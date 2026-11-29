@@ -602,6 +602,9 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
         return NGX_ERROR;
     }
     if (ngx_exiting || ngx_terminate || ngx_quit) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "ngx_cache_purge: nginx is shutting down; the purge "
+                      "request is rejected");
         return NGX_ABORT;
     }
 
@@ -1376,13 +1379,14 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
      * them without guessing; see "Reading cache files in generation mode" in
      * docs/OPERATIONS.md. A list that does not fit is cut short and flagged,
      * so a large configuration can never turn the status reply into an error.
-     * The degraded fields are omitted for healthy namespaces, like by_class.
-     * A degraded entry (32-byte name plus "persistence" and
-     * "degraded_reason") can reach 224 bytes, more than the historic
+     * The degraded fields are omitted for healthy namespaces, like by_class,
+     * and so are the mutation evidence counters while a namespace is fully
+     * committed.  An entry carrying the evidence counters, `persistence`
+     * and `degraded_reason` can reach 320 bytes, more than the historic
      * NGX_CACHE_PURGE_STATUS_NS_MAX reserve, so the truncation check uses a
      * wider per-entry budget and never starts an entry that cannot fit.
      */
-#define NGX_CACHE_PURGE_STATUS_NS_DEGRADED  (NGX_CACHE_PURGE_STATUS_NS_MAX + 80)
+#define NGX_CACHE_PURGE_STATUS_NS_DEGRADED  (NGX_CACHE_PURGE_STATUS_NS_MAX + 176)
     p = ngx_snprintf(p, last - p, ",\"namespaces\":[");
     namespaces = cmcf->namespaces.elts;
     complete = 1;
@@ -1394,7 +1398,14 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
             break;
         }
         ngx_http_cache_purge_generation_view(namespaces[i], &view);
-        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE
+            && !view.mutation_in_progress && !view.poisoned
+            && view.committed_serial == view.serial)
+        {
+            /* Healthy and fully committed: the historic compact shape.
+             * The evidence counters appear as soon as they carry
+             * information -- a mutation in flight, an observed
+             * interruption, or a degraded run. */
             p = ngx_snprintf(p, last - p,
                              "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
                              "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
@@ -1429,11 +1440,17 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
                              "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
                              "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
                              "\"full\":%uL,\"rules\":%s,"
+                             "\"committed_serial\":\"%016xL\","
+                             "\"mutation_in_progress\":%s,\"poisoned\":%s,"
                              "\"persistence\":\"%s\",\"degraded_reason\":\"%V\"}",
                              (u_char *) (i ? "," : ""), &namespaces[i]->name,
                              (size_t) 10, view.epoch, view.baseline, view.serial,
                              view.full,
                              (u_char *) (view.rules ? "true" : "false"),
+                             view.committed_serial,
+                             (u_char *) (view.mutation_in_progress
+                                         ? "true" : "false"),
+                             (u_char *) (view.poisoned ? "true" : "false"),
                              (u_char *) (view.persistence
                                          == NGX_CACHE_PURGE_PERSISTENCE_DISABLED
                                          ? "disabled" : "degraded"),

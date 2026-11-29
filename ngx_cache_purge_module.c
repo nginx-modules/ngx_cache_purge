@@ -257,14 +257,33 @@ static ngx_http_module_t  ngx_http_cache_purge_module_ctx = {
 };
 
 #if !(NGX_WIN32)
-static pthread_t               ngx_cache_purge_shutdown_thread;
-static ngx_cycle_t            *volatile ngx_cache_purge_shutdown_cycle;
-static volatile ngx_flag_t     ngx_cache_purge_shutdown_stop;
-static volatile ngx_flag_t     ngx_cache_purge_shutdown_done;
-static ngx_flag_t              ngx_cache_purge_shutdown_started;
-static ngx_flag_t              ngx_cache_purge_atfork_registered;
-static pthread_mutex_t         ngx_cache_purge_fork_mutex = PTHREAD_MUTEX_INITIALIZER;
-static ngx_flag_t              ngx_cache_purge_atfork_restart;
+static pthread_t        ngx_cache_purge_shutdown_thread;
+
+/*
+ * Shutdown lifecycle state shared between the master thread and the
+ * shutdown-watchdog thread.  None of it is volatile: every field is plain
+ * memory guarded by ngx_cache_purge_fork_mutex, and the mutex is held
+ * across fork() so the atfork child inherits it locked and releases it once.
+ * The only lock-free reads left are the nginx shutdown flags ngx_quit and
+ * ngx_terminate themselves, which are nginx's own sig_atomic_t state
+ * written by the master's signal handler.
+ */
+static ngx_cycle_t     *ngx_cache_purge_shutdown_cycle;
+static ngx_flag_t       ngx_cache_purge_shutdown_stop;
+static ngx_flag_t       ngx_cache_purge_shutdown_done;
+static ngx_flag_t       ngx_cache_purge_shutdown_started;
+static ngx_flag_t       ngx_cache_purge_atfork_registered;
+static ngx_flag_t       ngx_cache_purge_atfork_restart;
+static pthread_mutex_t  ngx_cache_purge_fork_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Bounded best-effort budget for the early snapshot: at most 50 attempts at
+ * 100ms spacing, so repeated persist failures can stretch the observed
+ * shutdown by roughly five seconds and never more -- no unbounded retry.
+ * Exhausting the budget leaves the dirty marker in place and lets the final
+ * exit_master snapshot act as the single backstop.
+ */
+#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS  50
 
 
 static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle);
@@ -298,13 +317,30 @@ ngx_http_cache_purge_demote_all(ngx_cycle_t *cycle, ngx_uint_t reason)
 }
 
 
+/*
+ * Fork discipline: the watchdog thread must never be copied into a child.
+ * The prepare handler flags the thread for a restart, stops and joins it,
+ * then takes the fork mutex and keeps it locked across the fork itself, so
+ * the child inherits consistent lifecycle state plus a locked mutex that
+ * its handler releases exactly once.
+ */
 static void
 ngx_http_cache_purge_atfork_prepare(void)
 {
+    ngx_cycle_t  *cycle;
+
+    cycle = NULL;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
     if (ngx_cache_purge_shutdown_started) {
         ngx_cache_purge_atfork_restart = 1;
-        ngx_http_cache_purge_shutdown_watchdog_stop(
-            ngx_cache_purge_shutdown_cycle);
+        cycle = ngx_cache_purge_shutdown_cycle;
+    }
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    if (ngx_cache_purge_atfork_restart) {
+        /* Without the mutex: the thread needs it to observe the stop. */
+        ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
     }
 
     (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
@@ -320,7 +356,8 @@ ngx_http_cache_purge_atfork_parent(void)
         ngx_cache_purge_atfork_restart = 0;
 
         if (ngx_http_cache_purge_shutdown_watchdog_start(
-                ngx_cache_purge_shutdown_cycle) != NGX_OK)
+                ngx_cache_purge_shutdown_cycle)
+            != NGX_OK)
         {
             ngx_log_error(NGX_LOG_ALERT, ngx_cache_purge_shutdown_cycle->log,
                           0,
@@ -337,6 +374,7 @@ ngx_http_cache_purge_atfork_parent(void)
 static void
 ngx_http_cache_purge_atfork_child(void)
 {
+    /* Private copies in the child: the thread does not exist here. */
     ngx_cache_purge_atfork_restart = 0;
     ngx_cache_purge_shutdown_started = 0;
     ngx_cache_purge_shutdown_stop = 0;
@@ -349,24 +387,56 @@ ngx_http_cache_purge_atfork_child(void)
 static void *
 ngx_http_cache_purge_shutdown_watchdog(void *arg)
 {
+    ngx_cycle_t  *cycle;
+    ngx_uint_t    attempts;
+    ngx_int_t     rc;
+
     (void) arg;
+    attempts = 0;
 
-    while (!ngx_cache_purge_shutdown_stop) {
+    for (;;) {
+        cycle = NULL;
+
+        (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+
+        if (ngx_cache_purge_shutdown_stop) {
+            (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+            break;
+        }
+
+        cycle = ngx_cache_purge_shutdown_cycle;
+
         if (!ngx_cache_purge_shutdown_done && (ngx_quit || ngx_terminate)) {
-            (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+            if (attempts >= NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS) {
+                ngx_cache_purge_shutdown_done = 1;
+                (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+                ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                              "ngx_cache_purge: the early shutdown snapshot "
+                              "attempt budget is exhausted; keeping the dirty "
+                              "marker, the final shutdown snapshot will "
+                              "retry");
+                break;
+            }
 
-            if (ngx_http_cache_purge_generation_persist_early(
-                    ngx_cache_purge_shutdown_cycle) == NGX_OK)
-            {
+            /*
+             * The mutex also excludes a concurrent fork: no child can be
+             * copied while a publication is in flight.
+             */
+            rc = ngx_http_cache_purge_generation_persist_early(cycle);
+            attempts++;
+
+            if (rc == NGX_OK) {
                 ngx_cache_purge_shutdown_done = 1;
                 (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
                 break;
             }
-
-            (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         }
 
-        usleep(100000);
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+        /* Interruptible enough for termination: the stop flag is re-read
+         * at most 100ms later, and SIGKILL needs no cooperation at all. */
+        ngx_msleep(100);
     }
 
     return NULL;
@@ -379,7 +449,7 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
     int       rc, restore_rc;
     sigset_t  set, oldset;
 
-    if (ngx_cache_purge_shutdown_started || ngx_test_config) {
+    if (ngx_test_config) {
         return NGX_OK;
     }
 #if (nginx_version >= 1009002)
@@ -388,11 +458,22 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
     }
 #endif
 
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+
+    /* The newest cycle wins, also when the thread is already running. */
+    ngx_cache_purge_shutdown_cycle = cycle;
+
+    if (ngx_cache_purge_shutdown_started) {
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+        return NGX_OK;
+    }
+
     if (!ngx_cache_purge_atfork_registered) {
         rc = pthread_atfork(ngx_http_cache_purge_atfork_prepare,
                             ngx_http_cache_purge_atfork_parent,
                             ngx_http_cache_purge_atfork_child);
         if (rc != 0) {
+            (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
             ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                           "ngx_cache_purge: cannot register fork handlers");
             return NGX_ERROR;
@@ -411,6 +492,7 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
     sigfillset(&set);
     rc = pthread_sigmask(SIG_BLOCK, &set, &oldset);
     if (rc != 0) {
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot block watchdog signals");
         return NGX_ERROR;
@@ -426,16 +508,20 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
             ngx_cache_purge_shutdown_stop = 1;
             (void) pthread_join(ngx_cache_purge_shutdown_thread, NULL);
         }
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         return NGX_ERROR;
     }
 
     if (rc != 0) {
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot create the shutdown watchdog");
         return NGX_ERROR;
     }
 
     ngx_cache_purge_shutdown_started = 1;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
     return NGX_OK;
 }
 
@@ -445,20 +531,27 @@ ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle)
 {
     int  rc;
 
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
     if (!ngx_cache_purge_shutdown_started) {
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         return;
     }
-
     ngx_cache_purge_shutdown_stop = 1;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    /* Join without the mutex: the thread must take it to see the stop. */
     rc = pthread_join(ngx_cache_purge_shutdown_thread, NULL);
     if (rc != 0) {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot join the shutdown watchdog");
     }
 
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
     ngx_cache_purge_shutdown_started = 0;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 }
 #endif
+
 
 
 /*

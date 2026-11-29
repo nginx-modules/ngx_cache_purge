@@ -42,10 +42,11 @@ main(void)
 
     lock_events[0] = '\0';
     ngx_cache_purge_shutdown_started = 1;
+    ngx_cache_purge_shutdown_cycle = &cycle;
     ngx_cache_purge_atfork_restart = 0;
     ngx_http_cache_purge_atfork_prepare();
     fprintf(stderr, "prepare events=[%s]\n", lock_events);
-    assert(strcmp(lock_events, "SL") == 0);
+    assert(strcmp(lock_events, "LUSL") == 0);
     assert(ngx_cache_purge_shutdown_started == 0);
     assert(ngx_cache_purge_atfork_restart == 1);
 

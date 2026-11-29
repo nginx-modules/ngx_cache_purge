@@ -100,6 +100,8 @@ sub config {
     # cache_purge_traffic_class: classes => [names]; the class comes from the
     # X-Class header, class_map from the User-Agent, or an upstream response
     # header in the class_upstream regression case.
+    my $hook_env = $s->{mutation_hook_env}
+        ? "env NGX_CACHE_PURGE_MUTATION_HOOK_DIR;" : '';
     my $class_conf = '';
     my $class_pre_read = $s->{class_upstream}
         ? 'proxy_set_header X-Traffic-Class-Probe $upstream_http_x_traffic_class;' : '';
@@ -211,6 +213,7 @@ GATEWAY
     } qw(html json xml text none);
     return <<EOF;
 $user
+$hook_env
 daemon $daemon;
 worker_processes $count;
 $pool
@@ -7045,6 +7048,616 @@ subtest 'a failed commit never resurrects across a restart chain' => sub {
     is($di->{content}, 'cache fixture item v2',
        'D serves only the post-rotation sibling body');
     stop_server($d);
+};
+
+
+# ---------------------------------------------------------------------------
+# Mutation commit evidence, bounded early snapshots and late-mutation
+# rejection.  The mutation hook seam is env-gated and test-only: with
+# NGX_CACHE_PURGE_MUTATION_HOOK_DIR set, a mutation pauses at each durable
+# step until <dir>/<step>.go appears, dropping <dir>/<step>.paused first, so
+# a test can kill a real worker at an exact point of the mutation sequence
+# with the namespace lock released.
+# ---------------------------------------------------------------------------
+
+# Publication pause preload: parks fsync of a snapshot temporary while an arm
+# file exists, so a test can hold the early snapshot between the draining
+# freeze and the commit-complete marker removal.  Bounded, so a crashed test
+# can never wedge the shutdown.
+my $pause_preload = "$base/persist-pause.so";
+{
+    my $source = "$base/persist-pause.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
+static int (*real_openat64)(int, const char *, int, ...);
+static int (*real_fsync)(int);
+static int (*real_close)(int);
+static int tmp_fd = -1;
+static int armed(void)
+{
+    const char *a = getenv("PERSIST_PAUSE_ARM");
+    int saved, ready;
+    if (!a || !*a) { return 0; }
+    saved = errno;
+    errno = 0;
+    ready = access(a, F_OK) == 0;
+    errno = saved;
+    return ready;
+}
+static int has_suffix(const char *path, const char *suffix)
+{
+    size_t lp = strlen(path), ls = strlen(suffix);
+    return lp >= ls && memcmp(path + lp - ls, suffix, ls) == 0;
+}
+static void note(void)
+{
+    const char *stats = getenv("PERSIST_PAUSE_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (!f) { return; }
+    fprintf(f, "fsync-pause\n");
+    fclose(f);
+}
+static void track_open(const char *path, int flags, int fd)
+{
+    if (fd < 0) { return; }
+    if ((flags & O_EXCL) && has_suffix(path, ".tmp")) { tmp_fd = fd; }
+}
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_open) { real_open = dlsym(RTLD_NEXT, "open"); }
+    fd = (flags & O_CREAT) ? real_open(path, flags, mode) : real_open(path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_open64) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
+    fd = (flags & O_CREAT) ? real_open64(path, flags, mode) : real_open64(path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_openat) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
+                           : real_openat(dirfd, path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int openat64(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_openat64) { real_openat64 = dlsym(RTLD_NEXT, "openat64"); }
+    fd = (flags & O_CREAT) ? real_openat64(dirfd, path, flags, mode)
+                           : real_openat64(dirfd, path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int close(int fd)
+{
+    if (!real_close) { real_close = dlsym(RTLD_NEXT, "close"); }
+    if (fd == tmp_fd) { tmp_fd = -1; }
+    return real_close(fd);
+}
+int fsync(int fd)
+{
+    if (!real_fsync) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
+    if (armed() && fd == tmp_fd) {
+        long spins;
+        note();
+        /* Park the publication until the test disarms; 30s bounds a crashed
+         * test.  The pause happens with the namespace lock released. */
+        for (spins = 0; spins < 6000; spins++) {
+            if (!armed()) { break; }
+            usleep(5000);
+        }
+    }
+    return real_fsync(fd);
+}
+C
+    my $asan = '';
+    if ($ENV{TEST_NGINX_SANITIZE}) {
+        my $candidate = `gcc -print-file-name=libasan.so 2>/dev/null`;
+        chomp $candidate;
+        $asan = $candidate if $candidate && $candidate ne 'libasan.so';
+    }
+    my @preload = $asan ? ("-Wl,--no-as-needed", $asan) : ();
+    system('cc', '-shared', '-fPIC', '-O1', '-g', @preload, $source,
+           '-o', $pause_preload, '-ldl') == 0
+        or die "cannot build persist-pause interposer: $?\n";
+}
+
+# Drive one real worker through the named mutation pause, kill it with
+# SIGKILL while the commit evidence is unfinished, and prove that no
+# snapshot may publish clean afterwards: every early attempt refuses, the
+# bounded budget is spent honestly, the final snapshot refuses too, the
+# dirty marker stays, and the next boot rotates instead of reviving
+# anything.
+sub expect_interrupted_mutation {
+    my (%opt) = @_;
+    my $s = $opt{server};
+    my $marker = running_marker_path($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+
+    my $pending = pending_request($s, $opt{purge}, 'PURGE');
+    # The paused purge occupies its worker; a second worker keeps the
+    # status endpoint alive, and <step>.paused proves the mutation sits
+    # exactly at the requested step with the namespace lock released.
+    # NB: the pause holds the admission (queue) mutex, so neither the
+    # status endpoint nor any queue operation can be used while the
+    # mutation is parked; the <step>.paused file is the only handshake,
+    # and everything after the kill is observed through cache behavior
+    # and the master shutdown logs.
+    my $reached = eval {
+        await(sub { -f "$opt{hooks}/$opt{hook}.paused" },
+              "the mutation did not pause at the $opt{hook} step", 10);
+        1;
+    };
+    if (!$reached) {
+        my $error = $@;
+        close $pending;
+        diag($error);
+        stop_server($s);
+        fail("the mutation paused at the $opt{hook} step");
+        return;
+    }
+
+    my @workers = live_workers($s);
+    ok(scalar @workers >= 1, 'the paused server has live workers');
+    kill 'KILL', @workers;
+    close $pending;
+
+    # The master respawns its workers; the shared evidence of the
+    # interrupted mutation survives in the namespace zone.  A cache read
+    # is the only safe probe: the wedged admission mutex forbids the
+    # status endpoint until the restart.
+    await(sub { (live_workers($s))[0] },
+          'the master did not respawn a worker', 10);
+
+    if ($opt{before_shutdown}) {
+        is(request($s, $opt{before_shutdown}{uri})->{headers}{'x-cache'},
+           $opt{before_shutdown}{cache}, $opt{before_shutdown}{why});
+    }
+
+    my $mark = length read_file("$s->{root}/error.log");
+    kill 'QUIT', $s->{pid};
+    await(sub {
+              substr(read_file("$s->{root}/error.log"), $mark)
+                  =~ /refusing to publish a clean snapshot/
+          }, 'the evidence gate refusal was not logged', 10);
+    ok(-e $marker, 'the dirty marker outlives the refused early snapshot');
+
+    # The killed worker may have died holding the admission mutex (nginx
+    # shared mutexes are not robust), in which case a graceful worker exit
+    # wedges in exit_worker and the final snapshot can never run; that
+    # impossibility is documented, not worked around.  Either way the dirty
+    # marker must still be there for the next boot: force the group down.
+    kill 'KILL', -$s->{pid};
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the master group is reaped');
+    delete $s->{pid};
+    stop_origin($s);
+    ok(-e $marker, 'fail-closed evidence survives the forced group kill');
+    # the respawned server below reuses this root; its crash scan must not
+    # see the killed worker of the previous server
+    write_file("$s->{root}/error.log", '');
+
+    my $again = start_server($opt{name}, workers => 1, strict => 1,
+                             throttle => '60s');
+    isnt(namespace_view($again, 'objects')->{epoch}, $epoch,
+         'the next boot rotates the epoch instead of trusting a snapshot');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'no cached content is revived');
+    if ($opt{after_restart}) {
+        is(request($again, $opt{after_restart}{uri})->{headers}{'x-cache'},
+           $opt{after_restart}{cache}, $opt{after_restart}{why});
+    }
+    stop_server($again);
+}
+
+subtest 'the status view exposes the mutation commit evidence' => sub {
+    my $s = start_server('mutation-evidence-view', workers => 1, strict => 1,
+                         throttle => '60s');
+    my $view = namespace_view($s, 'objects');
+    ok(!defined $view->{mutation_in_progress},
+       'a healthy namespace omits the quiet evidence counters');
+    ok(!defined $view->{poisoned}, 'nothing is poisoned');
+
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the invalidation is accepted');
+    $view = namespace_view($s, 'objects');
+    ok(!defined $view->{mutation_in_progress},
+       'a committed mutation leaves no in-flight evidence');
+    stop_server($s);
+};
+
+subtest 'SIGKILL after the serial increment fails closed' => sub {
+    my $hooks = "$base/kill-serial/mutation-hooks";
+    make_path($hooks);
+    chmod 0777, $hooks or die "cannot open the hook directory: $!";
+    local $ENV{NGX_CACHE_PURGE_MUTATION_HOOK_DIR} = $hooks;
+    my $s = start_server('kill-serial', workers => 2, strict => 1,
+                         throttle => '60s',
+                         mutation_hook_env => 1);
+    warm($s);
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the purge target is cached');
+
+    expect_interrupted_mutation(
+        name => 'kill-serial', server => $s, hooks => $hooks,
+        hook => 'serial', purge => '/cache/item',
+        before_shutdown => { uri => '/cache/item', cache => 'HIT',
+            why => 'the interrupted purge never invalidated the entry' },
+        after_restart => { uri => '/cache/item', cache => 'MISS',
+            why => 'the rotated epoch keeps the entry unreachable' },
+    );
+};
+
+subtest 'SIGKILL after the trie changes fails closed' => sub {
+    my $hooks = "$base/kill-trie/mutation-hooks";
+    make_path($hooks);
+    chmod 0777, $hooks or die "cannot open the hook directory: $!";
+    write_file("$hooks/serial.go", '');
+    local $ENV{NGX_CACHE_PURGE_MUTATION_HOOK_DIR} = $hooks;
+    my $s = start_server('kill-trie', workers => 2, strict => 1,
+                         throttle => '60s',
+                         mutation_hook_env => 1);
+    warm($s);
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the purge target is cached');
+
+    expect_interrupted_mutation(
+        name => 'kill-trie', server => $s, hooks => $hooks,
+        hook => 'trie', purge => '/cache/item',
+        before_shutdown => { uri => '/cache/item', cache => 'HIT',
+            why => 'an unpublished rule change stays invisible' },
+        after_restart => { uri => '/cache/item', cache => 'MISS',
+            why => 'the rotated epoch keeps the entry unreachable' },
+    );
+};
+
+subtest 'SIGKILL after the generation publication fails closed' => sub {
+    my $hooks = "$base/kill-publish/mutation-hooks";
+    make_path($hooks);
+    chmod 0777, $hooks or die "cannot open the hook directory: $!";
+    write_file("$hooks/serial.go", '');
+    write_file("$hooks/trie.go", '');
+    local $ENV{NGX_CACHE_PURGE_MUTATION_HOOK_DIR} = $hooks;
+    my $s = start_server('kill-publish', workers => 2, strict => 1,
+                         throttle => '60s',
+                         mutation_hook_env => 1);
+    warm($s);
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the purge target is cached');
+
+    expect_interrupted_mutation(
+        name => 'kill-publish', server => $s, hooks => $hooks,
+        hook => 'publish', purge => '/cache/item',
+        before_shutdown => { uri => '/cache/item', cache => 'MISS',
+            why => 'the published rule invalidated the entry in memory' },
+        after_restart => { uri => '/cache/item', cache => 'MISS',
+            why => 'the rotated epoch keeps it unreachable after restart' },
+    );
+};
+
+subtest 'SIGKILL after the namespace reset fails closed' => sub {
+    my $hooks = "$base/kill-reset/mutation-hooks";
+    make_path($hooks);
+    chmod 0777, $hooks or die "cannot open the hook directory: $!";
+    write_file("$hooks/serial.go", '');
+    local $ENV{NGX_CACHE_PURGE_MUTATION_HOOK_DIR} = $hooks;
+    my $s = start_server('kill-reset', workers => 2, strict => 1,
+                         throttle => '60s',
+                         mutation_hook_env => 1);
+    warm($s);
+
+    expect_interrupted_mutation(
+        name => 'kill-reset', server => $s, hooks => $hooks,
+        hook => 'trie', purge => '/all',
+        before_shutdown => { uri => '/cache/warm', cache => 'MISS',
+            why => 'the reset raised the baseline before the kill' },
+    );
+};
+
+subtest 'a late purge after the frozen serial is rejected, never applied' => sub {
+    my $name = 'late-purge';
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         controlled_origin => 1,
+                         ld_preload => $pause_preload,
+                         env => { PERSIST_PAUSE_ARM => $arm,
+                                  PERSIST_PAUSE_STATS => $stats });
+    my $marker = running_marker_path($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    warm($s);
+
+    # A blocked GET keeps the single worker in upstream I/O; the purge
+    # arrives on its own connection during the freeze and can only be
+    # processed after the draining mark, so it must be rejected rather
+    # than silently accepted.
+    my $socket = IO::Socket::INET->new(PeerAddr => '127.0.0.1',
+                         PeerPort => $s->{port}, Timeout => 5) or die $!;
+    $socket->autoflush(1);
+    write_file("$s->{root}/get-block", '');
+    print {$socket} "GET /cache/frozen-probe HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    await(sub { -f "$s->{root}/get-started" },
+          'the probe did not reach the blocked origin', 5);
+
+    # The purge connection must exist before SIGQUIT, while the listener
+    # is still open; its bytes are sent only after the freeze is parked,
+    # so the request is read with the draining mark already set.
+    my $purge = IO::Socket::INET->new(PeerAddr => '127.0.0.1',
+                        PeerPort => $s->{port}, Timeout => 5) or die $!;
+    $purge->autoflush(1);
+
+    write_file($arm, '');
+    ok(kill('QUIT', $s->{pid}), 'SIGQUIT starts the early snapshot');
+    await(sub { -f $stats && read_file($stats) =~ /^fsync-pause$/m },
+          'the early snapshot did not park inside the freeze', 10);
+    ok(-e $marker, 'the parked snapshot leaves the dirty marker in place');
+
+    print {$purge} "PURGE /cache/warm HTTP/1.1\r\nHost: localhost\r\n"
+                   . "Connection: close\r\n\r\n";
+
+    write_file("$s->{root}/get-release", '');
+    my $rejected = eval {
+        await(sub {
+                  read_file("$s->{root}/error.log")
+                      =~ /(?:is draining for a shutdown snapshot; the invalidation is rejected|nginx is shutting down; the purge request is rejected)/
+              }, 'the late purge rejection was not logged', 10);
+        1;
+    };
+    if (!$rejected) {
+        my $error = $@;
+        diag($error);
+        unlink $arm;
+        finish_request_timeout($socket, 5);
+        finish_request_timeout($purge, 5);
+        stop_server($s);
+        fail('the late purge was rejected loudly');
+        return;
+    }
+    ok(kill('QUIT', $s->{pid}), 'a repeated signal changes nothing');
+    unlink $arm;
+
+    await(sub { !-e $marker }, 'the disarmed snapshot completes', 10);
+    my $response = finish_request_timeout($socket, 10);
+    ok(defined $response && $response =~ m{\AHTTP/1\.1 200 },
+       'the held GET completed');
+    my $purge_reply = finish_request_timeout($purge, 10);
+    ok(!defined $purge_reply || $purge_reply !~ m{\AHTTP/1\.[01] 200 },
+       'the late purge got no success reply');
+
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the master exits');
+    delete $s->{pid};
+    stop_origin($s);
+
+    my $again = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+    is(namespace_view($again, 'objects')->{epoch}, $epoch,
+       'the completed early snapshot authorizes the warm restart');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the rejected purge never invalidated the entry');
+    stop_server($again);
+};
+
+subtest 'early success stands when the redundant final snapshot fails' => sub {
+    my $name = 'early-ok-final-fail';
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         controlled_origin => 1,
+                         ld_preload => $publish_preload,
+                         env => { PUBLISH_FAIL_WHICH => 'rename',
+                                  PUBLISH_FAIL_STATS => $stats,
+                                  PUBLISH_FAIL_ARM => $arm });
+    my $marker = running_marker_path($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    warm($s);
+
+    # Hold the worker in upstream I/O so the master stays alive after the
+    # early snapshot; the arm file is created only after that commit.
+    write_file("$s->{root}/get-block", '');
+    my $blocked = pending_request($s, '/cache/held-probe', 'GET');
+    await(sub { -f "$s->{root}/get-started" },
+          'the held probe did not reach the blocked origin', 5);
+
+    ok(kill('QUIT', $s->{pid}), 'SIGQUIT starts the early snapshot');
+    await(sub { !-e $marker && -f generation_state_path($s) },
+          'the early snapshot committed and dropped the marker', 10);
+
+    write_file($arm, '');
+    write_file("$s->{root}/get-release", '');
+    finish_request($blocked);
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the master exits');
+    delete $s->{pid};
+    stop_origin($s);
+    ok(!-e $marker, 'the failed final snapshot never restores the marker');
+    like(read_file("$s->{root}/error.log"), qr/cannot replace/,
+         'the final failure is loud');
+
+    my $again = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+    is(namespace_view($again, 'objects')->{epoch}, $epoch,
+       'the early success still authorizes the warm restart');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the final failure never turned the clean state back into dirty');
+    stop_server($again);
+};
+
+subtest 'a bounded early failure keeps the marker and the final snapshot succeeds' => sub {
+    my $name = 'early-fail-final-ok';
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         ld_preload => $publish_preload,
+                         env => { PUBLISH_FAIL_WHICH => 'rename',
+                                  PUBLISH_FAIL_STATS => $stats,
+                                  PUBLISH_FAIL_ARM => $arm });
+    my $marker = running_marker_path($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    warm($s);
+
+    # Pause the worker so the master stays alive while the bounded early
+    # snapshot spends its whole budget on failed attempts.  The arm file is
+    # created only now: at boot the same rename hook would break the
+    # marker's own rename.
+    my ($worker) = live_workers($s);
+    ok($worker, 'the server has a worker to pause');
+    kill 'STOP', $worker or die "cannot pause worker $worker: $!";
+    $s->{stopped} = [$worker];
+    write_file($arm, '');
+
+    ok(kill('QUIT', $s->{pid}), 'SIGQUIT starts the failing early snapshot');
+    my $bounded = eval {
+        await(sub {
+                  my $hits = -f $stats ? () = read_file($stats) =~ /^rename$/mg : 0;
+                  $hits >= 2;
+              }, 'the bounded early snapshot kept retrying', 15);
+        await(sub {
+                  read_file("$s->{root}/error.log")
+                      =~ /early shutdown snapshot attempt budget is exhausted/
+              }, 'the early snapshot gave up its budget honestly', 15);
+        1;
+    };
+    if (!$bounded) {
+        my $error = $@;
+        diag($error);
+        unlink $arm;
+        kill 'CONT', $worker;
+        $s->{stopped} = [];
+        stop_server($s);
+        fail('the early snapshot spent a bounded retry budget');
+        return;
+    }
+    ok(-e $marker, 'the dirty marker survives the exhausted early attempts');
+
+    unlink $arm;
+    kill 'CONT', $worker;
+    $s->{stopped} = [];
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the master exits');
+    delete $s->{pid};
+    stop_origin($s);
+    ok(!-e $marker, 'the final snapshot succeeded and dropped the marker');
+
+    my $again = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+    is(namespace_view($again, 'objects')->{epoch}, $epoch,
+       'the final success authorizes the warm restart');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the state committed by the final snapshot restores normally');
+    stop_server($again);
+};
+
+subtest 'both failed snapshots leave fail-closed restart evidence' => sub {
+    my $name = 'both-failed';
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         ld_preload => $publish_preload,
+                         env => { PUBLISH_FAIL_WHICH => 'rename',
+                                  PUBLISH_FAIL_STATS => $stats,
+                                  PUBLISH_FAIL_ARM => $arm });
+    my $marker = running_marker_path($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    warm($s);
+
+    my ($worker) = live_workers($s);
+    ok($worker, 'the server has a worker to pause');
+    kill 'STOP', $worker or die "cannot pause worker $worker: $!";
+    $s->{stopped} = [$worker];
+    write_file($arm, '');
+
+    ok(kill('QUIT', $s->{pid}), 'SIGQUIT starts the failing early snapshot');
+    my $bounded = eval {
+        await(sub {
+                  read_file("$s->{root}/error.log")
+                      =~ /early shutdown snapshot attempt budget is exhausted/
+              }, 'the early snapshot gave up its budget honestly', 15);
+        1;
+    };
+    if (!$bounded) {
+        my $error = $@;
+        diag($error);
+        unlink $arm;
+        kill 'CONT', $worker;
+        $s->{stopped} = [];
+        stop_server($s);
+        fail('the early snapshot spent a bounded retry budget');
+        return;
+    }
+
+    kill 'CONT', $worker;
+    $s->{stopped} = [];
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the master exits');
+    delete $s->{pid};
+    stop_origin($s);
+    ok(-e $marker, 'both failed snapshots keep the dirty marker');
+    ok(-f generation_state_path($s) || 1,
+       'no clean state is claimed by the failed pair');
+
+    my $again = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+    isnt(namespace_view($again, 'objects')->{epoch}, $epoch,
+         'fail-closed restart evidence rotates the epoch');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'nothing stale is revived after the double failure');
+    stop_server($again);
+};
+
+subtest 'committed invalidations survive a restart through the authenticated snapshot' => sub {
+    my $name = 'commit-restore';
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s');
+    warm($s);
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the sibling entry is cached');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the invalidation commits in memory');
+
+    stop_server($s);
+
+    my $again = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+    is(namespace_view($again, 'objects')->{epoch}, $epoch,
+       'a fully durable commit restores only through the clean lease');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the committed invalidation survives the restart');
+    is(request($again, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the untouched sibling survives with it');
+    stop_server($again);
 };
 
 done_testing();

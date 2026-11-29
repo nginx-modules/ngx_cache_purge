@@ -108,7 +108,10 @@ typedef struct {
     uint64_t    serial;
     uint64_t    baseline;
     uint64_t    full;
+    uint64_t    committed_serial;
     ngx_flag_t  rules;
+    ngx_flag_t  mutation_in_progress;
+    ngx_flag_t  poisoned;
     ngx_uint_t  persistence;
     ngx_uint_t  degraded_reason;
 } ngx_http_cache_purge_generation_view_t;
