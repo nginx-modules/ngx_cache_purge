@@ -4007,6 +4007,7 @@ my $fsync_preload = "$base/fsync-fail.so";
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -4153,6 +4154,7 @@ my $open_replace_preload = "$base/open-replace.so";
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
