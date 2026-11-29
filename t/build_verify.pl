@@ -79,6 +79,8 @@ for my $unit ($sources =~ /(ngx_cache_purge_\w+)\.c/g) {
     run(shellwords($cc), @strict, @includes, '-c', "$module/$unit.c", '-o', $target);
     for my $guards (['-DNGX_DEBUG=0'], ['-DNGX_HTTP_CACHE=0'],
                     ['-DNGX_HTTP_PROXY=0'],
+                    ['-DNGX_HAVE_OPENAT=0'],
+                    ['-DNGX_HAVE_OPENAT=0', '-DNGX_DEBUG=0'],
                     [map { "-DNGX_HTTP_$_=0" } qw(PROXY FASTCGI SCGI UWSGI)]) {
         run(shellwords($cc), @strict, @$guards, @includes,
             '-c', "$module/$unit.c", '-o', "$target.guards-check");

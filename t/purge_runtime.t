@@ -4106,6 +4106,16 @@ int close(int fd)
     if (inject) { errno = EIO; return -1; }
     return real_close(fd);
 }
+static void record_fsync_fail(void)
+{
+    const char *stats = getenv("FSYNC_FAIL_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (f == NULL) { return; }
+    fprintf(f, "%ld\n", seen_count);
+    fclose(f);
+}
 int fsync(int fd)
 {
     size_t i;
@@ -4119,7 +4129,7 @@ int fsync(int fd)
     }
     for (i = 0; i < ntracked; i++) {
         if (tracked[i] == fd) {
-            if (++seen_count >= fail_after) { errno = EIO; return -1; }
+            if (++seen_count >= fail_after) { errno = EIO; record_fsync_fail(); return -1; }
         }
     }
     return real_fsync(fd);
@@ -4208,6 +4218,38 @@ int open64(const char *path, int flags, ...)
     if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
     fd = (flags & O_CREAT) ? real_open64(path, flags, mode)
                            : real_open64(path, flags);
+    if (fd >= 0) { maybe_replace(path); }
+    return fd;
+}
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
+                           : real_openat(dirfd, path, flags);
+    if (fd >= 0) { maybe_replace(path); }
+    return fd;
+}
+int openat64(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
+                           : real_openat(dirfd, path, flags);
     if (fd >= 0) { maybe_replace(path); }
     return fd;
 }
@@ -5196,7 +5238,7 @@ subtest 'an unsupported trust violation rolls back until the reset boundary' => 
 # body swapped in after the digest check was parsed unvalidated.  The
 # injection fires on the third open of the snapshot -- the parsing open of
 # the old path -- and must never resurrect the purged object.
-subtest 'a body swapped between validation and parsing is never restored' => sub {
+subtest 'a body swapped on the loading read is refused by the trusted digest' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
@@ -5232,23 +5274,27 @@ subtest 'a body swapped between validation and parsing is never restored' => sub
     substr($forged, 56, 4) = pack('N', crc32($forged));
     write_file("$s->{root}/forged-snapshot", $forged);
 
+    # The anchored boot resolves the snapshot by its relative name below
+    # the verified descriptor: the lease has_state probe is the first open
+    # and the single loading read is the second (the lineage digest is
+    # computed from the same serialization buffer, so nothing reopens the
+    # snapshot at commit).  Swapping exactly on the loading read must be
+    # refused by the trusted full-snapshot digest.
+    my $stats = "$base/$name.replace-stats";
+    unlink $stats;
     my $t = start_server($name, %trusted,
                          ld_preload => $open_replace_preload,
                          env => {
-                             OPEN_REPLACE_SUBSTR => '/purge-state/'
-                                 . unpack('H*', 'objects') . '.state',
+                             OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                 . '.state',
                              OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
-                             # The pre-fix path opened the snapshot four
-                             # times (lease has_state probe, lease header
-                             # binding, lineage digest, restore parse); the
-                             # swap must land on the parsing open.  The
-                             # single-read path has no such open, so the
-                             # injection finds no window and the committed
-                             # snapshot restores normally.
-                             OPEN_REPLACE_AT => 4,
+                             OPEN_REPLACE_AT => 2,
+                             OPEN_REPLACE_STATS => $stats,
                          });
+    is(read_file($stats), "2\n",
+       'the injection fired exactly on the loading read');
     ok(!exists namespace_view($t, 'objects')->{persistence},
-       'the run stays healthy around the old parsing-open window');
+       'the run stays healthy around the loading read');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object stays purged');
     stop_server($t);
@@ -5297,17 +5343,23 @@ subtest 'the single snapshot read rejects a swapped body' => sub {
     substr($forged, 56, 4) = pack('N', crc32($forged));
     write_file("$s->{root}/forged-snapshot", $forged);
 
-    # Replacing on the first open of the snapshot path works for any open
-    # count: the single loading read then consumes the forged bytes, and
-    # the trusted digest is recomputed over exactly those bytes.
+    # Replacing on the first descriptor-anchored open (the lease has_state
+    # probe) lands before the single loading read: the read then consumes
+    # the forged bytes, and the trusted digest is recomputed over exactly
+    # those bytes and must refuse them.
+    my $stats = "$base/$name.replace-stats";
+    unlink $stats;
     my $t = start_server($name, %trusted,
                          ld_preload => $open_replace_preload,
                          env => {
-                             OPEN_REPLACE_SUBSTR => '/purge-state/'
-                                 . unpack('H*', 'objects') . '.state',
+                             OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                 . '.state',
                              OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
                              OPEN_REPLACE_AT => 1,
+                             OPEN_REPLACE_STATS => $stats,
                          });
+    is(read_file($stats), "1\n",
+       'the injection fired exactly on the first anchored open');
     isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
          'the swapped body is refused and the epoch rotates');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
@@ -5572,5 +5624,149 @@ subtest 'a lock file with a hardlink alias or foreign access is refused' => sub 
         stop_server($s);
     }
 };
+
+
+subtest 'a parent-directory disabled namespace keeps its mode across reload' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server('parent-disabled-reload', %base);
+    warm($s);
+    stop_server($s);
+
+    chmod 0777, $s->{root} or die "cannot open the lineage parent: $!";
+    my $u = start_server('parent-disabled-reload', %base,
+                         expected_severe => [
+                             qr/\[warn\].*parent directory.*not be writable by its group or others/,
+                             qr/\[alert\].*cache is disabled and requests pass through/,
+                         ]);
+    my $view = namespace_view($u, 'objects');
+    is($view->{persistence}, 'disabled', 'the run starts disabled');
+    is($view->{degraded_reason}, 'parent-directory', 'the reason is visible');
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without caching');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while revocation is impossible');
+
+    reload_server($u);
+    my $reloaded = namespace_view($u, 'objects');
+    is($reloaded->{persistence}, 'disabled',
+       'reload keeps the disabled mode');
+    is($reloaded->{degraded_reason}, 'parent-directory',
+       'reload keeps the disabled reason');
+    is($reloaded->{epoch}, $view->{epoch},
+       'reload keeps the in-memory epoch');
+    is(request($u, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests keep passing through after the reload');
+    is(request($u, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge keeps being refused after the reload');
+    unlike(read_file("$u->{root}/error.log"),
+           qr/has no active master persistence registry/,
+           'reload never rejects the disabled registry');
+    stop_server($u);
+    chmod 0755, $u->{root} or die "cannot repair the lineage parent: $!";
+};
+
+subtest 'a failed running-marker sync closes its descriptor and leaks nothing' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $name = 'marker-sync-fail';
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server($name, %base);
+    warm($s);
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    # The dirty boot recreates the marker first; failing its fsync must
+    # not leak the temporary descriptor even though the boot then disables
+    # the namespace.
+    my $stats = "$base/$name.fsync-stats";
+    unlink $stats;
+    my $token = unpack('H*', 'objects');
+    my $f = start_server($name, %base,
+                         ld_preload => $fsync_preload,
+                         env => {
+                             FSYNC_FAIL_OPEN_SUBSTR => "$token.",
+                             FSYNC_FAIL_STATS => $stats,
+                         },
+                         expected_severe => [
+                             qr/\[emerg\].*cannot sync the running marker/,
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    is(read_file($stats), "1\n",
+       'the fsync injection fired on the marker temporary file');
+    my $view = namespace_view($f, 'objects');
+    is($view->{persistence}, 'disabled', 'the failed marker disables the run');
+    my $state_dir = abs_path("$f->{root}/purge-state");
+    my $master = $f->{pid};
+    my $leaked = 0;
+    for my $probe ($master, live_workers($f), cache_helpers()) {
+        opendir my $fds, "/proc/$probe/fd" or next;
+        for my $fd (grep /^\d+$/, readdir $fds) {
+            my $target = readlink "/proc/$probe/fd/$fd";
+            $leaked++ if defined $target
+                         && index($target, "$state_dir/") == 0
+                         && $target =~ /\.tmp \(deleted\)\z/;
+        }
+        closedir $fds;
+    }
+    is($leaked, 0, 'no deleted marker temporary leaks in any process');
+    stop_server($f);
+};
+
+subtest 'a SIGKILLed master releases the state lock for a successor (daemon on)' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $s = start_server('sigkill-successor-daemon', workers => 1,
+                         strict => 1, throttle => '60s', daemon => 1);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    my $live = start_server('sigkill-successor-daemon', workers => 1,
+                            strict => 1, throttle => '60s', daemon => 1);
+    my $view = namespace_view($live, 'objects');
+    ok(!exists $view->{persistence},
+       'the successor acquires the state lock and runs persistent');
+    isnt($view->{epoch}, $epoch,
+         'the crashed run left dirty evidence and the epoch rotates');
+    is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the rotated generation does not serve the old body');
+    stop_server($live);
+};
+
+subtest 'a SIGKILLed master releases the state lock for a successor (daemon off)' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $s = start_server('sigkill-successor-foreground', workers => 1,
+                         strict => 1, throttle => '60s');
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    my $live = start_server('sigkill-successor-foreground', workers => 1,
+                            strict => 1, throttle => '60s');
+    my $view = namespace_view($live, 'objects');
+    ok(!exists $view->{persistence},
+       'the successor acquires the state lock and runs persistent');
+    isnt($view->{epoch}, $epoch,
+         'the crashed run left dirty evidence and the epoch rotates');
+    stop_server($live);
+};
+
 
 done_testing();

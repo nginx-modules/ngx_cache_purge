@@ -70,10 +70,17 @@ struct ngx_http_cache_purge_persistence_s {
     void                                *plan;
     uint32_t                             dir_mode;
     u_char                               epoch_name[11];
+    /*
+     * SHA-1 over "namespace name + committed snapshot bytes", computed by
+     * the persist path from the same serialization buffer it wrote, so the
+     * shutdown commit never has to reopen the snapshot through any path.
+     */
+    u_char                               snapshot_digest[20];
     ngx_http_cache_purge_persistence_phase_t  phase;
     ngx_flag_t                           persistent;
     ngx_flag_t                           restore_valid;
     ngx_flag_t                           boot_dirty;
+    ngx_flag_t                           snapshot_digest_valid;
     ngx_flag_t                           dir_created;
     ngx_flag_t                           dir_mode_changed;
     ngx_flag_t                           lock_created;

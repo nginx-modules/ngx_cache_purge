@@ -172,7 +172,7 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
     run("$tmp/daemon-watchdog");
 };
 
-subtest 'master persistence registry identity, phases and close-only abandon' => sub {
+subtest 'master persistence registry identity, phases, close-only abandon and staged rollback' => sub {
     my $header = read_file("$root/ngx_cache_purge_persistence.h");
     $header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
         or die 'missing persistence phase enum';
@@ -180,14 +180,36 @@ subtest 'master persistence registry identity, phases and close-only abandon' =>
     $header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
         or die 'missing persistence registry struct';
     my $registry = $1;
+    my $invalidation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $invalidation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?ngx_http_cache_purge_boot_plan_t;)/s
+        or die 'missing generation state types';
+    my $gen_types = $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $invalidation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
     write_file("$tmp/persistence-registry.c",
                fixture('persistence_registry_shim')
-               . "$phases\n\n$registry\n\n"
+               . "$phases\n\n$registry\n\n$gen_types\n$defines\n"
                . function('persistence_acquire')
                . function('persistence_abandon')
                . function('persistence_transition')
+               . function('state_open_at')
+               . function('state_unlink')
+               . function('state_rename')
+               . function('sync_state_dir')
+               . function('state_unlock')
+               . function('running_remove')
+               . function('running_create')
+               . function('boot_plan_free')
+               . function('generation_rollback')
                . fixture('persistence_registry_main'));
-    run(@cc, @asan, "$tmp/persistence-registry.c", '-o', "$tmp/persistence-registry");
+    run(@cc, @asan, "-DNGX_HAVE_OPENAT=1", "-DNGX_CACHE_PURGE_HAVE_AT=1",
+        "$tmp/persistence-registry.c", '-o', "$tmp/persistence-registry");
     run("$tmp/persistence-registry", $tmp);
 };
 
@@ -340,12 +362,27 @@ subtest 'generation rules and conditional invalidation' => sub {
     my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
     $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
         or die 'missing generation state';
+    my $generation_types = $1;
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
     my $code = "#include <ngx_config.h>\n#include <assert.h>\n#include <stdio.h>\n"
-               . "#include \"$root/ngx_cache_purge_invalidation.h\"\n" . $1;
+               . "#include <ngx_sha1.h>\n"
+               . "#include \"$root/ngx_cache_purge_invalidation.h\"\n"
+               . $generation_types
+               . "\n\n" . $persistence_types . "\n";
     $code .= "$1\n" while $generation =~ /^(#define NGX_CACHE_PURGE_\w+[^\n]*)/mg;
     $code .= fixture('generation_shim') . fixture('generation_snapshot_shim');
     my $strings = read_file("$nginx/src/core/ngx_string.c");
     $strings =~ /(ngx_int_t\nngx_hextoi\(.*?\n})/s or die 'missing hextoi';
+    $code .= "$1\n";
+    my $sha1 = read_file("$nginx/src/core/ngx_sha1.c");
+    $sha1 =~ /(static const u_char \*ngx_sha1_body\(.*)\z/s
+        or die 'missing ngx_sha1_body';
     $code .= "$1\n";
     $code .= join("\n", map { function($_, $generation) }
                    qw(generation_lookup generation_reset generation_decode
