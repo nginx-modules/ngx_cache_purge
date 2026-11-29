@@ -1331,19 +1331,30 @@ subtest 'an inherited purge follows the location upstream' => sub {
         my $other = $own eq 'proxy' ? 'uwsgi' : 'proxy';
         my $limit = nginx_has_rewrite()
             ? "location /if/ { $pass if (\$arg_t) { set \$v 1; } }" : '';
+        # an "if" with its own *_pass wins over the copied proxy_pass
+        my $if_pass = nginx_has_rewrite() && $own ne 'proxy'
+            ? "location /if-pass/ { " . pass_params($own) . ' '
+              . pass_directive('proxy') . " if (\$arg_t) { "
+              . pass_directive($own) . " } }"
+            : '';
         my $s = start_server("match-$own", workers => 1, server_purge => $server,
                              origin_options($own),
                              extra_locations => "
             location /pass/ { $pass }
             location /limit/ { $pass limit_except POST { allow all; } }
             location /mixed/ { $pass ${other}_cache_purge $allow }
-            $limit", background => 0);
+            $limit
+            $if_pass", background => 0);
         is_denied($s, '/pass/x', "$own/pass");
         is_denied($s, '/limit/x', "$own/limit_except");
         is_forwarded($s, '/limit/x', $own, "$own/limit_except");
         # a matching inherited purge wins over a local one of another protocol
         is_denied($s, '/mixed/x', "$own/mixed");
         is_denied($s, '/if/x?t=1', "$own/if") if $limit;
+        if ($if_pass) {
+            is_denied($s, '/if-pass/x?t=1', "$own/if-pass");
+            is_forwarded($s, '/if-pass/x?t=1', $own, "$own/if-pass");
+        }
         stop_server($s);
     }
 };
