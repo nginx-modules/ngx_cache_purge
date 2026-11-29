@@ -4058,6 +4058,93 @@ C
         or die 'cannot compile the fsync failure preload';
 }
 
+# open/replace preload: on the Nth open of a configured path, overwrites the
+# file with the prepared replacement bytes right after the open succeeds.
+# This drives the controlled replacement between the validation reads and
+# the parsing read of the old three-open restore path.
+my $open_replace_preload = "$base/open-replace.so";
+{
+    my $source = "$base/open-replace.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static long seen;
+static void maybe_replace(const char *path)
+{
+    const char *substr = getenv("OPEN_REPLACE_SUBSTR");
+    const char *src = getenv("OPEN_REPLACE_SRC");
+    const char *at = getenv("OPEN_REPLACE_AT");
+    char *buf;
+    ssize_t total = 0, r, w, off;
+    int sfd, tfd;
+    if (!substr || !*substr || !src || !*src || !at || !*at) { return; }
+    if (strstr(path, substr) == NULL) { return; }
+    if (++seen != atol(at)) { return; }
+    sfd = real_open(src, O_RDONLY);
+    if (sfd < 0) { return; }
+    buf = malloc(64 * 1024 * 1024);
+    if (buf == NULL) { close(sfd); return; }
+    while ((r = read(sfd, buf + total, 64 * 1024 * 1024 - total)) > 0) {
+        total += r;
+    }
+    close(sfd);
+    tfd = real_open(path, O_WRONLY);
+    if (tfd < 0) { free(buf); return; }
+    off = 0;
+    while (off < total) {
+        w = write(tfd, buf + off, total - off);
+        if (w <= 0) { break; }
+        off += w;
+    }
+    close(tfd);
+    free(buf);
+}
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_open == NULL) { real_open = dlsym(RTLD_NEXT, "open"); }
+    fd = (flags & O_CREAT) ? real_open(path, flags, mode)
+                           : real_open(path, flags);
+    if (fd >= 0) { maybe_replace(path); }
+    return fd;
+}
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
+    fd = (flags & O_CREAT) ? real_open64(path, flags, mode)
+                           : real_open64(path, flags);
+    if (fd >= 0) { maybe_replace(path); }
+    return fd;
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $open_replace_preload, '-ldl') == 0
+        or die 'cannot compile the open/replace preload';
+}
+
 # An atfork watchdog-restart failure demotes the namespaces while real
 # workers are running: every worker, old and new, must immediately pass
 # requests through, refuse PURGE/REFRESH, and report the disabled mode.
@@ -4439,7 +4526,7 @@ subtest 'an unrevoked runtime demote revokes through the precommitted lease' => 
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object never comes back');
     like(read_file("$r->{root}/error.log"),
-         qr/\[warn\].*refusing to restore.*lease.*operator/s,
+         qr/\[warn\].*refusing to restore.*lease/s,
          'the refusal names the operator reset');
     warm($r);
     stop_server($r);
@@ -4802,43 +4889,59 @@ subtest 'a run that cannot precommit its lease does not accept mutations' => sub
     stop_server($s);
 };
 
-# The operator reset contract: removing only the lease or only the state
-# never restores warm restarts; both together (or a genuinely fresh state
-# path) do.
-subtest 'the operator reset requires both the state and the lease' => sub {
+# The operator reset boundary: removing only one half never restores the
+# OLD snapshot, but the next clean run rebuilds a fresh RUNNING and later a
+# new CLEAN state, so warm restarts recover on their own; deleting both at
+# once simply clears everything immediately.
+subtest 'the operator reset boundary covers each half and the pair' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my %base = (workers => 1, strict => 1, throttle => '60s');
+    my @refused_warn = (expected_severe => [
+        qr/\[warn\].*refusing to restore.*lease/,
+    ]);
+
+    # Half 1: only the lease removed.  The committed old state stays
+    # unrecoverable; the next clean run rebuilds both halves and the
+    # following start restores it.
     my $s = start_server('lease-reset', %base);
     warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the original run purges before the reset');
     my $epoch0 = namespace_view($s, 'objects')->{epoch};
     stop_server($s);
-
-    # Only the lease removed: the committed state stays unrecoverable.
     unlink lease_path($s);
-    my $a = start_server('lease-reset', %base,
-                         expected_severe => [
-                             qr/\[warn\].*refusing to restore.*lease/,
-                         ]);
+    my $a = start_server('lease-reset', %base, @refused_warn);
     isnt(namespace_view($a, 'objects')->{epoch}, $epoch0,
-         'the leaseless start rotates instead of restoring');
+         'the leaseless start rotates instead of restoring the old snapshot');
+    warm($a);
+    my $epoch_a = namespace_view($a, 'objects')->{epoch};
     stop_server($a);
+    my $a2 = start_server('lease-reset', %base);
+    is(namespace_view($a2, 'objects')->{epoch}, $epoch_a,
+       'after only-lease removal the next clean run restores warm restarts on its own');
+    stop_server($a2);
 
-    # Only the state removed: the leftover lease must neither resurrect the
-    # deleted state nor block a fresh clean run.
-    unlink glob("$a->{root}/purge-state/*");
-    unlink "$a->{root}/purge-state/.lock", lineage_path($a);
-    my $b = start_server('lease-reset', %base);
-    isnt(namespace_view($b, 'objects')->{epoch}, $epoch0,
-         'the stateless start rotates cold');
+    # Half 2: only the state removed.  The leftover lease must neither
+    # resurrect the deleted state nor block the fresh clean run, and the
+    # next start restores that run again.
+    unlink glob("$a2->{root}/purge-state/*");
+    unlink "$a2->{root}/purge-state/.lock", lineage_path($a2);
+    my $b = start_server('lease-reset', %base, @refused_warn);
+    isnt(namespace_view($b, 'objects')->{epoch}, $epoch_a,
+         'the stateless start rotates cold instead of restoring');
     warm($b);
     my $epoch_b = namespace_view($b, 'objects')->{epoch};
     stop_server($b);
+    my $b2 = start_server('lease-reset', %base);
+    is(namespace_view($b2, 'objects')->{epoch}, $epoch_b,
+       'after only-state removal the next clean run restores warm restarts on its own');
+    stop_server($b2);
 
-    # Both removed: warm restarts work again.
-    unlink lease_path($b);
-    unlink glob("$b->{root}/purge-state/*");
-    unlink "$b->{root}/purge-state/.lock", lineage_path($b);
+    # The pair: deleting both at once is the immediate full reset.
+    unlink lease_path($b2);
+    unlink glob("$b2->{root}/purge-state/*");
+    unlink "$b2->{root}/purge-state/.lock", lineage_path($b2);
     my $c = start_server('lease-reset', %base);
     is(request($c, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the full reset starts cold');
@@ -4847,7 +4950,7 @@ subtest 'the operator reset requires both the state and the lease' => sub {
     stop_server($c);
     my $d = start_server('lease-reset', %base);
     is(namespace_view($d, 'objects')->{epoch}, $epoch_c,
-       'after the full operator reset the warm restart works again');
+       'after the full reset the warm restart works again');
     stop_server($d);
 };
 
@@ -4892,6 +4995,155 @@ subtest 'an untrusted control parent disables the cache' => sub {
     is(namespace_view($u, 'objects')->{epoch}, $t_epoch,
        'the repaired control chain restores warm restarts again');
     stop_server($u);
+};
+
+# The supported trust chain binds the control directory to its parent
+# directory timeline: the parent of the control path, and every relevant
+# ancestor, must never be attacker-writable.  An attacker who can rename
+# the whole control directory away and back cannot also restore the parent
+# directory timestamp, so a saved authentic CLEAN directory cannot roll
+# back an intermediate run: the lease binds the parent mtime at commit
+# time, and a mismatch refuses the restore through the operator reset
+# boundary.
+subtest 'a saved clean lease directory cannot roll back an intermediate run' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %base = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'lease-saved-dir';
+    my $s = start_server($name, %base);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the purge is accepted before the windows');
+    my $epoch0 = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    ok(-f lease_path($s), 'the clean lease C0 was committed inside the control directory');
+
+    # Window 1: save the whole control directory and the authentic state
+    # set.  Renaming a root-owned directory does not need to read or
+    # modify any file content, but it does move the parent timeline.
+    rename '/var/lib/ngx-cache-purge', '/var/lib/ngx-cache-purge-saved'
+        or die "cannot save the control directory: $!";
+    rename "$s->{root}/purge-state", "$s->{root}/purge-state-saved"
+        or die "cannot save the state directory: $!";
+    rename "$s->{root}/purge-state.p4-lineage", "$s->{root}/saved-lineage"
+        or die "cannot save the lineage record: $!";
+
+    # Intermediate run: with no lease and no state at the current paths it
+    # cold-starts, precommits its own RUNNING lease, accepts a purge, and
+    # commits a fully new state set.
+    my $m = start_server($name, %base);
+    isnt(namespace_view($m, 'objects')->{epoch}, $epoch0,
+         'the intermediate run starts cold without any lease');
+    warm($m);
+    is(request($m, '/cache/warm', 'PURGE')->{status}, 200,
+       'the intermediate run accepts a purge');
+    my $epoch1 = namespace_view($m, 'objects')->{epoch};
+    isnt($epoch1, $epoch0, 'the intermediate run rotated the epoch');
+    stop_server($m);
+
+    # Window 2: drop the intermediate set and bring the saved authentic
+    # trio back, then repair permissions.  Every file is genuine -- the
+    # attack needs no forgery -- but the parent directory timestamp has
+    # moved twice and cannot be restored by the attacker.
+    system('rm', '-rf', '/var/lib/ngx-cache-purge') == 0
+        or die "cannot drop the intermediate control directory: $!";
+    rename '/var/lib/ngx-cache-purge-saved', '/var/lib/ngx-cache-purge'
+        or die "cannot restore the saved control directory: $!";
+    system('rm', '-rf', "$s->{root}/purge-state") == 0
+        or die "cannot drop the intermediate state directory: $!";
+    rename "$s->{root}/purge-state-saved", "$s->{root}/purge-state"
+        or die "cannot restore the saved state directory: $!";
+    rename "$s->{root}/saved-lineage", "$s->{root}/purge-state.p4-lineage"
+        or die "cannot restore the saved lineage record: $!";
+    chmod 0755, $s->{root} or die "cannot repair the server root: $!";
+
+    my $r = start_server($name, %base,
+                         expected_severe => [
+                             qr/\[warn\].*refusing to restore.*lease/,
+                         ]);
+    isnt(namespace_view($r, 'objects')->{epoch}, $epoch0,
+         'the saved authentic set cannot roll back the intermediate run');
+    is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the pre-intermediate object never becomes reachable again');
+    stop_server($r);
+
+    # The mandated reset path is what makes the namespace trusted again.
+    unlink lease_path($r);
+    unlink glob("$r->{root}/purge-state/*");
+    unlink "$r->{root}/purge-state/.lock", lineage_path($r);
+    my $w = start_server($name, %base);
+    is(request($w, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the operator reset starts cold');
+    warm($w);
+    my $epoch_w = namespace_view($w, 'objects')->{epoch};
+    stop_server($w);
+    my $v = start_server($name, %base);
+    is(namespace_view($v, 'objects')->{epoch}, $epoch_w,
+       'after the operator reset the warm restart works again');
+    stop_server($v);
+};
+
+# Validation and parsing must read the same bytes.  The old path opened
+# the snapshot three times (lease header check, full digest, parse), so a
+# body swapped in after the digest check was parsed unvalidated.  The
+# injection fires on the third open of the snapshot -- the parsing open of
+# the old path -- and must never resurrect the purged object.
+subtest 'a body swapped between validation and parsing is never restored' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'toctou-body';
+    my $s = start_server($name, %trusted);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the trusted run purges the object');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    my $state = generation_state_path($s);
+
+    # The attacker keeps a writable window and prepares a same-size body
+    # whose purged rule generation is lowered back to 1 with a recomputed
+    # snapshot CRC, exactly like the at-rest forgery.
+    my $forged = read_file($state);
+    my $ns_len = unpack('N', substr($forged, 8, 4));
+    my $count = unpack('N', substr($forged, 12, 4));
+    my $off = 64 + $ns_len;
+    my $found = 0;
+    for (1 .. $count) {
+        my $len = unpack('n', substr($forged, $off + 1, 2));
+        my $gen = unpack('Q>', substr($forged, $off + 3, 8));
+        my $key = substr($forged, $off + 11, $len);
+        if ($key eq '/cache/warm' && $gen == 2) {
+            substr($forged, $off + 3, 8) = pack('Q>', 1);
+            $found = 1;
+        }
+        $off += 11 + $len;
+    }
+    ok($found, 'the fixture found the purged rule in the snapshot');
+    substr($forged, 56, 4) = pack('N', 0);
+    substr($forged, 56, 4) = pack('N', crc32($forged));
+    write_file("$s->{root}/forged-snapshot", $forged);
+
+    my $t = start_server($name, %trusted,
+                         ld_preload => $open_replace_preload,
+                         env => {
+                             OPEN_REPLACE_SUBSTR => '/purge-state/'
+                                 . unpack('H*', 'objects') . '.state',
+                             OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
+                             # The pre-fix path opened the snapshot four
+                             # times (lease has_state probe, lease header
+                             # binding, lineage digest, restore parse); the
+                             # swap must land on the parsing open.  The
+                             # single-read path has no such open, so the
+                             # injection finds no window and the committed
+                             # snapshot restores normally.
+                             OPEN_REPLACE_AT => 4,
+                         });
+    ok(!exists namespace_view($t, 'objects')->{persistence},
+       'the run stays healthy around the old parsing-open window');
+    is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the purged object stays purged');
+    stop_server($t);
 };
 
 done_testing();

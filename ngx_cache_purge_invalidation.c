@@ -722,14 +722,24 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 #define NGX_CACHE_PURGE_CONTROL_DIR      "/var/lib/ngx-cache-purge"
 #define NGX_CACHE_PURGE_LEASE_SUFFIX     ".lease"
 #define NGX_CACHE_PURGE_LEASE_MAGIC      0x50344c53u  /* "P4LS" */
-#define NGX_CACHE_PURGE_LEASE_VERSION    1
+#define NGX_CACHE_PURGE_LEASE_VERSION    2
 #define NGX_CACHE_PURGE_LEASE_RUNNING    1
 #define NGX_CACHE_PURGE_LEASE_CLEAN      2
 /*
  * magic u32 | version u32 | status u32 | path length u32 | epoch 10
- * | serial u64 | baseline u64 | state path bytes | record CRC32 u32
+ * | serial u64 | baseline u64 | parent mtime sec u64 | parent mtime nsec u64
+ * | state path bytes | record CRC32 u32
+ *
+ * The parent mtime binds the lease to the parent directory timeline of
+ * the control directory: the supported trust chain requires the control
+ * path, its parent and the relevant ancestors to never be
+ * attacker-writable, so a clean lease can only authorize a restore while
+ * the parent directory is still the same timeline the lease was committed
+ * on.  An attacker who saves the whole authentic control directory and
+ * restores it later cannot also restore the parent timestamp, so a saved
+ * CLEAN directory cannot roll back a later run.
  */
-#define NGX_CACHE_PURGE_LEASE_FIXED      (4 + 4 + 4 + 4 + 10 + 8 + 8)
+#define NGX_CACHE_PURGE_LEASE_FIXED      (4 + 4 + 4 + 4 + 10 + 8 + 8 + 8 + 8)
 
 static ngx_int_t
 ngx_http_cache_purge_lineage_path(ngx_http_cache_purge_namespace_t *ns,
@@ -971,29 +981,31 @@ ngx_http_cache_purge_lineage_poison(ngx_http_cache_purge_namespace_t *ns)
 
 
 /*
- * NGX_OK: the lineage record is valid and matches the snapshot header, so
- * the snapshot was committed by a trusted shutdown and no untrusted run
- * revoked it.  NGX_DECLINED: a snapshot exists but restore must not happen
- * (record missing, poisoned, mismatched, or the directory was manipulated).
- * NGX_AGAIN: there is nothing to restore at all (no snapshot yet), so the
- * boot starts cold silently.
+ * NGX_OK: the trusted lineage record is valid and binds exactly the
+ * snapshot bytes the caller loaded: the record's full-snapshot SHA-1 is
+ * recomputed over that same buffer, and the header fields it carries
+ * come from it as well.  Because the digest and the eventual parsing
+ * consume one byte source, a body swapped in after validation cannot be
+ * parsed unvalidated.  NGX_DECLINED: the record is missing, poisoned,
+ * mismatched, or the directory was manipulated.
  */
 static ngx_int_t
-ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
+ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns,
+    u_char *snap, size_t snap_len)
 {
     u_char           path[NGX_MAX_PATH + 1];
     u_char           buf[NGX_CACHE_PURGE_LINEAGE_SIZE];
-    u_char           header[NGX_CACHE_PURGE_STATE_HEADER];
     uint64_t         serial, baseline;
     uint32_t         crc, stored;
     ngx_fd_t         fd;
     ssize_t          n;
     ngx_file_info_t  fi;
-    u_char           sbuf[4096];
     u_char           digest[20];
     ngx_sha1_t       sha;
-    size_t           remaining;
-    ngx_flag_t       got_header;
+
+    if (snap_len < NGX_CACHE_PURGE_STATE_HEADER) {
+        return NGX_DECLINED;
+    }
 
     if (ngx_http_cache_purge_lineage_path(ns, path, sizeof(path)) != NGX_OK) {
         return NGX_DECLINED;
@@ -1005,34 +1017,10 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
                        NGX_FILE_OPEN, 0);
     if (fd == NGX_INVALID_FILE) {
         /*
-         * No record at all is expected only on a fresh directory.  When
-         * a snapshot exists, the missing record must refuse loudly.
+         * No record at all is expected only on a fresh directory, which
+         * the caller handles through the snapshot load; with a loaded
+         * snapshot the missing record refuses loudly.
          */
-        if (ngx_errno == NGX_ENOENT
-            && ngx_http_cache_purge_state_path(ns,
-                                               NGX_CACHE_PURGE_STATE_SUFFIX,
-                                               0, path, sizeof(path)) == NGX_OK)
-        {
-            ngx_fd_t   sfd;
-            ngx_err_t  serr;
-
-            sfd = ngx_open_file(path,
-                                NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
-                                |NGX_CACHE_PURGE_OPEN_NONBLOCK,
-                                NGX_FILE_OPEN, 0);
-            if (sfd == NGX_INVALID_FILE) {
-                serr = ngx_errno;
-                if (ngx_http_cache_purge_open_refused_link(serr)) {
-                    ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, serr,
-                                  "ngx_cache_purge: \"%s\" is a symbolic "
-                                  "link; ignoring it and rotating the epoch "
-                                  "of namespace \"%V\"", path, &ns->name);
-                }
-                /* Only a genuinely fresh directory is silent. */
-                return serr == NGX_ENOENT ? NGX_AGAIN : NGX_DECLINED;
-            }
-            (void) ngx_close_file(sfd);
-        }
         return NGX_DECLINED;
     }
 
@@ -1074,84 +1062,20 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
     }
 
     /*
-     * Bind the record to the snapshot it claims: same epoch, serial and
-     * baseline as the on-disk snapshot header.  The snapshot itself is
-     * opened here for its fixed header only.
-     */
-    if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
-                                        0, path, sizeof(path)) != NGX_OK)
-    {
-        return NGX_AGAIN;
-    }
-
-    fd = ngx_open_file(path,
-                       NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
-                       |NGX_CACHE_PURGE_OPEN_NONBLOCK,
-                       NGX_FILE_OPEN, 0);
-    if (fd == NGX_INVALID_FILE) {
-        if (ngx_http_cache_purge_open_refused_link(ngx_errno)) {
-            ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, ngx_errno,
-                          "ngx_cache_purge: \"%s\" is a symbolic link; "
-                          "ignoring it and rotating the epoch of namespace "
-                          "\"%V\"", path, &ns->name);
-        }
-        /*
-         * The valid record proves a commit existed; a missing snapshot is
-         * a contradiction, not a fresh directory.
-         */
-        return NGX_DECLINED;
-    }
-
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
-        || !ngx_is_file(&fi) || ngx_file_size(&fi) < NGX_CACHE_PURGE_STATE_HEADER
-        || ngx_file_size(&fi) > NGX_CACHE_PURGE_STATE_MAX
-        || fi.st_uid != geteuid()
-        || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0)
-    {
-        (void) ngx_close_file(fd);
-        return NGX_DECLINED;
-    }
-
-    /*
-     * Recompute the digest over the whole snapshot.  A directory writer
-     * who replaces rule bodies and recomputes the snapshot's own CRC32
-     * still cannot forge the trusted record's SHA-1 binding.
+     * Bind the record to the exact loaded bytes: the trusted SHA-1 is
+     * recomputed over the same buffer the restore will parse, so a body
+     * replacement that keeps the header and recomputes the snapshot's
+     * own CRC32 still fails this binding.
      */
     ngx_sha1_init(&sha);
     ngx_sha1_update(&sha, ns->name.data, ns->name.len);
-
-    remaining = (size_t) ngx_file_size(&fi);
-    got_header = 0;
-    while (remaining > 0) {
-        size_t want = remaining < sizeof(sbuf) ? remaining : sizeof(sbuf);
-
-        n = ngx_read_fd(fd, sbuf, want);
-        if (n <= 0) {
-            break;
-        }
-        ngx_sha1_update(&sha, sbuf, (size_t) n);
-        if (!got_header) {
-            if (n >= (ssize_t) NGX_CACHE_PURGE_STATE_HEADER) {
-                ngx_memcpy(header, sbuf, NGX_CACHE_PURGE_STATE_HEADER);
-                got_header = 1;
-            } else {
-                break;
-            }
-        }
-        remaining -= (size_t) n;
-    }
-
-    (void) ngx_close_file(fd);
+    ngx_sha1_update(&sha, snap, snap_len);
     ngx_sha1_final(digest, &sha);
 
-    if (!got_header || remaining != 0) {
-        return NGX_DECLINED;
-    }
-
     if (ngx_memcmp(digest, buf + 34, 20) != 0
-        || ngx_memcmp(header + 24, buf + 8, 10) != 0
-        || ngx_http_cache_purge_get64(header + 48) != serial
-        || ngx_http_cache_purge_get64(header + 40) != baseline)
+        || ngx_memcmp(snap + 24, buf + 8, 10) != 0
+        || ngx_http_cache_purge_get64(snap + 48) != serial
+        || ngx_http_cache_purge_get64(snap + 40) != baseline)
     {
         return NGX_DECLINED;
     }
@@ -1167,7 +1091,8 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns)
  * and authenticated by fstat, so a planted symlink is refused too.
  */
 static ngx_int_t
-ngx_http_cache_purge_control_parent_ready(void)
+ngx_http_cache_purge_control_parent_ready(time_t *mtime_sec,
+    long *mtime_nsec)
 {
     u_char           path[NGX_MAX_PATH + 1];
     size_t           len;
@@ -1196,6 +1121,14 @@ ngx_http_cache_purge_control_parent_ready(void)
         (void) ngx_close_file(fd);
         return NGX_ERROR;
     }
+
+    /*
+     * The parent timeline anchors the trust chain: whoever can rename or
+     * recreate the control directory always moves this timestamp, and an
+     * attacker without the parent ownership cannot move it back.
+     */
+    *mtime_sec = fi.st_mtim.tv_sec;
+    *mtime_nsec = fi.st_mtim.tv_nsec;
     (void) ngx_close_file(fd);
     return NGX_OK;
 }
@@ -1206,17 +1139,21 @@ ngx_http_cache_purge_control_parent_ready(void)
  * the descriptor is authenticated by fstat.  With create set, a missing
  * directory is created 0700 first.  NGX_DECLINED marks a missing directory
  * with create clear, so callers can tell "no control state yet" apart from
- * a trust failure.  The caller owns the returned descriptor.
+ * a trust failure.  The caller owns the returned descriptor; the parent
+ * timeline is returned for the lease binding.
  */
 static ngx_int_t
-ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out)
+ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out,
+    time_t *mtime_sec, long *mtime_nsec)
 {
     ngx_fd_t         fd;
     ngx_file_info_t  fi;
 
     *out = NGX_INVALID_FILE;
 
-    if (ngx_http_cache_purge_control_parent_ready() != NGX_OK) {
+    if (ngx_http_cache_purge_control_parent_ready(mtime_sec, mtime_nsec)
+        != NGX_OK)
+    {
         return NGX_ERROR;
     }
 
@@ -1243,6 +1180,17 @@ ngx_http_cache_purge_control_dir_open(ngx_uint_t create, ngx_fd_t *out)
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
         || !ngx_is_dir(&fi) || fi.st_uid != geteuid()
         || (fi.st_mode & (S_IWGRP|S_IWOTH)) != 0)
+    {
+        (void) ngx_close_file(fd);
+        return NGX_ERROR;
+    }
+
+    /*
+     * Creating the directory moved the parent timeline; the anchor must
+     * describe the timeline the lease will be committed on.
+     */
+    if (ngx_http_cache_purge_control_parent_ready(mtime_sec, mtime_nsec)
+        != NGX_OK)
     {
         (void) ngx_close_file(fd);
         return NGX_ERROR;
@@ -1309,14 +1257,19 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
     ssize_t     n;
     size_t      total;
     ngx_int_t   rc;
+    time_t      parent_sec;
+    long        parent_nsec;
 
     /*
      * The publish goes through the same trust chain as the boot check:
      * the parent must be master-private and the directory itself is
      * opened with O_NOFOLLOW and authenticated by fstat.  The first
-     * publish creates the directory.
+     * publish creates the directory.  The parent timeline is bound into
+     * the record: a later rename or recreation of the control directory
+     * moves it and invalidates the lease.
      */
-    rc = ngx_http_cache_purge_control_dir_open(1, &dfd);
+    rc = ngx_http_cache_purge_control_dir_open(1, &dfd, &parent_sec,
+                                               &parent_nsec);
     if (rc != NGX_OK) {
         return NGX_ERROR;
     }
@@ -1348,6 +1301,8 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
     p = ngx_cpymem(p, epoch, 10);
     p = ngx_http_cache_purge_put64(p, serial);
     p = ngx_http_cache_purge_put64(p, baseline);
+    p = ngx_http_cache_purge_put64(p, (uint64_t) parent_sec);
+    p = ngx_http_cache_purge_put64(p, (uint64_t) parent_nsec);
     p = ngx_cpymem(p, ns->state_path->name.data, ns->state_path->name.len);
 
     total = NGX_CACHE_PURGE_LEASE_FIXED + ns->state_path->name.len;
@@ -1378,7 +1333,8 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
      * The parent was trusted before the write, so the path still binds to
      * the authenticated directory; the fsync must survive a host crash.
      */
-    rc = ngx_http_cache_purge_control_dir_open(0, &dfd);
+    rc = ngx_http_cache_purge_control_dir_open(0, &dfd, &parent_sec,
+                                               &parent_nsec);
     if (rc != NGX_OK) {
         return NGX_ERROR;
     }
@@ -1393,10 +1349,10 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
 
 
 /*
- * NGX_OK: a CLEAN lease exists, names this state path, and matches the
- * committed snapshot header, so restoring that snapshot is authorized;
- * the committed epoch, serial and baseline are returned for the caller's
- * precommit.  NGX_DECLINED: prior persistent state exists but the lease
+ * NGX_OK: a CLEAN lease exists, names this state path, and was committed
+ * on the current parent directory timeline; the committed epoch, serial
+ * and baseline are returned, and the caller binds them to the snapshot
+ * it loads.  NGX_DECLINED: prior persistent state exists but the lease
  * is missing, running, invalid, mismatched, or the control location is
  * untrusted -- automatic restore must not happen.  NGX_AGAIN: there is
  * no persistent state at all (a genuinely fresh namespace), so the boot
@@ -1408,14 +1364,16 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
 {
     u_char           path[NGX_MAX_PATH + 1];
     u_char           record[NGX_CACHE_PURGE_LEASE_FIXED + NGX_MAX_PATH + 4];
-    u_char           header[NGX_CACHE_PURGE_STATE_HEADER];
     uint32_t         crc, stored, status, len;
-    uint64_t         lserial, lbaseline;
-    ngx_fd_t         fd;
+    uint64_t         lserial, lbaseline, msec, mnsec;
+    ngx_fd_t         fd, dfd;
     ssize_t          n;
     size_t           total;
     ngx_file_info_t  fi;
     ngx_flag_t       has_state;
+    time_t           parent_sec;
+    long             parent_nsec;
+    ngx_int_t        rc;
 
     /* Prior persistent state means a missing lease is not proof of safety. */
     has_state = 0;
@@ -1447,6 +1405,18 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
             has_state = 1;
         }
     }
+
+    /*
+     * The control directory itself must pass the trust chain before its
+     * records mean anything; the parent timeline is the anchor the lease
+     * is bound to.
+     */
+    rc = ngx_http_cache_purge_control_dir_open(0, &dfd, &parent_sec,
+                                               &parent_nsec);
+    if (rc != NGX_OK) {
+        return (rc == NGX_DECLINED && !has_state) ? NGX_AGAIN : NGX_DECLINED;
+    }
+    (void) ngx_close_file(dfd);
 
     if (ngx_http_cache_purge_lease_path(ns, path, sizeof(path)) != NGX_OK) {
         return has_state ? NGX_DECLINED : NGX_AGAIN;
@@ -1519,14 +1489,67 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
     }
 
     /*
-     * Bind the clean lease to the snapshot it claims: the on-disk header
-     * must carry the same epoch, serial and baseline.
+     * The supported trust chain requires the control path, its parent
+     * and the relevant ancestors to never be attacker-writable.  A clean
+     * lease therefore authorizes a restore only while the parent
+     * directory is still the same timeline it was committed on: whoever
+     * saves the whole authentic control directory and restores it later
+     * always moves the parent timestamp, and without the parent
+     * ownership that timestamp cannot be moved back.
      */
+    msec = ngx_http_cache_purge_get64(record + 42);
+    mnsec = ngx_http_cache_purge_get64(record + 50);
+    if ((time_t) msec != parent_sec || (long) mnsec != parent_nsec) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\": the parent "
+                      "directory of the control path changed since the "
+                      "restore lease was committed; the control directory "
+                      "was renamed, recreated or compromised, so the lease "
+                      "cannot prove continuity and automatic restore is "
+                      "refused until the operator deletes the persisted "
+                      "state files and the lease record, or configures a "
+                      "genuinely fresh state path", &ns->name);
+        return NGX_DECLINED;
+    }
+
+    lserial = ngx_http_cache_purge_get64(record + 26);
+    lbaseline = ngx_http_cache_purge_get64(record + 34);
+    ngx_memcpy(epoch, record + 16, 10);
+    *serial = lserial;
+    *baseline = lbaseline;
+    return NGX_OK;
+}
+
+
+/*
+ * Read the bounded snapshot exactly once.  Header checks, the trusted
+ * full-snapshot digest and the restore parsing must all consume the same
+ * byte source: opening the snapshot again after the digest check would
+ * leave a window in which a different body with a recomputed CRC32 could
+ * be parsed unvalidated.  NGX_AGAIN marks a genuinely absent snapshot;
+ * a planted link is reported and refused.
+ */
+static ngx_int_t
+ngx_http_cache_purge_snapshot_load(ngx_http_cache_purge_namespace_t *ns,
+    u_char **out, size_t *out_len)
+{
+    u_char           path[NGX_MAX_PATH + 1];
+    u_char          *buf;
+    ngx_fd_t         fd;
+    ssize_t          n;
+    size_t           offset, want;
+    off_t            file_size;
+    ngx_file_info_t  fi;
+
+    *out = NULL;
+    *out_len = 0;
+
     if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
                                         0, path, sizeof(path)) != NGX_OK)
     {
-        return NGX_DECLINED;
+        return NGX_ERROR;
     }
+
     fd = ngx_open_file(path,
                        NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
                        |NGX_CACHE_PURGE_OPEN_NONBLOCK,
@@ -1537,33 +1560,52 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
                           "ngx_cache_purge: \"%s\" is a symbolic link; "
                           "ignoring it and rotating the epoch of namespace "
                           "\"%V\"", path, &ns->name);
+            return NGX_DECLINED;
         }
-        return NGX_DECLINED;
+        return ngx_errno == NGX_ENOENT ? NGX_AGAIN : NGX_DECLINED;
     }
+
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
-        || !ngx_is_file(&fi) || ngx_file_size(&fi) < NGX_CACHE_PURGE_STATE_HEADER)
+        || !ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0)
     {
         (void) ngx_close_file(fd);
         return NGX_DECLINED;
     }
-    n = ngx_read_fd(fd, header, NGX_CACHE_PURGE_STATE_HEADER);
-    (void) ngx_close_file(fd);
-    if (n != (ssize_t) NGX_CACHE_PURGE_STATE_HEADER) {
-        return NGX_DECLINED;
-    }
 
-    lserial = ngx_http_cache_purge_get64(record + 26);
-    lbaseline = ngx_http_cache_purge_get64(record + 34);
-    if (ngx_memcmp(record + 16, header + 24, 10) != 0
-        || ngx_http_cache_purge_get64(header + 48) != lserial
-        || ngx_http_cache_purge_get64(header + 40) != lbaseline)
+    file_size = ngx_file_size(&fi);
+    if (file_size < NGX_CACHE_PURGE_STATE_HEADER
+        || file_size > NGX_CACHE_PURGE_STATE_MAX)
     {
+        (void) ngx_close_file(fd);
         return NGX_DECLINED;
     }
 
-    ngx_memcpy(epoch, record + 16, 10);
-    *serial = lserial;
-    *baseline = lbaseline;
+    buf = ngx_alloc((size_t) file_size, ns->zone->shm.log);
+    if (buf == NULL) {
+        (void) ngx_close_file(fd);
+        return NGX_ERROR;
+    }
+
+    offset = 0;
+    want = (size_t) file_size;
+    while (offset < want) {
+        n = ngx_read_fd(fd, buf + offset, want - offset);
+        if (n <= 0) {
+            break;
+        }
+        offset += (size_t) n;
+    }
+
+    (void) ngx_close_file(fd);
+
+    if (offset != want) {
+        ngx_free(buf);
+        return NGX_DECLINED;
+    }
+
+    *out = buf;
+    *out_len = want;
     return NGX_OK;
 }
 #endif
@@ -1621,93 +1663,27 @@ ngx_http_cache_purge_insert_rule(ngx_slab_pool_t *slab,
 
 static ngx_int_t
 ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
-    ngx_slab_pool_t *slab, ngx_flag_t *too_large)
+    ngx_slab_pool_t *slab, u_char *buf, size_t file_size, ngx_flag_t *too_large)
 {
     ngx_http_cache_purge_generation_t *state = ns->shared;
-    ngx_file_info_t                    fi;
-    ngx_fd_t                           fd;
     ngx_str_t                          key;
     uint64_t                           baseline, serial, generation;
     uint32_t                           count, kind, crc, stored;
-    off_t                              file_size;
-    size_t                             len, ns_len, offset;
-    u_char                             path[NGX_MAX_PATH + 1];
-    u_char                            *buf, *p, *end;
+    size_t                             len, ns_len;
+    u_char                            *p, *end;
     ngx_int_t                          rc;
 
     *too_large = 0;
 
-    if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
-                                        0, path, sizeof(path) - 1)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
     /*
-     * Open first and size the descriptor, never the path: a path checked
-     * with stat() can be replaced before it is opened, and a link must not
-     * make the master read an arbitrary file.
+     * The caller loaded these exact bytes once and bound them to the
+     * trusted lineage record, so the header checks, the full-snapshot
+     * digest and this parsing share one byte source.
      */
-    fd = ngx_open_file(path,
-                       NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
-                       |NGX_CACHE_PURGE_OPEN_NONBLOCK,
-                       NGX_FILE_OPEN, 0);
-    if (fd == NGX_INVALID_FILE) {
-        if (ngx_http_cache_purge_open_refused_link(ngx_errno)) {
-            ngx_log_error(NGX_LOG_ALERT, ns->pool->log, ngx_errno,
-                          "ngx_cache_purge: \"%s\" is a symbolic link; "
-                          "ignoring it and rotating the epoch of namespace "
-                          "\"%V\"", path, &ns->name);
-            return NGX_DECLINED;
-        }
-
-        return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
-    }
-
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
-        (void) ngx_close_file(fd);
-        return NGX_ERROR;
-    }
-
-    file_size = ngx_file_size(&fi);
-
-    if (!ngx_is_file(&fi)
-        || file_size < NGX_CACHE_PURGE_STATE_HEADER
-        || file_size > NGX_CACHE_PURGE_STATE_MAX)
-    {
-        (void) ngx_close_file(fd);
-        return NGX_DECLINED;
-    }
-
-    buf = ngx_alloc((size_t) file_size, ns->pool->log);
-    if (buf == NULL) {
-        (void) ngx_close_file(fd);
-        return NGX_ERROR;
-    }
-
-    offset = 0;
-    while (offset < (size_t) file_size) {
-        ssize_t n = ngx_read_fd(fd, buf + offset,
-                                (size_t) file_size - offset);
-        if (n <= 0) {
-            break;
-        }
-        offset += (size_t) n;
-    }
-
-    (void) ngx_close_file(fd);
-
-    if (offset != (size_t) file_size) {
-        ngx_free(buf);
-        return NGX_DECLINED;
-    }
-
     if (ngx_http_cache_purge_get32(buf) != NGX_CACHE_PURGE_STATE_MAGIC
         || ngx_http_cache_purge_get32(buf + 4)
            != NGX_CACHE_PURGE_STATE_VERSION)
     {
-        ngx_free(buf);
         return NGX_DECLINED;
     }
 
@@ -1724,7 +1700,6 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
            != 0
         || baseline == 0 || serial < baseline)
     {
-        ngx_free(buf);
         return NGX_DECLINED;
     }
 
@@ -1735,7 +1710,6 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
     ngx_crc32_final(crc);
 
     if (crc != stored) {
-        ngx_free(buf);
         return NGX_DECLINED;
     }
 
@@ -1801,11 +1775,9 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
         state->baseline = 1;
         state->serial = 1;
         ngx_memzero(state->epoch, 10);
-        ngx_free(buf);
         return rc;
     }
 
-    ngx_free(buf);
     return NGX_OK;
 }
 
@@ -2644,12 +2616,12 @@ ngx_http_cache_purge_generation_boot_namespace(
         /*
          * Restoration must be provably safe.  The directory itself cannot
          * prove it (a degraded-era writer can roll any in-directory
-         * evidence back), so the trusted-side lineage record decides: it
-         * lives outside the directory, survives untrusted runs when the
-         * parent directory is master-private, and is poisoned by any
-         * degraded run.  Without a matching record the snapshot is never
-         * restored; the run starts cold and rebuilds the record, and the
-         * operator resets the state to get warm restarts back.
+         * evidence back), so the trusted-side lineage record and the
+         * precommitted lease decide.  The snapshot is loaded exactly once:
+         * the lease is bound to its header, the trusted record's
+         * full-snapshot SHA-1 is recomputed over the same bytes, and the
+         * restore parses them, so validation and parsing can never
+         * disagree about which snapshot body they saw.
          */
         lineage = ns->quarantine || state->quarantine
                   ? NGX_DECLINED
@@ -2674,29 +2646,55 @@ ngx_http_cache_purge_generation_boot_namespace(
             }
         }
         if (lineage == NGX_OK) {
+            u_char  *snap = NULL;
+            size_t   snap_len = 0;
+
             lineage = ngx_http_cache_purge_state_parent_trusted(ns);
+            if (lineage == NGX_OK) {
+                lineage = ngx_http_cache_purge_snapshot_load(ns, &snap,
+                                                             &snap_len);
+            }
+            if (lineage == NGX_OK
+                && (ngx_memcmp(snap + 24, lease_epoch, 10) != 0
+                    || ngx_http_cache_purge_get64(snap + 40) != lease_baseline
+                    || ngx_http_cache_purge_get64(snap + 48) != lease_serial))
+            {
+                /* A clean lease must name exactly this snapshot. */
+                lineage = NGX_DECLINED;
+            }
+            if (lineage == NGX_OK) {
+                lineage = ngx_http_cache_purge_lineage_check(ns, snap,
+                                                             snap_len);
+            }
+            if (lineage == NGX_OK) {
+                rc = ngx_http_cache_purge_generation_restore(ns, slab, snap,
+                                                             snap_len,
+                                                             &too_large);
+            }
+            if (snap != NULL) {
+                ngx_free(snap);
+            }
         }
-        if (lineage == NGX_OK) {
-            lineage = ngx_http_cache_purge_lineage_check(ns);
-        }
-        if (lineage == NGX_OK) {
-            rc = ngx_http_cache_purge_generation_restore(ns, slab,
-                                                         &too_large);
-        } else if (lineage == NGX_DECLINED) {
+        if (lineage == NGX_DECLINED) {
             ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
                           "ngx_cache_purge: namespace \"%V\": refusing to "
                           "restore the persisted state; it has no clean "
                           "precommitted restore lease (the control record "
                           "is missing, still running, invalid, mismatched, "
-                          "or its control directory is untrusted), or the "
-                          "trusted lineage record does not match it; "
-                          "starting cold with a new epoch; to re-enable "
-                          "warm restarts, the operator deletes the "
-                          "persisted state files AND the restore-lease "
-                          "record in \"" NGX_CACHE_PURGE_CONTROL_DIR "\" "
-                          "(the lease name is the SHA-1 hex digest of the "
-                          "state path), or configures a genuinely fresh "
-                          "state path, and restarts nginx", &ns->name);
+                          "its control directory or parent is untrusted, "
+                          "or the parent timeline changed since the lease "
+                          "was committed), or the trusted lineage record "
+                          "does not match the loaded snapshot; starting "
+                          "cold with a new epoch; deleting only the state "
+                          "files or only the lease never restores the OLD "
+                          "snapshot -- the next clean run rebuilds a fresh "
+                          "lease state and warm restarts resume on their "
+                          "own -- while deleting the state files AND the "
+                          "lease record in \"" NGX_CACHE_PURGE_CONTROL_DIR
+                          "\" (the lease name is the SHA-1 hex digest of "
+                          "the state path), or configuring a genuinely "
+                          "fresh state path, resets immediately",
+                          &ns->name);
         }
         /* NGX_AGAIN: nothing committed yet; start cold silently. */
 #endif
