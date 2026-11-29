@@ -268,7 +268,7 @@ typedef struct {
     ngx_http_cache_purge_conf_t  *conf;
     ngx_http_handler_pt           handler;
     ngx_http_handler_pt           original_handler;
-    ngx_flag_t                    method_gate;
+    ngx_flag_t                    enforce_method_gate;
     ngx_uint_t                    response_type;
     ngx_str_t                     queue_status_cache_path;
     ngx_http_cache_purge_path_t  *queue_status_path;
