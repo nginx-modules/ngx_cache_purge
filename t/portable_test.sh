@@ -17,6 +17,20 @@ fail() {
     exit 1
 }
 
+# Repeat the failure lines and the end of a log as a GitHub error annotation,
+# which can be read without opening the job log.
+annotate() {
+    printf '::error title=%s::' "$1"
+    {
+        grep -E 'not ok|Assertion|Bail|[Ee]rror:|command failed|Failed test' \
+            "$2" | head -n 20
+        echo '--- last lines ---'
+        tail -n 20 "$2"
+    } | LC_ALL=C cut -c 1-300 | LC_ALL=C sed 's/%/%25/g; s/$/%0A/' |
+        tr -d '\r\n'
+    echo
+}
+
 # Build and test every traversal mode, each on a fresh nginx tree.
 if [ "${1:-}" = --build ]; then
     [ "$#" -eq 4 ] || fail 'usage: sh t/portable_test.sh --build BASE VERSION CC'
@@ -32,12 +46,25 @@ if [ "${1:-}" = --build ]; then
         gzip -dc "nginx-$version.tar.gz" | (cd "$base/$mode" && tar -xf -)
         threads=
         if [ "$mode" = pooled ]; then threads=--threads; fi
+        # Follow the log instead of piping into tee: a server left behind by a
+        # failed test would keep a pipe open and stall the job.
+        log=$base/$mode.log
+        : > "$log"
+        tail -f "$log" &
+        follower=$!
+        status=0
         # $threads is empty or a single option.
         perl t/build_verify.pl --cc "$cc" $threads \
-            --nginx-source "$base/$mode/nginx-$version" || {
+            --nginx-source "$base/$mode/nginx-$version" >> "$log" 2>&1 ||
+            status=$?
+        sleep 2
+        kill "$follower" 2>/dev/null || :
+        wait "$follower" 2>/dev/null || :
+        if [ "$status" -ne 0 ]; then
             echo "=== FAILED: $mode traversal ===" >&2
+            annotate "$mode traversal" "$log"
             result=1
-        }
+        fi
     done
     exit "$result"
 fi

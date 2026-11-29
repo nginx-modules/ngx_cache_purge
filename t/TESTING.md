@@ -133,6 +133,10 @@ code that runs the tests also reports their status. Before accepting a
 downloads. Emulated targets are slow, so check a timeout before reading it as a
 module failure.
 
+A failed traversal mode also appears as an error annotation with its failure
+lines and the end of its log. A failure while preparing the guest or container
+has no such annotation; read the job log.
+
 ## Native helper and runtime coverage
 
 For a feature-by-feature map, including missing end-to-end cases, see
