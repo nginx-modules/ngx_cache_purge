@@ -5004,22 +5004,24 @@ subtest 'an untrusted control parent disables the cache' => sub {
     stop_server($u);
 };
 
-# The supported trust chain is a lifetime contract, not a runtime
-# heuristic: the control path, the state path, their parents and the
-# relevant ancestors must never be attacker-writable.  Nothing local can
-# prove that no compromise ever happened -- a coarse enough timestamp or a
-# lucky tick defeats any mtime-style check, and unrelated updates to a
-# shared parent defeat it in the other direction -- so the module
-# deliberately does not try to detect a historical rollback after the
-# operator merely repairs permissions.  The mandatory contract is: any
-# compromise, rename, recreation or loss of the control or state path
-# invalidates its restoration lineage and requires an explicit operator
-# reset or a genuinely fresh state path before warm restore.  This test
-# demonstrates the attack chain the contract exists for (the authentic
-# saved set really does resurrect the pre-compromise object once the
-# window is repaired) and then proves both mandated boundaries: the reset
-# path and the still-untrusted path.
-subtest 'a saved authentic set rolls back until the reset boundary' => sub {
+# The supported trust chain is a lifetime contract: the control path, the
+# state path, their parents and the relevant ancestors must remain
+# non-attacker-writable for the entire supported lifetime.  The attack
+# below REQUIRES violating that contract: the windows make the control
+# parent and the state parent attacker-writable, so this fixture is an
+# UNSUPPORTED TRUST VIOLATION, not a limitation of a supported
+# deployment.  Nothing stored on the same writable disk can prove the
+# violation happened once the permissions are repaired, so the module
+# cannot auto-detect it -- a trusted path that was compromised is not
+# restored merely by chmod, and automatic restoration after such a
+# violation is NOT supported behavior.  This test keeps the chain honest
+# about that: it demonstrates the resurrection an unsupported deployment
+# suffers, and immediately shows the two boundaries the supported model
+# enforces -- the explicit operator reset, and the still-untrusted path
+# which never restores.  Deployments that must survive this attacker
+# model need a non-rollbackable trust anchor (for example a TPM or remote
+# attestation), which is out of scope for this module.
+subtest 'an unsupported trust violation rolls back until the reset boundary' => sub {
     plan skip_all => 'requires root' unless $> == 0;
 
     my %base = (workers => 1, strict => 1, throttle => '60s');
@@ -5068,16 +5070,18 @@ subtest 'a saved authentic set rolls back until the reset boundary' => sub {
         or die "cannot restore the saved lineage record: $!";
     chmod 0755, $s->{root} or die "cannot repair the server root: $!";
 
-    # Demonstrated limitation, kept explicit on purpose: with the control
-    # path repaired and every artifact authentic, no local check can prove
-    # the compromise happened, and the old set restores.  This is exactly
-    # why the support contract makes the operator reset mandatory instead
-    # of promising historical detection.
+    # Honest demonstration, kept explicit on purpose: this is an
+    # UNSUPPORTED trust violation.  With the path repaired and every
+    # artifact authentic, no same-disk check can prove the window
+    # happened, and the old set restores.  Supported deployments exclude
+    # the writable windows by contract; surviving this attacker model
+    # requires a non-rollbackable trust anchor, which this module does
+    # not provide.
     my $r = start_server($name, %base);
     is(namespace_view($r, 'objects')->{epoch}, $epoch0,
-       'DEMONSTRATED LIMITATION: the repaired authentic set restores the old epoch');
+       'UNSUPPORTED VIOLATION: the repaired authentic set restores the old epoch');
     is(request($r, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
-       'DEMONSTRATED LIMITATION: the intermediate purge is lost and the old object is back');
+       'UNSUPPORTED VIOLATION: the intermediate purge is lost and the old object is back');
     stop_server($r);
 
     # Mandated boundary 1: the operator reset.  Deleting the state files
@@ -5190,7 +5194,7 @@ subtest 'a body swapped between validation and parsing is never restored' => sub
 subtest 'the single snapshot read rejects a swapped body' => sub {
     plan skip_all => 'requires root' unless $> == 0;
     plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_BINARY};
+        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'toctou-single-read';

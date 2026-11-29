@@ -1307,14 +1307,13 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
 
 
 /*
- * NGX_OK: a CLEAN lease exists, names this state path, and was committed
- * on the current parent directory timeline; the committed epoch, serial
- * and baseline are returned, and the caller binds them to the snapshot
- * it loads.  NGX_DECLINED: prior persistent state exists but the lease
- * is missing, running, invalid, mismatched, or the control location is
- * untrusted -- automatic restore must not happen.  NGX_AGAIN: there is
- * no persistent state at all (a genuinely fresh namespace), so the boot
- * starts cold silently and precommits its own lease.
+ * NGX_OK: a CLEAN lease exists and names this state path; the committed
+ * epoch, serial and baseline are returned, and the caller binds them to
+ * the snapshot it loads.  NGX_DECLINED: prior persistent state exists
+ * but the lease is missing, running, invalid, mismatched, or the control
+ * location is untrusted -- automatic restore must not happen.  NGX_AGAIN:
+ * there is no persistent state at all (a genuinely fresh namespace), so
+ * the boot starts cold silently and precommits its own lease.
  */
 static ngx_int_t
 ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,

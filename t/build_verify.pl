@@ -90,6 +90,7 @@ run('make', '-f', 'objs/Makefile', '-j2', 'objs/nginx',
 $ENV{CC} = $cc;
 $ENV{NGINX_SOURCE} = $source;
 $ENV{TEST_NGINX_BINARY} = "$source/objs/nginx";
+$ENV{TEST_NGINX_VERIFY} = 1;
 $ENV{TEST_NGINX_WORKERS} = $workers;
 $ENV{TEST_NGINX_FILES} = $files;
 $ENV{TEST_NGINX_SANITIZE} = $sanitize || 0;

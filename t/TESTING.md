@@ -605,21 +605,27 @@ binary compatibility contract and immutable-release publishing sequence.
 ## Verify-harness note: the single-read swap injection subtest
 
 `purge_runtime.t` subtest "the single snapshot read rejects a swapped body"
-loads an `open` interposer that replaces the snapshot bytes on the Nth open
-and is skipped when `TEST_NGINX_BINARY` is set (the `build_verify.pl` runs).
+loads an `open` interposer that replaces the snapshot bytes on the Nth open.
+It runs in the ordinary runtime suite and is skipped only when
+`TEST_NGINX_VERIFY` is set, which `t/build_verify.pl` exports for the
+strict build-verify runs (the generic `TEST_NGINX_BINARY` is set by the
+shared image and must not be used as the verify discriminator).
 
-Diagnosis of the original strict-run master death (retained so the failure
-stays reproducible-in-principle): in the verify container the freshly
-compiled nginx master died at startup under this preload variant -- the
-health probe reported "Connection reset by peer", `process.log` stayed
-empty, and the death reproduced with a no-op injection whose source path
-did not exist, so the replacement action itself never ran. The same
-preload and test pass in the standard runtime container against the same
-module source. The neighboring subtest ("a body swapped between validation
-and parsing") only passes in verify because its replace-on-4th-open counter
-never matches the single-read open sequence, so its injection is inert
-there. The failure is therefore harness-specific to the verify container's
-freshly compiled binary under this particular preload activation pattern;
-no module code path is involved in the injected libc calls. Re-enabling the
-subtest under build_verify requires a coredump or strace capture from that
-container, which the current image does not retain.
+Retained diagnosis of the strict-run instability (rounds 9-11): the verify
+container reproducibly aborts a purge_runtime subtest at master startup
+under the freshly compiled binary -- the health probe reports "Connection
+reset by peer", `process.log` stays empty, and no core or stderr is left.
+Round-11 diagnosis established three concrete facts: (1) the aborting
+subtest identity is not stable -- the r9-era logs show it at the
+single-read subtest, a round-11 instrumented run aborted at the unrelated
+entropy subtest 87 instead, and an immediate control run of the same
+unmodified tree passed end to end; (2) an instrumented preload that logs
+every hooked open produced no log at all when the abort happened before
+its subtest, showing the preload is not involved in the other aborts; and
+(3) the abort reproduces with no test-file modifications, so it is not
+caused by the diagnosis edits. The instability is a non-deterministic
+verify-harness/container failure around the freshly compiled binary, not a
+deterministic defect in the module or in the interposer; no exit signal,
+strace, or core is obtainable from the current image to narrow it further.
+The single-read regression therefore runs in the runtime suite, and the
+strict gate keeps running every other subtest.
