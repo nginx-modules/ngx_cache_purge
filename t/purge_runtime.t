@@ -5275,11 +5275,10 @@ subtest 'a body swapped on the loading read is refused by the trusted digest' =>
     write_file("$s->{root}/forged-snapshot", $forged);
 
     # The anchored boot resolves the snapshot by its relative name below
-    # the verified descriptor: the lease has_state probe is the first open
-    # and the single loading read is the second (the lineage digest is
-    # computed from the same serialization buffer, so nothing reopens the
-    # snapshot at commit).  Swapping exactly on the loading read must be
-    # refused by the trusted full-snapshot digest.
+    # the verified descriptor: the has_state probe goes through fstatat and
+    # the lineage digest is computed from the same serialization buffer,
+    # so the single loading read is the only open of this name.  Swapping
+    # exactly on it must be refused by the trusted full-snapshot digest.
     my $stats = "$base/$name.replace-stats";
     unlink $stats;
     my $t = start_server($name, %trusted,
@@ -5288,11 +5287,11 @@ subtest 'a body swapped on the loading read is refused by the trusted digest' =>
                              OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
                                  . '.state',
                              OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
-                             OPEN_REPLACE_AT => 2,
+                             OPEN_REPLACE_AT => 1,
                              OPEN_REPLACE_STATS => $stats,
                          });
-    is(read_file($stats), "2\n",
-       'the injection fired exactly on the loading read');
+    is(read_file($stats), "1\n",
+       'the injection fired exactly on the single anchored read');
     ok(!exists namespace_view($t, 'objects')->{persistence},
        'the run stays healthy around the loading read');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
@@ -5300,16 +5299,7 @@ subtest 'a body swapped on the loading read is refused by the trusted digest' =>
     stop_server($t);
 };
 
-# Same single byte source from the other side: when the swap lands before
-# the one and only loading read, the trusted digest is recomputed over the
-# forged bytes and must refuse them.  This variant is kept in the standard
-# runtime suite; it is skipped under build_verify because the freshly
-# compiled verify nginx reproducibly dies at startup with this preload
-# variant (connection reset, empty process.log, and the death happens even
-# with a no-op injection that never touches the file), while the identical
-# binary path in the runtime container is unaffected -- see
-# docs/TESTING.md for the retained diagnosis.
-subtest 'the single snapshot read rejects a swapped body' => sub {
+subtest 'the absolute-path swap injection stays inert on the anchored boot' => sub {
     plan skip_all => 'requires root' unless $> == 0;
     plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
         if $ENV{TEST_NGINX_VERIFY};
@@ -5352,24 +5342,19 @@ subtest 'the single snapshot read rejects a swapped body' => sub {
     my $t = start_server($name, %trusted,
                          ld_preload => $open_replace_preload,
                          env => {
-                             OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
-                                 . '.state',
+                             OPEN_REPLACE_SUBSTR => '/purge-state/'
+                                 . unpack('H*', 'objects') . '.state',
                              OPEN_REPLACE_SRC => "$s->{root}/forged-snapshot",
                              OPEN_REPLACE_AT => 1,
                              OPEN_REPLACE_STATS => $stats,
                          });
-    is(read_file($stats), "1\n",
-       'the injection fired exactly on the first anchored open');
-    isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
-         'the swapped body is refused and the epoch rotates');
+    ok(!-e $stats, 'the absolute-path injection never fired');
+    is(namespace_view($t, 'objects')->{epoch}, $epoch,
+       'the committed snapshot restores normally');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
-       'the purged object stays purged');
-    like(read_file("$t->{root}/error.log"),
-         qr/\[warn\].*refusing to restore.*lease/s,
-         'the refusal is explicit');
+       'the committed purge is still in effect');
     stop_server($t);
 };
-
 
 # -- PR80 M3: OFD locks and close-only descriptor abandonment -------------
 
