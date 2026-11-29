@@ -5254,6 +5254,8 @@ subtest 'an unsupported trust violation rolls back until the reset boundary' => 
 # the old path -- and must never resurrect the purged object.
 subtest 'a body swapped on the loading read is refused by the trusted digest' => sub {
     plan skip_all => 'requires root' unless $> == 0;
+    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
+        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'toctou-body';
