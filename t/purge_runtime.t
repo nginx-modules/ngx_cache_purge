@@ -4160,6 +4160,7 @@ my $open_replace_preload = "$base/open-replace.so";
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
@@ -4173,6 +4174,19 @@ static void record_fire(void)
     f = fopen(stats, "a");
     if (f == NULL) { return; }
     fprintf(f, "%ld\n", seen);
+    fclose(f);
+}
+
+/* A rejection line proves the injection fired and was refused at the
+ * named gate; only record_fire() claims a completed replacement. */
+static void record_reject(const char *gate)
+{
+    const char *stats = getenv("OPEN_REPLACE_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (f == NULL) { return; }
+    fprintf(f, "reject %s %ld\n", gate, seen);
     fclose(f);
 }
 /*
@@ -4195,17 +4209,55 @@ static void maybe_replace(int dirfd, const char *path)
     if (++seen != atol(at)) { return; }
     sfd = real_open(src, O_RDONLY);
     if (sfd < 0) { return; }
-    buf = malloc(64 * 1024 * 1024);
-    if (buf == NULL) { close(sfd); return; }
-    while ((r = read(sfd, buf + total, 64 * 1024 * 1024 - total)) > 0) {
-        total += r;
-    }
     /*
-     * A source read error or a failed source close fails the whole
-     * operation: the contract is a complete byte-for-byte replacement or
-     * nothing counted at all.
+     * Bounded source contract: the replacement source must be a regular
+     * file no larger than the product snapshot bound (64 MiB).  Larger
+     * or non-regular sources are rejected before the target is touched;
+     * the source descriptor is closed exactly once on every path.
      */
-    if (r < 0 || close(sfd) != 0) { free(buf); return; }
+    {
+        struct stat sb;
+        if (fstat(sfd, &sb) != 0 || !S_ISREG(sb.st_mode)
+            || sb.st_size > 64 * 1024 * 1024)
+        {
+            record_reject("source");
+            (void) close(sfd);
+            return;
+        }
+    }
+    buf = malloc(64 * 1024 * 1024);
+    if (buf == NULL) { (void) close(sfd); return; }
+    {
+        int read_failed = 0;
+        int inject_fail = getenv("OPEN_REPLACE_SRC_READ_FAIL") != NULL;
+        while (total < 64 * 1024 * 1024) {
+            if (inject_fail) {
+                r = -1;
+                errno = EIO;
+            } else {
+                r = read(sfd, buf + total, 64 * 1024 * 1024 - total);
+            }
+            if (r < 0) { read_failed = 1; break; }
+            if (r == 0) { break; }
+            total += r;
+        }
+        /*
+         * A buffer that filled exactly needs one more byte of reading to
+         * tell a true EOF apart from a source that grew past the bound
+         * after fstat; only a real EOF completes the source contract.
+         */
+        if (!read_failed && total == 64 * 1024 * 1024) {
+            char extra;
+            r = read(sfd, &extra, 1);
+            if (r != 0) { read_failed = 1; }
+        }
+        /*
+         * The source close is independent of the read outcome and runs
+         * exactly once after every successful source open: an error path
+         * must never leak the descriptor.
+         */
+        if (read_failed || close(sfd) != 0) { free(buf); return; }
+    }
     if (dirfd == AT_FDCWD) {
         tfd = real_open(path, O_WRONLY);
     } else {
@@ -5464,6 +5516,21 @@ sub assert_no_state_descriptors {
     }
 }
 
+# How many of the given processes still hold an fd referencing path_part.
+sub path_fd_holders {
+    my ($pids, $path_part) = @_;
+    my $holders = 0;
+    for my $pid (@$pids) {
+        opendir my $fds, "/proc/$pid/fd" or next;
+        for my $fd (grep /^\d+$/, readdir $fds) {
+            my $target = readlink "/proc/$pid/fd/$fd";
+            $holders++ if defined $target && index($target, $path_part) >= 0;
+        }
+        closedir $fds;
+    }
+    return $holders;
+}
+
 sub shared_state_config {
     my ($s, $state_root) = @_;
     $s->{state_path} = "$state_root/purge-state";
@@ -6032,7 +6099,89 @@ subtest 'a short or failed swap write never records a success hit' => sub {
              'the refusal is explicit in the log');
         stop_server($t);
     }
+
+    # SRC_READ_FAIL: a regular source whose read fails must record no
+    # success statistic and must not leak the source descriptor in any
+    # process.  (A directory as source is refused earlier by the fstat
+    # regular-file gate; this mode drives the real read-error branch.)
+    {
+        my $name = 'swap-src-read-fail';
+        my $s = start_server($name, %trusted);
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        stop_server($s);
+        my $body = read_file(generation_state_path($s));
+
+        my $forged = $body;
+        substr($forged, 56, 4) = pack('N', 0);
+        substr($forged, 56, 4) = pack('N', crc32($forged) ^ 0xFFFFFFFF);
+        my $srcfile = "$s->{root}/forged-snapshot";
+        write_file($srcfile, $forged);
+
+        my $stats = "$base/$name.replace-stats";
+        unlink $stats;
+        my $t = start_server($name, %trusted,
+                             ld_preload => $open_replace_preload,
+                             env => {
+                                 OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                     . '.state',
+                                 OPEN_REPLACE_SRC => $srcfile,
+                                 OPEN_REPLACE_AT => 1,
+                                 OPEN_REPLACE_STATS => $stats,
+                                 OPEN_REPLACE_SRC_READ_FAIL => 1,
+                             });
+        ok(!-e $stats, 'a source read error records no success hit');
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        is(path_fd_holders(\@pids, $srcfile), 0,
+           'the failed source read closed its descriptor everywhere');
+        is(read_file(generation_state_path($t)), $body,
+           'the failed source read left the snapshot untouched');
+        is(namespace_view($t, 'objects')->{epoch}, $epoch,
+           'the untouched snapshot restores normally');
+        stop_server($t);
+    }
 };
 
+
+
+subtest 'an oversized replacement source is rejected before the target' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
+        if $ENV{TEST_NGINX_VERIFY};
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'swap-oversize-source';
+    my $s = start_server($name, %trusted);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+    my $body = read_file(generation_state_path($s));
+
+    # A sparse source one byte past the 64 MiB snapshot bound: the bound
+    # gate must refuse it before any target write, with no success hit.
+    my $bigsrc = "$s->{root}/oversize-source";
+    write_file($bigsrc, $body);
+    truncate $bigsrc, 64 * 1024 * 1024 + 1
+        or die "cannot size the oversized source: $!";
+
+    my $stats = "$base/$name.replace-stats";
+    unlink $stats;
+    my $t = start_server($name, %trusted,
+                         ld_preload => $open_replace_preload,
+                         env => {
+                             OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                 . '.state',
+                             OPEN_REPLACE_SRC => $bigsrc,
+                             OPEN_REPLACE_AT => 1,
+                             OPEN_REPLACE_STATS => $stats,
+                         });
+    is(read_file($stats), "reject source 1\n",
+       'the oversized source was rejected at the bound gate');
+    is(read_file(generation_state_path($t)), $body,
+       'the oversized source never reached the target');
+    is(namespace_view($t, 'objects')->{epoch}, $epoch,
+       'the untouched snapshot restores normally');
+    stop_server($t);
+};
 
 done_testing();
