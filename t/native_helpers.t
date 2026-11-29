@@ -59,7 +59,8 @@ sub function {
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
                  (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|u_char\s*\*|
-                    ngx_http_cache_purge_(?:path|stats)_t\s+\*)\n
+                    ngx_http_cache_purge_(?:path|stats)_t\s+\*|
+                    ngx_http_cache_purge_persistence_t\s*\*)\n
                  \s*ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
         or die "missing function: $name";
     return "$1\n\n";
@@ -169,6 +170,25 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
     . fixture('daemon_watchdog_main'));
     run(@cc, "$tmp/daemon-watchdog.c", '-o', "$tmp/daemon-watchdog");
     run("$tmp/daemon-watchdog");
+};
+
+subtest 'master persistence registry identity, phases and close-only abandon' => sub {
+    my $header = read_file("$root/ngx_cache_purge_persistence.h");
+    $header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $phases = $1;
+    $header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    my $registry = $1;
+    write_file("$tmp/persistence-registry.c",
+               fixture('persistence_registry_shim')
+               . "$phases\n\n$registry\n\n"
+               . function('persistence_acquire')
+               . function('persistence_abandon')
+               . function('persistence_transition')
+               . fixture('persistence_registry_main'));
+    run(@cc, @asan, "$tmp/persistence-registry.c", '-o', "$tmp/persistence-registry");
+    run("$tmp/persistence-registry", $tmp);
 };
 
 subtest 'bounded traversal and allocation-error cleanup' => sub {

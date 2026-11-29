@@ -16,6 +16,8 @@
 
 #include <ngx_sha1.h>
 
+#include "ngx_cache_purge_persistence.h"
+
 extern ngx_module_t ngx_http_cache_purge_module;
 
 typedef struct ngx_http_cache_purge_rule_s ngx_http_cache_purge_rule_t;
@@ -71,6 +73,25 @@ typedef struct {
 
 /* Set once the master has acquired every namespace state lock. */
 static ngx_flag_t ngx_cache_purge_state_booted;
+
+/*
+ * Per-boot plan for one namespace.  Lives in the registry until the global
+ * commit point; every fallible decision and every durable precommit artifact
+ * is prepared before any namespace becomes visible as active.
+ */
+#define NGX_CACHE_PURGE_BOOT_PERSISTENT  0
+#define NGX_CACHE_PURGE_BOOT_DEGRADED    1
+#define NGX_CACHE_PURGE_BOOT_DISABLED    2
+
+typedef struct {
+    ngx_uint_t                          outcome;
+    ngx_uint_t                          reason;
+    ngx_flag_t                          too_large;
+    ngx_flag_t                          restore_valid;
+    u_char                              probe[10];
+    u_char                              spare[10];
+    ngx_http_cache_purge_generation_t  *restore;
+} ngx_http_cache_purge_boot_plan_t;
 
 static void ngx_http_cache_purge_generation_reset(
     ngx_http_cache_purge_generation_t *state);
@@ -307,6 +328,123 @@ ngx_http_cache_purge_state_path(ngx_http_cache_purge_namespace_t *ns,
 
 
 /*
+ * Relative name of a state file below the verified directory descriptor.
+ * Every persistent file operation resolves through the descriptor with
+ * ngx_openat_file()/unlinkat()/renameat(); the configured path is only a
+ * label once the descriptor is anchored.
+ */
+static ngx_int_t
+ngx_http_cache_purge_state_name(ngx_http_cache_purge_namespace_t *ns,
+    const char *suffix, ngx_pid_t pid, u_char *buf, size_t size)
+{
+    size_t  len;
+    u_char  token[65];
+    u_char *p;
+
+    len = ngx_http_cache_purge_state_token(ns, token);
+
+    if (pid == 0) {
+        p = ngx_snprintf(buf, size, "%*s.%s", len, token, suffix);
+    } else {
+        p = ngx_snprintf(buf, size, "%*s.%P.%s", len, token, pid, suffix);
+    }
+
+    if (p == buf + size) {
+        return NGX_ERROR;
+    }
+
+    *p = '\0';
+    return NGX_OK;
+}
+
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+/*
+ * Open a state file relative to the verified state directory descriptor.
+ * The descriptor is anchored to the device/inode proved master-private at
+ * boot, so a path swapped in below the configured path cannot redirect the
+ * operation.  The descriptor is close-on-exec so a future exec'd helper
+ * never inherits it.
+ */
+static ngx_fd_t
+ngx_http_cache_purge_state_open_at(ngx_http_cache_purge_namespace_t *ns,
+    u_char *name, ngx_uint_t mode, ngx_uint_t create, ngx_uint_t access)
+{
+    ngx_fd_t  fd;
+
+#ifdef O_CLOEXEC
+    mode |= O_CLOEXEC;
+#endif
+    fd = ngx_openat_file(ns->registry->state_dir_fd, name, mode, create,
+                         access);
+    if (fd == NGX_INVALID_FILE) {
+        return fd;
+    }
+
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+        (void) ngx_close_file(fd);
+        return NGX_INVALID_FILE;
+    }
+
+    return fd;
+}
+
+
+/*
+ * A state file is trusted only while it is a regular file owned by the
+ * master, has no aliases (a hardlink would let another directory entry keep
+ * a replaced file alive), and grants no group/other access.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_state_file_trusted(ngx_file_info_t *fi)
+{
+    return ngx_is_file(fi) && fi->st_uid == geteuid() && fi->st_nlink == 1
+           && (fi->st_mode & 077) == 0;
+}
+
+
+#endif
+
+
+static ngx_int_t
+ngx_http_cache_purge_state_unlink(ngx_http_cache_purge_namespace_t *ns,
+    u_char *name)
+{
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return NGX_ERROR;
+    }
+    return unlinkat(ns->registry->state_dir_fd, (char *) name, 0) == 0
+           ? NGX_OK : NGX_ERROR;
+#else
+    (void) ns;
+    (void) name;
+    return NGX_ERROR;
+#endif
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_state_rename(ngx_http_cache_purge_namespace_t *ns,
+    u_char *old, u_char *new)
+{
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return NGX_ERROR;
+    }
+    return renameat(ns->registry->state_dir_fd, (char *) old,
+                    ns->registry->state_dir_fd, (char *) new) == 0
+           ? NGX_OK : NGX_ERROR;
+#else
+    (void) ns;
+    (void) old;
+    (void) new;
+    return NGX_ERROR;
+#endif
+}
+
+
+/*
  * A rename or a marker creation is only durable once the directory entry
  * itself is on disk.  Without this sync a power loss can leave an older
  * snapshot with no running marker, which would restore stale rules.
@@ -314,10 +452,21 @@ ngx_http_cache_purge_state_path(ngx_http_cache_purge_namespace_t *ns,
 static ngx_int_t
 ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
 {
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry != NULL
+        && ns->registry->state_dir_fd != NGX_INVALID_FILE)
+    {
+        if (fsync(ns->registry->state_dir_fd) == -1) {
+            ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
+                          "ngx_cache_purge: cannot sync the state directory "
+                          "of namespace \"%V\"", &ns->name);
+            return NGX_ERROR;
+        }
+
+        return NGX_OK;
+    }
+#endif
 #if (NGX_WIN32)
-    (void) ns;
-    return NGX_OK;
-#else
     u_char    path[NGX_MAX_PATH + 1];
     ngx_fd_t  fd;
     ngx_int_t rc;
@@ -350,6 +499,9 @@ ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
     }
 
     return rc;
+#else
+    (void) ns;
+    return NGX_OK;
 #endif
 }
 
@@ -386,42 +538,85 @@ ngx_http_cache_purge_open_refused_link(ngx_err_t err)
 
 
 /*
- * One process-wide lock per state directory.  fcntl record locks are owned
- * by the process, not the descriptor, so forked workers inheriting the
- * descriptor cannot keep the lock after the master exits.  flock on the
- * directory itself would outlive the master through those inherited fds.
- * A failure sets *reason for the degraded boot that follows: without a
- * trustworthy lock there is no exclusive ownership of the state files.
+ * One open-file-description lock per state directory, acquired by the
+ * master on the descriptor anchored to the verified state directory.
+ * Linux OFD locks are inherited by the daemon fork and remain held until
+ * the final descriptor for that open file description closes: forked
+ * workers and cache helpers inherit only a reference, which their
+ * init_process close-only abandonment drops, while the daemon or
+ * foreground master keeps its own reference for the whole run.  A failure
+ * sets *reason for the degraded boot that follows; without a trustworthy
+ * lock there is no exclusive ownership of the state files.
  */
 static ngx_int_t
 ngx_http_cache_purge_state_lock(ngx_http_cache_purge_namespace_t *ns,
     ngx_uint_t *reason)
 {
 #if (NGX_WIN32)
-    ns->lock_fd = NGX_INVALID_FILE;
+    ns->registry->state_lock_fd = NGX_INVALID_FILE;
     return NGX_OK;
 #else
-    u_char      path[NGX_MAX_PATH + 1];
-    u_char     *p;
     ngx_fd_t    fd;
     ngx_file_info_t  fi;
     struct flock fl;
+    ngx_flag_t  created;
+#if !(NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char      path[NGX_MAX_PATH + 1];
+    size_t      len;
+#endif
 
-    if (ns->state_path->name.len + sizeof("/" NGX_CACHE_PURGE_LOCK_NAME)
-        > sizeof(path))
-    {
+#if !(NGX_CACHE_PURGE_HAVE_OFD_LOCK)
+    /*
+     * Never substitute legacy process-associated fcntl locks or an
+     * unverified flock backend: without OFD the namespace runs the
+     * explicit non-persistent degraded path.
+     */
+    ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                  "ngx_cache_purge: namespace \"%V\" has no fork-safe "
+                  "open-file-description lock backend on this platform; "
+                  "running the namespace non-persistent for this run",
+                  &ns->name);
+    *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
+    return NGX_ERROR;
+#else
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    /* A link at the lock name must not redirect the open or the lock. */
+    fd = ngx_http_cache_purge_state_open_at(
+             ns, (u_char *) NGX_CACHE_PURGE_LOCK_NAME,
+             NGX_FILE_RDWR|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+             |NGX_CACHE_PURGE_OPEN_NONBLOCK|O_EXCL,
+             NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    created = fd != NGX_INVALID_FILE;
+    if (!created && ngx_errno == NGX_EEXIST) {
+        fd = ngx_http_cache_purge_state_open_at(
+                 ns, (u_char *) NGX_CACHE_PURGE_LOCK_NAME,
+                 NGX_FILE_RDWR|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+                 |NGX_CACHE_PURGE_OPEN_NONBLOCK,
+                 NGX_FILE_OPEN, 0);
+    }
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot open namespace lock; "
+                      "running the namespace non-persistent for this run");
         *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
         return NGX_ERROR;
     }
-    p = ngx_snprintf(path, sizeof(path) - 1, "%V/%s",
-                     &ns->state_path->name, NGX_CACHE_PURGE_LOCK_NAME);
-    *p = '\0';
+#else
+    len = ns->state_path->name.len;
+    if (len + sizeof("/" NGX_CACHE_PURGE_LOCK_NAME) > sizeof(path)) {
+        *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
+        return NGX_ERROR;
+    }
+    ngx_memcpy(path, ns->state_path->name.data, len);
+    path[len] = '/';
+    ngx_memcpy(path + len + 1, NGX_CACHE_PURGE_LOCK_NAME,
+               sizeof(NGX_CACHE_PURGE_LOCK_NAME));
 
-    /* A link at the lock name must not redirect the open or the lock. */
     fd = ngx_open_file(path,
                        NGX_FILE_RDWR|NGX_CACHE_PURGE_OPEN_NOFOLLOW
                        |NGX_CACHE_PURGE_OPEN_NONBLOCK,
                        NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    created = 0;
     if (fd == NGX_INVALID_FILE) {
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
                       "ngx_cache_purge: cannot open namespace lock \"%s\"; "
@@ -430,12 +625,25 @@ ngx_http_cache_purge_state_lock(ngx_http_cache_purge_namespace_t *ns,
         *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
         return NGX_ERROR;
     }
+#endif
 
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR || !ngx_is_file(&fi)) {
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
+        || !ngx_http_cache_purge_state_file_trusted(&fi))
+    {
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
-                      "ngx_cache_purge: namespace lock \"%s\" is not a "
-                      "regular file; running the namespace non-persistent "
-                      "for this run", path);
+                      "ngx_cache_purge: namespace lock file is not a regular "
+                      "file owned by the nginx master with master-only "
+                      "access and no hard links; running the namespace "
+                      "non-persistent for this run");
+        (void) ngx_close_file(fd);
+        *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
+        return NGX_ERROR;
+    }
+
+    if (fchmod(fd, 0600) == -1) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot restrict namespace lock; "
+                      "running the namespace non-persistent for this run");
         (void) ngx_close_file(fd);
         *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
         return NGX_ERROR;
@@ -445,20 +653,24 @@ ngx_http_cache_purge_state_lock(ngx_http_cache_purge_namespace_t *ns,
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
 
-    if (fcntl(fd, F_SETLK, &fl) == -1) {
+    if (fcntl(fd, F_OFD_SETLK, &fl) == -1) {
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
                       "ngx_cache_purge: namespace \"%V\" is locked by another "
                       "live nginx master; a binary upgrade or a second "
                       "container using the same state directory is not "
-                      "supported; running the namespace non-persistent for "
-                      "this run", &ns->name);
+                      "supported; the cache is disabled and requests pass "
+                      "through", &ns->name);
         (void) ngx_close_file(fd);
         *reason = NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION;
         return NGX_ERROR;
     }
 
-    ns->lock_fd = fd;
+    ns->registry->lock_created = created;
+    ns->registry->lock_dev = (uint64_t) fi.st_dev;
+    ns->registry->lock_ino = (uint64_t) fi.st_ino;
+    ns->registry->state_lock_fd = fd;
     return NGX_OK;
+#endif
 #endif
 }
 
@@ -466,33 +678,104 @@ ngx_http_cache_purge_state_lock(ngx_http_cache_purge_namespace_t *ns,
 static void
 ngx_http_cache_purge_state_unlock(ngx_http_cache_purge_namespace_t *ns)
 {
-#if !(NGX_WIN32)
+#if (NGX_CACHE_PURGE_HAVE_OFD_LOCK)
     struct flock fl;
 #endif
 
-    if (ns->lock_fd == NGX_INVALID_FILE) {
+    if (ns->registry == NULL
+        || ns->registry->state_lock_fd == NGX_INVALID_FILE)
+    {
         return;
     }
 
-#if !(NGX_WIN32)
+#if (NGX_CACHE_PURGE_HAVE_OFD_LOCK)
     ngx_memzero(&fl, sizeof(fl));
     fl.l_type = F_UNLCK;
     fl.l_whence = SEEK_SET;
-    (void) fcntl(ns->lock_fd, F_SETLK, &fl);
+    (void) fcntl(ns->registry->state_lock_fd, F_OFD_SETLK, &fl);
 #endif
 
-    if (ngx_close_file(ns->lock_fd) == NGX_FILE_ERROR) {
+    if (ngx_close_file(ns->registry->state_lock_fd) == NGX_FILE_ERROR) {
         ngx_log_error(NGX_LOG_ALERT, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot close the state lock for "
                       "namespace \"%V\"", &ns->name);
     }
-    ns->lock_fd = NGX_INVALID_FILE;
+    ns->registry->state_lock_fd = NGX_INVALID_FILE;
+    ns->registry->lock_dev = 0;
+    ns->registry->lock_ino = 0;
 }
 
 
 static ngx_int_t
 ngx_http_cache_purge_running_create(ngx_http_cache_purge_namespace_t *ns)
 {
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char           path[96], tmp[128];
+    ngx_fd_t         fd;
+    ngx_int_t        rc;
+
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_RUNNING_SUFFIX,
+                                        0, path, sizeof(path) - 1)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    /*
+     * Publish the dirty marker atomically: a crash must leave the previous
+     * marker in place, never a half-created or deleted one.  Both names are
+     * resolved only below the verified directory descriptor, the temporary
+     * file is created with O_EXCL, and the rename is descriptor-relative
+     * and replaces whatever sits at the marker name (a planted link
+     * included), so nothing can redirect the write.
+     */
+    if (ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_TMP_SUFFIX,
+                                        ngx_pid, tmp, sizeof(tmp) - 1)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    fd = ngx_http_cache_purge_state_open_at(
+             ns, tmp, NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+             NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot create a running marker for "
+                      "namespace \"%V\" in \"%V\"", &ns->name,
+                      &ns->state_path->name);
+        return NGX_ERROR;
+    }
+
+    rc = NGX_OK;
+    if (fchmod(fd, 0600) == -1 || fsync(fd) == -1
+        || ngx_close_file(fd) == NGX_FILE_ERROR)
+    {
+        rc = NGX_ERROR;
+    }
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot sync the running marker of "
+                      "namespace \"%V\"", &ns->name);
+        (void) ngx_http_cache_purge_state_unlink(ns, tmp);
+        return NGX_ERROR;
+    }
+
+    if (ngx_http_cache_purge_state_rename(ns, tmp, path) != NGX_OK) {
+        ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot replace \"%s\"", path);
+        (void) ngx_http_cache_purge_state_unlink(ns, tmp);
+        return NGX_ERROR;
+    }
+
+    ns->registry->running_created = 1;
+    return ngx_http_cache_purge_sync_state_dir(ns);
+#else
     u_char      path[NGX_MAX_PATH + 1];
     ngx_file_t  file;
 
@@ -549,12 +832,33 @@ failed:
     }
     (void) ngx_delete_file(file.name.data);
     return NGX_ERROR;
+#endif
 }
 
 
 static ngx_int_t
 ngx_http_cache_purge_running_remove(ngx_http_cache_purge_namespace_t *ns)
 {
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char  path[96];
+
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_RUNNING_SUFFIX,
+                                        0, path, sizeof(path) - 1)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    if (unlinkat(ns->registry->state_dir_fd, (char *) path, 0) == -1) {
+        return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+    }
+
+    return ngx_http_cache_purge_sync_state_dir(ns);
+#else
     u_char  path[NGX_MAX_PATH + 1];
 
     if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_RUNNING_SUFFIX,
@@ -569,7 +873,50 @@ ngx_http_cache_purge_running_remove(ngx_http_cache_purge_namespace_t *ns)
     }
 
     return ngx_http_cache_purge_sync_state_dir(ns);
+#endif
 }
+
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+/*
+ * Iterate the state directory through a private duplicate of the anchored
+ * descriptor; the held descriptor's offset is untouched and the duplicate
+ * is close-on-exec.  The caller closes the ngx_dir_t as usual.
+ */
+static ngx_int_t
+ngx_http_cache_purge_state_dir_open(ngx_http_cache_purge_namespace_t *ns,
+    ngx_dir_t *dir)
+{
+    ngx_fd_t  fd;
+
+#ifdef F_DUPFD_CLOEXEC
+    fd = fcntl(ns->registry->state_dir_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd == NGX_INVALID_FILE) {
+        return NGX_ERROR;
+    }
+#else
+    fd = fcntl(ns->registry->state_dir_fd, F_DUPFD, 0);
+    if (fd == NGX_INVALID_FILE
+        || fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
+    {
+        if (fd != NGX_INVALID_FILE) {
+            (void) ngx_close_file(fd);
+        }
+        return NGX_ERROR;
+    }
+#endif
+
+    ngx_memzero(dir, sizeof(*dir));
+    dir->dir = fdopendir(fd);
+    if (dir->dir == NULL) {
+        (void) ngx_close_file(fd);
+        return NGX_ERROR;
+    }
+
+    rewinddir(dir->dir);
+    return NGX_OK;
+}
+#endif
 
 
 static ngx_int_t
@@ -581,9 +928,18 @@ ngx_http_cache_purge_running_exists(ngx_http_cache_purge_namespace_t *ns)
     size_t     len, nlen, tlen;
     ngx_int_t  found;
 
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return 0;
+    }
+    if (ngx_http_cache_purge_state_dir_open(ns, &dir) == NGX_ERROR) {
+        return 1;
+    }
+#else
     if (ngx_open_dir(&ns->state_path->name, &dir) == NGX_ERROR) {
         return ngx_errno == NGX_ENOENT ? 0 : 1;
     }
+#endif
 
     tlen = ngx_http_cache_purge_state_token(ns, token);
     len = sizeof(".running") - 1;
@@ -625,13 +981,22 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 {
     ngx_dir_t  dir;
     u_char     token[65];
-    u_char     path[NGX_MAX_PATH + 1];
+    u_char     namebuf[96];
     u_char    *name;
     size_t     len, nlen, tlen;
 
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return;
+    }
+    if (ngx_http_cache_purge_state_dir_open(ns, &dir) == NGX_ERROR) {
+        return;
+    }
+#else
     if (ngx_open_dir(&ns->state_path->name, &dir) == NGX_ERROR) {
         return;
     }
+#endif
 
     tlen = ngx_http_cache_purge_state_token(ns, token);
     len = sizeof(".running") - 1;
@@ -658,13 +1023,30 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
             continue;
         }
 
-        if (ns->state_path->name.len + 1 + nlen + 1 <= sizeof(path)) {
-            ngx_memcpy(path, ns->state_path->name.data,
-                       ns->state_path->name.len);
-            path[ns->state_path->name.len] = '/';
-            ngx_memcpy(path + ns->state_path->name.len + 1, name, nlen);
-            path[ns->state_path->name.len + 1 + nlen] = '\0';
-            (void) ngx_delete_file(path);
+        if (nlen + 1 <= sizeof(namebuf)) {
+            ngx_memcpy(namebuf, name, nlen);
+            namebuf[nlen] = '\0';
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+            (void) ngx_http_cache_purge_state_unlink(ns, namebuf);
+#else
+            if (ns->state_path->name.len + 1 + nlen + 1
+                <= sizeof(namebuf) + NGX_MAX_PATH)
+            {
+                u_char  path[NGX_MAX_PATH + 1];
+
+                if (ns->state_path->name.len + 1 + nlen + 1
+                    <= sizeof(path))
+                {
+                    ngx_memcpy(path, ns->state_path->name.data,
+                               ns->state_path->name.len);
+                    path[ns->state_path->name.len] = '/';
+                    ngx_memcpy(path + ns->state_path->name.len + 1, name,
+                               nlen);
+                    path[ns->state_path->name.len + 1 + nlen] = '\0';
+                    (void) ngx_delete_file(path);
+                }
+            }
+#endif
         }
     }
 
@@ -1016,7 +1398,7 @@ ngx_http_cache_purge_lineage_check(ngx_http_cache_purge_namespace_t *ns,
 
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
         || !ngx_is_file(&fi) || ngx_file_size(&fi) != NGX_CACHE_PURGE_LINEAGE_SIZE
-        || fi.st_uid != geteuid()
+        || fi.st_uid != geteuid() || fi.st_nlink != 1
         || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0)
     {
         (void) ngx_close_file(fd);
@@ -1383,7 +1765,7 @@ ngx_http_cache_purge_lease_check(ngx_http_cache_purge_namespace_t *ns,
     }
 
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
-        || !ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || !ngx_is_file(&fi) || fi.st_uid != geteuid() || fi.st_nlink != 1
         || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0
         || ngx_file_size(&fi) < (off_t) NGX_CACHE_PURGE_LEASE_FIXED + 4
         || ngx_file_size(&fi) > (off_t) sizeof(record))
@@ -1479,6 +1861,9 @@ ngx_http_cache_purge_snapshot_load(ngx_http_cache_purge_namespace_t *ns,
     size_t           offset, want;
     off_t            file_size;
     ngx_file_info_t  fi;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char           name[96];
+#endif
 
     *out = NULL;
     *out_len = 0;
@@ -1489,10 +1874,25 @@ ngx_http_cache_purge_snapshot_load(ngx_http_cache_purge_namespace_t *ns,
         return NGX_ERROR;
     }
 
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
+                                        0, name, sizeof(name) - 1)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    fd = ngx_http_cache_purge_state_open_at(
+             ns, name,
+             NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+             |NGX_CACHE_PURGE_OPEN_NONBLOCK,
+             NGX_FILE_OPEN, 0);
+#else
     fd = ngx_open_file(path,
                        NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
                        |NGX_CACHE_PURGE_OPEN_NONBLOCK,
                        NGX_FILE_OPEN, 0);
+#endif
     if (fd == NGX_INVALID_FILE) {
         if (ngx_http_cache_purge_open_refused_link(ngx_errno)) {
             ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, ngx_errno,
@@ -1506,6 +1906,7 @@ ngx_http_cache_purge_snapshot_load(ngx_http_cache_purge_namespace_t *ns,
 
     if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR
         || !ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || fi.st_nlink != 1
         || (fi.st_mode & (S_IRWXG|S_IRWXO)) != 0)
     {
         (void) ngx_close_file(fd);
@@ -1602,9 +2003,10 @@ ngx_http_cache_purge_insert_rule(ngx_slab_pool_t *slab,
 
 static ngx_int_t
 ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
-    ngx_slab_pool_t *slab, u_char *buf, size_t file_size, ngx_flag_t *too_large)
+    ngx_slab_pool_t *slab, u_char *buf, size_t file_size, ngx_flag_t *too_large,
+    ngx_http_cache_purge_generation_t *target)
 {
-    ngx_http_cache_purge_generation_t *state = ns->shared;
+    ngx_http_cache_purge_generation_t *state = target;
     ngx_str_t                          key;
     uint64_t                           baseline, serial, generation;
     uint32_t                           count, kind, crc, stored;
@@ -1735,6 +2137,10 @@ ngx_http_cache_purge_generation_persist_locked(
     u_char                             path[NGX_MAX_PATH + 1];
     u_char                             tmp[NGX_MAX_PATH + 1];
     u_char                             keybuf[NGX_CACHE_PURGE_LOGICAL_KEY_MAX + 1];
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char                             name[96];
+    u_char                             tmpname[128];
+#endif
     u_char                            *buf, *p;
     ngx_fd_t                           fd;
     ngx_int_t                          rc;
@@ -1851,6 +2257,44 @@ ngx_http_cache_purge_generation_persist_locked(
     ngx_crc32_final(crc);
     (void) ngx_http_cache_purge_put32(buf + NGX_CACHE_PURGE_STATE_CRC, crc);
 
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
+                                        0, path, sizeof(path) - 1)
+        != NGX_OK
+        || ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
+                                           0, name, sizeof(name) - 1)
+        != NGX_OK
+        || ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_TMP_SUFFIX,
+                                           ngx_pid, tmpname,
+                                           sizeof(tmpname) - 1)
+        != NGX_OK)
+    {
+        ngx_free(buf);
+        return NGX_ERROR;
+    }
+    ngx_memcpy(tmp, tmpname, sizeof(tmpname));
+
+    /*
+     * The temporary name is predictable, so it must never be opened with
+     * O_TRUNC: a planted symbolic link would truncate and overwrite its
+     * target.  Unlink removes a stale file or a link itself without
+     * following it, and O_EXCL then refuses to follow or reuse anything
+     * that appears in between; that race can only fail the snapshot, which
+     * leaves the dirty marker for the next start.  Both names resolve only
+     * below the verified state directory descriptor.
+     */
+    (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+    fd = ngx_http_cache_purge_state_open_at(
+             ns, tmpname,
+             NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+             NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot create \"%s\"", tmp);
+        ngx_free(buf);
+        return NGX_ERROR;
+    }
+#else
     if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
                                         0, path, sizeof(path) - 1)
         != NGX_OK
@@ -1862,10 +2306,10 @@ ngx_http_cache_purge_generation_persist_locked(
         return NGX_ERROR;
     }
 
-#if (NGX_WIN32)
+# if (NGX_WIN32)
     fd = ngx_open_file(tmp, NGX_FILE_WRONLY|NGX_FILE_TRUNCATE,
                        NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
-#else
+# else
     /*
      * The master may run as root while the state directory is writable by
      * the worker user.  The temporary name is predictable, so it must never
@@ -1879,13 +2323,14 @@ ngx_http_cache_purge_generation_persist_locked(
     fd = ngx_open_file(tmp,
                        NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
                        NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
-#endif
+# endif
     if (fd == NGX_INVALID_FILE) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot create \"%s\"", tmp);
         ngx_free(buf);
         return NGX_ERROR;
     }
+#endif
 
     written = 0;
     rc = NGX_OK;
@@ -1914,7 +2359,11 @@ ngx_http_cache_purge_generation_persist_locked(
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot write \"%s\"", tmp);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+#else
         (void) ngx_delete_file(tmp);
+#endif
         ngx_free(buf);
         return NGX_ERROR;
     }
@@ -1923,7 +2372,11 @@ ngx_http_cache_purge_generation_persist_locked(
 
     if (trylock) {
         if (!ngx_shmtx_trylock(&slab->mutex)) {
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+            (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+#else
             (void) ngx_delete_file(tmp);
+#endif
             return NGX_AGAIN;
         }
     } else {
@@ -1933,18 +2386,30 @@ ngx_http_cache_purge_generation_persist_locked(
     if (state->serial != serial) {
         /* A newer invalidation owns the snapshot. */
         ngx_shmtx_unlock(&slab->mutex);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+#else
         (void) ngx_delete_file(tmp);
+#endif
         return trylock ? NGX_AGAIN : NGX_OK;
     }
 
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    rc = ngx_http_cache_purge_state_rename(ns, tmpname, name);
+#else
     rc = ngx_rename_file(tmp, path) != NGX_FILE_ERROR ? NGX_OK : NGX_ERROR;
+#endif
 
     ngx_shmtx_unlock(&slab->mutex);
 
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot replace \"%s\"", path);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+#else
         (void) ngx_delete_file(tmp);
+#endif
         return NGX_ERROR;
     }
 
@@ -2083,13 +2548,16 @@ ngx_http_cache_purge_epoch_digits(u_char epoch[10], ngx_log_t *log)
 
 static ngx_int_t
 ngx_http_cache_purge_generation_new_epoch(
-    ngx_http_cache_purge_namespace_t *ns, u_char epoch[10], u_char spare[10])
+    ngx_http_cache_purge_namespace_t *ns, u_char epoch[10], u_char spare[10],
+    ngx_http_cache_purge_generation_t *target)
 {
-    ngx_http_cache_purge_generation_t  *state = ns->shared;
     u_char                              path[NGX_MAX_PATH + 1];
     ngx_fd_t                            fd;
     ngx_int_t                           rc;
     unsigned                            tries;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char                              name[16];
+#endif
 
 #if (NGX_WIN32)
     ngx_file_t  file;
@@ -2113,7 +2581,7 @@ ngx_http_cache_purge_generation_new_epoch(
         return NGX_ERROR;
     }
 
-    ngx_memcpy(state->epoch, file.name.data + file.name.len - 10, 10);
+    ngx_memcpy(target->epoch, file.name.data + file.name.len - 10, 10);
     return NGX_OK;
 #else
     /*
@@ -2122,6 +2590,21 @@ ngx_http_cache_purge_generation_new_epoch(
      * tried first and the spare covers an O_EXCL collision.  O_EXCL plus
      * O_NOFOLLOW refuses links and races.
      */
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(name, epoch, 10);
+    name[10] = '\0';
+
+    for (tries = 0; ; ) {
+        fd = ngx_http_cache_purge_state_open_at(
+                 ns, name, NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+                 NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+        if (fd != NGX_INVALID_FILE) {
+            break;
+        }
+#else
     if (ns->state_path->name.len + 1 + 10 + 1 > sizeof(path)) {
         return NGX_ERROR;
     }
@@ -2137,6 +2620,7 @@ ngx_http_cache_purge_generation_new_epoch(
         if (fd != NGX_INVALID_FILE) {
             break;
         }
+#endif
         if (tries != 0) {
             /*
              * The primary candidate already collided, so the caller's
@@ -2164,8 +2648,13 @@ ngx_http_cache_purge_generation_new_epoch(
             return NGX_ERROR;
         }
         tries++;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        ngx_memcpy(name, spare, 10);
+    }
+#else
         ngx_memcpy(path + ns->state_path->name.len + 1, spare, 10);
     }
+#endif
 
     if (tries != 0) {
         /* the spare marker was the one created */
@@ -2187,7 +2676,11 @@ ngx_http_cache_purge_generation_new_epoch(
                       "requests pass through without caching until nginx "
                       "is restarted", path, &ns->name);
         (void) ngx_close_file(fd);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, name);
+#else
         (void) ngx_delete_file(path);
+#endif
         return NGX_ABORT;
     }
 
@@ -2197,7 +2690,11 @@ ngx_http_cache_purge_generation_new_epoch(
                       "of namespace \"%V\"; the cache is disabled and "
                       "requests pass through without caching until nginx "
                       "is restarted", path, &ns->name);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, name);
+#else
         (void) ngx_delete_file(path);
+#endif
         return NGX_ABORT;
     }
 
@@ -2208,11 +2705,21 @@ ngx_http_cache_purge_generation_new_epoch(
                       "namespace \"%V\" after creating the new epoch; the "
                       "cache is disabled and requests pass through without "
                       "caching until nginx is restarted", &ns->name);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        (void) ngx_http_cache_purge_state_unlink(ns, name);
+#else
         (void) ngx_delete_file(path);
+#endif
         return NGX_ABORT;
     }
 
-    ngx_memcpy(state->epoch, epoch, 10);
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    ns->registry->epoch_created = 1;
+    ngx_memcpy(ns->registry->epoch_name, epoch, 10);
+    ns->registry->epoch_name[10] = '\0';
+#endif
+
+    ngx_memcpy(target->epoch, epoch, 10);
     return NGX_OK;
 #endif
 }
@@ -2222,37 +2729,66 @@ ngx_http_cache_purge_generation_new_epoch(
 /*
  * The snapshot and the dirty marker decide which cache entries stay
  * reachable, and the master writes them with its own privileges.  Only the
- * master user may therefore own or write the directory.  The path itself may
- * be a symbolic link or a mount point, so it is checked, not resolved.
+ * master user may therefore own or write the directory.  The configured
+ * path may be a symbolic link or a mount point, so it is used only for
+ * this initial open: everything later resolves through the verified
+ * directory descriptor, whose device and identity were authenticated here.
  */
 static ngx_int_t
 ngx_http_cache_purge_state_dir_prepare(ngx_http_cache_purge_namespace_t *ns)
 {
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
     u_char           path[NGX_MAX_PATH + 1];
+    size_t           len;
+    ngx_fd_t         fd;
     ngx_file_info_t  fi;
+    ngx_uint_t       mode;
 
-    if (ns->state_path->name.len + 1 > sizeof(path)) {
+    if (ns->registry == NULL) {
         return NGX_ERROR;
     }
 
-    ngx_memcpy(path, ns->state_path->name.data, ns->state_path->name.len);
-    path[ns->state_path->name.len] = '\0';
-
-    if (ngx_create_dir(path, 0700) == NGX_FILE_ERROR
-        && ngx_errno != NGX_EEXIST)
-    {
-        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
-                      "ngx_cache_purge: cannot create state directory \"%s\" "
-                      "of namespace \"%V\"; running the namespace "
-                      "non-persistent for this run", path, &ns->name);
+    len = ns->state_path->name.len;
+    if (len == 0 || len + 1 > sizeof(path)) {
         return NGX_ERROR;
     }
 
-    if (ngx_file_info(path, &fi) == NGX_FILE_ERROR || !ngx_is_dir(&fi)) {
+    ngx_memcpy(path, ns->state_path->name.data, len);
+    path[len] = '\0';
+
+    if (ngx_create_dir(path, 0700) == NGX_FILE_ERROR) {
+        if (ngx_errno != NGX_EEXIST) {
+            ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                          "ngx_cache_purge: cannot create state directory "
+                          "\"%s\" of namespace \"%V\"; running the namespace "
+                          "non-persistent for this run", path, &ns->name);
+            return NGX_ERROR;
+        }
+    } else {
+        ns->registry->dir_created = 1;
+    }
+
+    mode = NGX_FILE_RDONLY|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+           |NGX_CACHE_PURGE_OPEN_NONBLOCK|O_DIRECTORY;
+#ifdef O_CLOEXEC
+    mode |= O_CLOEXEC;
+#endif
+    fd = ngx_openat_file(NGX_AT_FDCWD, path, mode, NGX_FILE_OPEN, 0);
+    if (fd == NGX_INVALID_FILE) {
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
-                      "ngx_cache_purge: state path \"%s\" of namespace \"%V\" "
-                      "is not a directory; running the namespace "
+                      "ngx_cache_purge: cannot open state path \"%s\" of "
+                      "namespace \"%V\" as a directory without following a "
+                      "symbolic link; running the namespace non-persistent "
+                      "for this run", path, &ns->name);
+        return NGX_ERROR;
+    }
+
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR || !ngx_is_dir(&fi)) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: state path \"%s\" of namespace "
+                      "\"%V\" is not a directory; running the namespace "
                       "non-persistent for this run", path, &ns->name);
+        (void) ngx_close_file(fd);
         return NGX_ERROR;
     }
 
@@ -2261,14 +2797,49 @@ ngx_http_cache_purge_state_dir_prepare(ngx_http_cache_purge_namespace_t *ns)
                       "ngx_cache_purge: state directory \"%s\" of namespace "
                       "\"%V\" must be owned by the user running the nginx "
                       "master (uid %ui) and not be writable by its group or "
-                      "others; running the namespace non-persistent for this "
-                      "run, fix the owner and mode and restart nginx to "
+                      "others; running the namespace non-persistent for "
+                      "this run, fix the owner and mode and restart nginx to "
                       "re-enable persistence", path, &ns->name,
                       (ngx_uint_t) geteuid());
+        (void) ngx_close_file(fd);
         return NGX_ERROR;
     }
 
-    return NGX_OK;
+    ns->registry->dev = (uint64_t) fi.st_dev;
+    ns->registry->ino = (uint64_t) fi.st_ino;
+    ns->registry->dir_mode = (uint32_t) (fi.st_mode & 0777);
+    ns->registry->state_dir_fd = fd;
+
+    if ((fi.st_mode & 077) != 0) {
+        /*
+         * Group/other access is not required for any supported use and only
+         * widens the window in which an unrelated process can observe or
+         * reach the directory entries; tighten it to the master-only form
+         * and remember the original mode for rollback.
+         */
+        if (fchmod(fd, 0700) == -1) {
+            ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                          "ngx_cache_purge: cannot restrict the state "
+                          "directory of namespace \"%V\"; running the "
+                          "namespace non-persistent for this run", &ns->name);
+            (void) ngx_close_file(fd);
+            ns->registry->state_dir_fd = NGX_INVALID_FILE;
+            ns->registry->dev = 0;
+            ns->registry->ino = 0;
+            return NGX_ERROR;
+        }
+        ns->registry->dir_mode_changed = 1;
+    }
+
+    ns->registry->persistent = NGX_CACHE_PURGE_HAVE_OFD_LOCK;
+
+    return ngx_http_cache_purge_persistence_transition(
+               ns->registry, NGX_CACHE_PURGE_REGISTRY_NEW,
+               NGX_CACHE_PURGE_REGISTRY_VERIFIED);
+#else
+    (void) ns;
+    return NGX_ERROR;
+#endif
 }
 #endif
 
@@ -2333,114 +2904,118 @@ static const ngx_str_t  ngx_http_cache_purge_degraded_reasons[] = {
 };
 
 
+
+
 /*
- * Run without persistence: no state lock, no snapshot restore or write, and
- * no watchdog persistence for this namespace.  The in-memory epoch keeps
- * invalidation semantics intact.
- *
- * Recovery is the operator's boundary, not the untrusted directory's: a
- * degraded run invalidates in memory only, so automatic restore must stay
- * forbidden after it.  The run revokes restore by poisoning the trusted
- * lineage record, which lives outside the state directory and cannot be
- * rolled back by whoever made the directory untrusted.  When that record
- * cannot be written reliably (the parent directory is not provably
- * master-private), the namespace is disabled and passes through instead:
- * nothing mutates, so the previous snapshot stays safe to restore.
- *
- * The epoch was drawn before any state-directory writes (no entropy source
- * is touched here).  On Windows there is no CSPRNG epoch source in this
- * module, and caching under a predictable epoch would make previously
- * invalidated entries reachable again, so a degraded namespace disables
- * its cache and passes through instead.
+ * Free the restore plan's slab-allocated rules.  The plan struct itself
+ * lives in the cycle pool and vanishes with it.
  */
-static ngx_int_t
-ngx_http_cache_purge_namespace_degraded_boot(ngx_http_cache_purge_namespace_t *ns,
-    ngx_uint_t reason, u_char epoch[10])
+static void
+ngx_http_cache_purge_boot_plan_free(ngx_http_cache_purge_namespace_t *ns)
 {
-    ngx_http_cache_purge_generation_t  *state = ns->shared;
+    ngx_http_cache_purge_persistence_t *registry = ns->registry;
+    ngx_http_cache_purge_boot_plan_t   *plan;
+    ngx_http_cache_purge_generation_t  *restore;
+    ngx_http_cache_purge_rule_t        *node, *next;
+    ngx_slab_pool_t                    *slab;
 
-#if (NGX_WIN32)
-    return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
-#else
-    if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
-        || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
-    {
-        return ngx_http_cache_purge_namespace_disable_cache(ns, reason);
+    if (registry == NULL || registry->plan == NULL) {
+        return;
     }
-#endif
 
-    ngx_http_cache_purge_generation_reset(state);
-    state->baseline = state->serial = 1;
-    state->full = 0;
-    ngx_memcpy(state->epoch, epoch, 10);
+    plan = registry->plan;
+    restore = plan->restore;
 
-    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
-    ns->degraded_reason = reason;
-    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
-    state->degraded_reason = reason;
+    if (restore != NULL) {
+        slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
+        ngx_shmtx_lock(&slab->mutex);
+        for (node = restore->allocated; node != NULL; node = next) {
+            next = node->allocated;
+            ngx_slab_free_locked(slab, node);
+        }
+        for (node = restore->garbage; node != NULL; node = next) {
+            next = node->allocated;
+            ngx_slab_free_locked(slab, node);
+        }
+        ngx_shmtx_unlock(&slab->mutex);
+        plan->restore = NULL;
+    }
 
-    ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
-                  "ngx_cache_purge: namespace \"%V\": running "
-                  "non-persistent for this run (%V); snapshot restore and "
-                  "write, the state lock and the shutdown watchdog are "
-                  "skipped, the trusted lineage record now forbids "
-                  "automatic restore until the operator resets the state, "
-                  "cache invalidation keeps working in memory",
-                  &ns->name,
-                  &ngx_http_cache_purge_degraded_reasons[
-                      reason < sizeof(ngx_http_cache_purge_degraded_reasons)
-                                 / sizeof(ngx_http_cache_purge_degraded_reasons[0]) - 1
-                      ? reason
-                      : sizeof(ngx_http_cache_purge_degraded_reasons)
-                        / sizeof(ngx_http_cache_purge_degraded_reasons[0]) - 1]);
+    plan->restore_valid = 0;
+    registry->plan = NULL;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_boot_plan_alloc(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_http_cache_purge_boot_plan_t  *plan;
+
+    plan = ngx_pcalloc(ns->pool, sizeof(*plan));
+    if (plan == NULL) {
+        return NGX_ERROR;
+    }
+
+    plan->outcome = NGX_CACHE_PURGE_BOOT_PERSISTENT;
+    plan->restore = ngx_pcalloc(ns->pool, sizeof(*plan->restore));
+    if (plan->restore == NULL) {
+        return NGX_ERROR;
+    }
+    plan->restore->baseline = plan->restore->serial = 1;
+
+    ns->registry->plan = plan;
     return NGX_OK;
 }
 
 
 /*
- * A trusted-path failure after the state lock was taken: release the lock
- * and fall back to a non-persistent run with the epoch candidates that
- * were drawn before any state-directory writes.
+ * Release descriptors a namespace acquired while its plan still allows it
+ * to back out.  Used when a plan degrades or disables after verification
+ * or locking: the namespace ends the boot owning nothing.
  */
-static ngx_int_t
-ngx_http_cache_purge_namespace_boot_fail(ngx_http_cache_purge_namespace_t *ns,
-    ngx_uint_t reason, u_char epoch[10])
+static void
+ngx_http_cache_purge_boot_release(ngx_http_cache_purge_namespace_t *ns)
 {
+    ngx_http_cache_purge_persistence_t  *registry = ns->registry;
+
     ngx_http_cache_purge_state_unlock(ns);
-    return ngx_http_cache_purge_namespace_degraded_boot(ns, reason, epoch);
+
+    if (registry->state_dir_fd != NGX_INVALID_FILE) {
+        (void) ngx_close_file(registry->state_dir_fd);
+        registry->state_dir_fd = NGX_INVALID_FILE;
+        registry->dev = 0;
+        registry->ino = 0;
+    }
+
+    if (registry->phase == NGX_CACHE_PURGE_REGISTRY_VERIFIED
+        || registry->phase == NGX_CACHE_PURGE_REGISTRY_LOCKED)
+    {
+        (void) ngx_http_cache_purge_persistence_transition(
+            registry, registry->phase,
+            NGX_CACHE_PURGE_REGISTRY_FAILED);
+    }
+
+    registry->persistent = 0;
 }
 
 
+/*
+ * Phase A: every fallible decision except the durable precommits, before
+ * any namespace publishes an outcome.  Only a missing shared state is
+ * fatal; environment problems select the degraded or disabled outcome.
+ */
 static ngx_int_t
-ngx_http_cache_purge_generation_boot_namespace(
-    ngx_http_cache_purge_namespace_t *ns, ngx_flag_t same_uid)
+ngx_http_cache_purge_boot_preflight(ngx_http_cache_purge_namespace_t *ns,
+    ngx_flag_t same_uid)
 {
-    ngx_http_cache_purge_generation_t  *state = ns->shared;
-    ngx_slab_pool_t                    *slab;
-    ngx_flag_t                          too_large;
-    ngx_uint_t                          reason;
-    /* Epoch candidates; drawn from the OS CSPRNG on POSIX before any
-     * state-directory write.  Unused on Windows, where epoch naming keeps
-     * the legacy temp-file form and a degraded run disables the cache. */
-    u_char                              probe[10];
-    u_char                              spare[10];
-#if !(NGX_WIN32)
-    ngx_int_t                           lineage;
-    u_char                              lease_epoch[10];
-    uint64_t                            lease_serial, lease_baseline;
-#endif
-    ngx_int_t                           rc;
+    ngx_http_cache_purge_boot_plan_t  *plan = ns->registry->plan;
 
-    if (state == NULL) {
+    if (ns->shared == NULL) {
         ngx_log_error(NGX_LOG_EMERG, ns->zone->shm.log, 0,
                       "ngx_cache_purge: namespace \"%V\" has no shared state; "
                       "restart nginx", &ns->name);
         return NGX_ERROR;
     }
-
-    slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
-
-    too_large = 0;
 
 #if !(NGX_WIN32)
     /*
@@ -2449,12 +3024,14 @@ ngx_http_cache_purge_generation_boot_namespace(
      * namespace is disabled without leaving a single artifact on disk.
      * The spare covers an O_EXCL collision; no later step needs entropy.
      */
-    if (ngx_http_cache_purge_epoch_digits(probe, ns->zone->shm.log) != NGX_OK
-        || ngx_http_cache_purge_epoch_digits(spare, ns->zone->shm.log)
+    if (ngx_http_cache_purge_epoch_digits(plan->probe, ns->zone->shm.log)
+        != NGX_OK
+        || ngx_http_cache_purge_epoch_digits(plan->spare, ns->zone->shm.log)
            != NGX_OK)
     {
-        return ngx_http_cache_purge_namespace_disable_cache(
-            ns, NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY;
+        return NGX_OK;
     }
 
     if (same_uid) {
@@ -2469,8 +3046,9 @@ ngx_http_cache_purge_generation_boot_namespace(
                       "processes run as the same user (uid %ui), so persisted "
                       "state cannot be trusted; running non-persistent for "
                       "this run", &ns->name, (ngx_uint_t) geteuid());
-        return ngx_http_cache_purge_namespace_degraded_boot(
-            ns, NGX_CACHE_PURGE_DEGRADED_SAME_UID, probe);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_SAME_UID;
+        return NGX_OK;
     }
 
     if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK) {
@@ -2491,67 +3069,117 @@ ngx_http_cache_purge_generation_boot_namespace(
                       "and persistence commits are skipped, fix the parent "
                       "directory and reset the state to re-enable them",
                       &ns->name, (ngx_uint_t) geteuid());
-        (void) ngx_http_cache_purge_state_dir_prepare(ns);
-        (void) ngx_http_cache_purge_running_create(ns);
-        return ngx_http_cache_purge_namespace_disable_cache(
-            ns, NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY;
+        return NGX_OK;
     }
 
     if (ngx_http_cache_purge_state_dir_prepare(ns) != NGX_OK) {
-        return ngx_http_cache_purge_namespace_degraded_boot(
-            ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+        return NGX_OK;
+    }
+
+    if (!ns->registry->persistent) {
+        /*
+         * The verified descriptor backend exists but no fork-safe OFD lock
+         * backend is available on this platform; run the explicit
+         * non-persistent degraded path instead of substituting a weaker
+         * lock.
+         */
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\" has no fork-safe "
+                      "open-file-description lock backend on this platform; "
+                      "running the namespace non-persistent for this run",
+                      &ns->name);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_LOCK_UNAVAILABLE;
+        return NGX_OK;
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+/*
+ * Phase B: acquire the OFD state lock for every namespace still planning
+ * to persist.  Contention selects the disabled outcome; other lock
+ * failures the degraded one.
+ */
+static ngx_int_t
+ngx_http_cache_purge_boot_lock(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_http_cache_purge_boot_plan_t  *plan = ns->registry->plan;
+    ngx_uint_t                         reason;
+
+    if (plan->outcome != NGX_CACHE_PURGE_BOOT_PERSISTENT) {
+        return NGX_OK;
     }
 
     if (ngx_http_cache_purge_state_lock(ns, &reason) != NGX_OK) {
+        ngx_http_cache_purge_boot_release(ns);
         if (reason == NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION) {
             /*
              * Another live master owns the state: refuse to mutate at all
              * and pass through instead.
              */
-            return ngx_http_cache_purge_namespace_disable_cache(
-                ns, NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION);
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+            plan->reason = NGX_CACHE_PURGE_DEGRADED_LOCK_CONTENTION;
+        } else {
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+            plan->reason = reason;
         }
-        return ngx_http_cache_purge_namespace_degraded_boot(ns, reason,
-                                                            probe);
+        return NGX_OK;
+    }
+
+#if (NGX_CACHE_PURGE_HAVE_OFD_LOCK)
+    if (ngx_http_cache_purge_persistence_transition(
+            ns->registry, NGX_CACHE_PURGE_REGISTRY_VERIFIED,
+            NGX_CACHE_PURGE_REGISTRY_LOCKED)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
     }
 #endif
 
-    ns->boot_dirty = ngx_http_cache_purge_running_exists(ns);
+    return NGX_OK;
+}
 
-    if (ns->boot_dirty) {
-        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
-                      "ngx_cache_purge: namespace \"%V\" was not shut down "
-                      "cleanly; rotating its epoch", &ns->name);
 
-        /*
-         * Recreate the current marker before sweeping legacy markers.  A
-         * crash anywhere below must still leave a dirty namespace so the
-         * next start rotates instead of restoring the pre-crash snapshot.
-         */
-        if (ngx_http_cache_purge_running_create(ns) != NGX_OK) {
-            ngx_http_cache_purge_state_unlock(ns);
-            return ngx_http_cache_purge_namespace_disable_cache(
-                ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
-        }
-        ngx_http_cache_purge_running_clear_all(ns);
-        ngx_http_cache_purge_generation_reset(state);
-        state->baseline = state->serial = 1;
-        state->full = 0;
+/*
+ * Phase B2: decide restore, rotation, or cold start for every persistent
+ * namespace.  The snapshot is loaded exactly once and parsed into the
+ * plan; the shared state stays untouched until the global commit point.
+ */
+static ngx_int_t
+ngx_http_cache_purge_boot_plan(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_http_cache_purge_persistence_t *registry = ns->registry;
+    ngx_http_cache_purge_boot_plan_t   *plan = registry->plan;
+    ngx_http_cache_purge_generation_t  *state = ns->shared;
+    ngx_flag_t                          dirty;
+    ngx_int_t                           rc;
 
-        rc = ngx_http_cache_purge_generation_new_epoch(ns, probe, spare);
-        if (rc == NGX_ABORT) {
-            ngx_http_cache_purge_state_unlock(ns);
-            return ngx_http_cache_purge_namespace_disable_cache(
-                ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
-        }
-        if (rc != NGX_OK) {
-            return ngx_http_cache_purge_namespace_boot_fail(
-                ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
-        }
+    if (plan->outcome != NGX_CACHE_PURGE_BOOT_PERSISTENT) {
+        return NGX_OK;
+    }
 
-    } else {
-        rc = NGX_DECLINED;
+    dirty = ngx_http_cache_purge_running_exists(ns);
+    registry->boot_dirty = dirty;
+    plan->restore_valid = 0;
+
 #if !(NGX_WIN32)
+    if (!dirty) {
+        ngx_slab_pool_t  *slab;
+        u_char   lease_epoch[10];
+        uint64_t lease_serial, lease_baseline;
+        ngx_int_t lineage;
+        u_char  *snap = NULL;
+        size_t   snap_len = 0;
+
+        slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
+
         /*
          * Restoration must be provably safe.  The directory itself cannot
          * prove it (a degraded-era writer can roll any in-directory
@@ -2568,26 +3196,6 @@ ngx_http_cache_purge_generation_boot_namespace(
                                                      &lease_serial,
                                                      &lease_baseline);
         if (lineage == NGX_OK) {
-            /*
-             * Precommit: this run may not accept a single mutation before
-             * its running lease is durable.  Without it a crash after a
-             * PURGE would restore the previous snapshot and resurrect the
-             * purged object; failing here drops to the cold start below,
-             * whose own precommit decides whether the run may cache at
-             * all.
-             */
-            if (ngx_http_cache_purge_lease_publish(
-                    ns, NGX_CACHE_PURGE_LEASE_RUNNING,
-                    lease_epoch, lease_serial, lease_baseline)
-                != NGX_OK)
-            {
-                lineage = NGX_DECLINED;
-            }
-        }
-        if (lineage == NGX_OK) {
-            u_char  *snap = NULL;
-            size_t   snap_len = 0;
-
             lineage = ngx_http_cache_purge_state_parent_trusted(ns);
             if (lineage == NGX_OK) {
                 lineage = ngx_http_cache_purge_snapshot_load(ns, &snap,
@@ -2601,27 +3209,29 @@ ngx_http_cache_purge_generation_boot_namespace(
                     lineage = NGX_DECLINED;
                 }
             }
-            if (lineage == NGX_OK
-                && (ngx_memcmp(snap + 24, lease_epoch, 10) != 0
-                    || ngx_http_cache_purge_get64(snap + 40) != lease_baseline
-                    || ngx_http_cache_purge_get64(snap + 48) != lease_serial))
-            {
-                /* A clean lease must name exactly this snapshot. */
-                lineage = NGX_DECLINED;
-            }
-            if (lineage == NGX_OK) {
-                lineage = ngx_http_cache_purge_lineage_check(ns, snap,
-                                                             snap_len);
-            }
-            if (lineage == NGX_OK) {
-                rc = ngx_http_cache_purge_generation_restore(ns, slab, snap,
-                                                             snap_len,
-                                                             &too_large);
-            }
-            if (snap != NULL) {
-                ngx_free(snap);
-            }
         }
+        if (lineage == NGX_OK
+            && (ngx_memcmp(snap + 24, lease_epoch, 10) != 0
+                || ngx_http_cache_purge_get64(snap + 40) != lease_baseline
+                || ngx_http_cache_purge_get64(snap + 48) != lease_serial))
+        {
+            /* A clean lease must name exactly this snapshot. */
+            lineage = NGX_DECLINED;
+        }
+        if (lineage == NGX_OK) {
+            lineage = ngx_http_cache_purge_lineage_check(ns, snap, snap_len);
+        }
+        rc = NGX_DECLINED;
+        if (lineage == NGX_OK) {
+            rc = ngx_http_cache_purge_generation_restore(ns, slab, snap,
+                                                         snap_len,
+                                                         &plan->too_large,
+                                                         plan->restore);
+        }
+        if (snap != NULL) {
+            ngx_free(snap);
+        }
+
         if (lineage == NGX_DECLINED) {
             ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
                           "ngx_cache_purge: namespace \"%V\": refusing to "
@@ -2646,78 +3256,158 @@ ngx_http_cache_purge_generation_boot_namespace(
                           &ns->name);
         }
         /* NGX_AGAIN: nothing committed yet; start cold silently. */
+
+        if (rc == NGX_OK) {
+            plan->restore_valid = 1;
+
+        } else if (rc != NGX_DECLINED && !plan->too_large) {
+            /*
+             * The snapshot could not even be parsed into the shared zone
+             * for a reason other than capacity; run non-persistent.
+             */
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+            plan->reason = NGX_CACHE_PURGE_DEGRADED_SNAPSHOT_IO;
+            return NGX_OK;
+        }
+
+        /* rc == NGX_DECLINED or too_large: rotate in finalize. */
+    }
 #endif
 
-        if (rc == NGX_DECLINED) {
-            state->baseline = state->serial = 1;
-            state->full = 0;
+    return NGX_OK;
+}
 
-            rc = ngx_http_cache_purge_generation_new_epoch(ns, probe, spare);
-            if (rc == NGX_ABORT) {
-                ngx_http_cache_purge_state_unlock(ns);
-                return ngx_http_cache_purge_namespace_disable_cache(
-                    ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
-            }
-            if (rc != NGX_OK) {
-                return ngx_http_cache_purge_namespace_boot_fail(
-                    ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
-            }
 
-        } else if (rc != NGX_OK) {
-            if (too_large) {
-                /*
-                 * The snapshot does not fit the shared zone, so it cannot
-                 * be restored; its epoch was already dropped by the failed
-                 * restore.  Keep persistence and rotate to a fresh epoch,
-                 * which invalidates every existing cache entry exactly
-                 * like a namespace-wide purge, and let the next shutdown
-                 * persist the reset state.
-                 */
-                ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
-                              "ngx_cache_purge: namespace \"%V\" persisted "
-                              "rules do not fit its %uz byte shared zone; all "
-                              "cache entries were invalidated and the epoch "
-                              "rotated; increase cache_purge_namespace and "
-                              "restart nginx", &ns->name, ns->zone->shm.size);
-                state->baseline = state->serial = 1;
-                state->full = 0;
+/*
+ * Phase C: the durable precommits.  After this phase every artifact the
+ * run depends on exists on disk; a failure here converts the namespace
+ * plan (never the whole boot) to the disabled or degraded outcome.
+ */
+static ngx_int_t
+ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_http_cache_purge_persistence_t *registry = ns->registry;
+    ngx_http_cache_purge_boot_plan_t   *plan = registry->plan;
+    ngx_int_t                           rc;
 
-                rc = ngx_http_cache_purge_generation_new_epoch(ns,
-                                                               probe, spare);
-                if (rc == NGX_ABORT) {
-                    ngx_http_cache_purge_state_unlock(ns);
-                    return ngx_http_cache_purge_namespace_disable_cache(
-                        ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
-                }
-                if (rc != NGX_OK) {
-                    return ngx_http_cache_purge_namespace_boot_fail(
-                        ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY, probe);
-                }
-
-            } else {
-                return ngx_http_cache_purge_namespace_boot_fail(
-                    ns, NGX_CACHE_PURGE_DEGRADED_SNAPSHOT_IO, probe);
-            }
+    if (plan->outcome == NGX_CACHE_PURGE_BOOT_DEGRADED) {
+#if (NGX_WIN32)
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+#else
+        /*
+         * The run revokes automatic restore by poisoning the trusted
+         * lineage record.  When that record cannot be written reliably
+         * (the parent directory is not provably master-private), the
+         * namespace is disabled and passes through instead: nothing
+         * mutates, so the previous snapshot stays safe to restore.
+         */
+        if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
+            || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
+        {
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+            return NGX_OK;
         }
 
+        (void) ngx_http_cache_purge_persistence_transition(
+            registry, registry->phase, NGX_CACHE_PURGE_REGISTRY_POISONED);
+#endif
+        return NGX_OK;
+    }
+
+    if (plan->outcome == NGX_CACHE_PURGE_BOOT_DISABLED) {
+        if (plan->reason == NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY) {
+            /*
+             * Best-effort dirty marker inside the (untrusted) state
+             * directory so that even a later repair cannot silently
+             * restore the unrevoked snapshot.
+             */
+            if (ngx_http_cache_purge_state_dir_prepare(ns) == NGX_OK) {
+                (void) ngx_http_cache_purge_running_create(ns);
+                if (registry->state_dir_fd != NGX_INVALID_FILE) {
+                    (void) ngx_close_file(registry->state_dir_fd);
+                    registry->state_dir_fd = NGX_INVALID_FILE;
+                    registry->dev = 0;
+                    registry->ino = 0;
+                }
+            }
+        }
+        return NGX_OK;
+    }
+
+    if (registry->boot_dirty) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\" was not shut down "
+                      "cleanly; rotating its epoch", &ns->name);
+
+        /*
+         * Recreate the current marker before sweeping legacy markers.  A
+         * crash anywhere below must still leave a dirty namespace so the
+         * next start rotates instead of restoring the pre-crash snapshot.
+         */
         if (ngx_http_cache_purge_running_create(ns) != NGX_OK) {
-            ngx_http_cache_purge_state_unlock(ns);
-            return ngx_http_cache_purge_namespace_disable_cache(
-                ns, NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY);
+            ngx_http_cache_purge_boot_release(ns);
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+            plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+            return NGX_OK;
         }
+        ngx_http_cache_purge_running_clear_all(ns);
+    }
+
+    if (!plan->restore_valid) {
+        ngx_http_cache_purge_generation_reset(plan->restore);
+        plan->restore->baseline = plan->restore->serial = 1;
+        plan->restore->full = 0;
+
+        if (plan->too_large) {
+            /*
+             * The snapshot does not fit the shared zone, so it cannot be
+             * restored.  Keep persistence and rotate to a fresh epoch,
+             * which invalidates every existing cache entry exactly like a
+             * namespace-wide purge, and let the next shutdown persist the
+             * reset state.
+             */
+            ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
+                          "ngx_cache_purge: namespace \"%V\" persisted "
+                          "rules do not fit its %uz byte shared zone; all "
+                          "cache entries were invalidated and the epoch "
+                          "rotated; increase cache_purge_namespace and "
+                          "restart nginx", &ns->name, ns->zone->shm.size);
+        }
+
+        rc = ngx_http_cache_purge_generation_new_epoch(ns, plan->probe,
+                                                       plan->spare,
+                                                       plan->restore);
+        if (rc == NGX_ABORT) {
+            ngx_http_cache_purge_boot_release(ns);
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+            plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+            return NGX_OK;
+        }
+        if (rc != NGX_OK) {
+            ngx_http_cache_purge_boot_release(ns);
+            plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
+            plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+            return NGX_OK;
+        }
+    }
+
+    if (ngx_http_cache_purge_running_create(ns) != NGX_OK) {
+        ngx_http_cache_purge_boot_release(ns);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+        return NGX_OK;
     }
 
 #if !(NGX_WIN32)
     /*
      * The run is about to accept mutations, so its running lease must be
-     * durable first; restore-path runs already republished it above, and
-     * the idempotent rewrite keeps one code path.  Without the precommit
-     * neither a restored nor a freshly rotated epoch could be proven
-     * non-restorable after a crash, so the run is disabled instead.
+     * durable first.  Without the precommit neither a restored nor a
+     * freshly rotated epoch could be proven non-restorable after a crash,
+     * so the run is disabled instead.
      */
-    if (ngx_http_cache_purge_lease_publish(ns, NGX_CACHE_PURGE_LEASE_RUNNING,
-                                           state->epoch, state->serial,
-                                           state->baseline)
+    if (ngx_http_cache_purge_lease_publish(
+            ns, NGX_CACHE_PURGE_LEASE_RUNNING, plan->restore->epoch,
+            plan->restore->serial, plan->restore->baseline)
         != NGX_OK)
     {
         ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
@@ -2728,17 +3418,236 @@ ngx_http_cache_purge_generation_boot_namespace(
                       "is disabled and requests pass through until the "
                       "operator repairs the control directory or "
                       "configures a fresh state path", &ns->name);
-        ngx_http_cache_purge_state_unlock(ns);
-        return ngx_http_cache_purge_namespace_disable_cache(
-            ns, NGX_CACHE_PURGE_DEGRADED_CONTROL_DIRECTORY);
+        ngx_http_cache_purge_boot_release(ns);
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+        plan->reason = NGX_CACHE_PURGE_DEGRADED_CONTROL_DIRECTORY;
+        return NGX_OK;
     }
 #endif
 
-    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
-    ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
-    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
-    state->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
     return NGX_OK;
+}
+
+
+/*
+ * Phase D: publish the outcome.  Pure memory work under the shared-zone
+ * mutex; no fallible operation follows the global commit point, so a
+ * partial success can never be exposed as active.
+ */
+static void
+ngx_http_cache_purge_boot_commit(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_http_cache_purge_persistence_t *registry = ns->registry;
+    ngx_http_cache_purge_boot_plan_t   *plan = registry->plan;
+    ngx_http_cache_purge_generation_t  *state = ns->shared;
+    ngx_slab_pool_t                    *slab;
+
+    if (plan->outcome == NGX_CACHE_PURGE_BOOT_PERSISTENT) {
+        slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
+
+        ngx_shmtx_lock(&slab->mutex);
+        if (plan->restore_valid) {
+            /* Retire the old live lists and install the restored plan. */
+            if (state->allocated != NULL) {
+                state->tail->allocated = state->garbage;
+                state->garbage = state->allocated;
+            }
+            state->exact = plan->restore->exact;
+            state->prefix = plan->restore->prefix;
+            state->allocated = plan->restore->allocated;
+            state->tail = plan->restore->tail;
+            state->baseline = plan->restore->baseline;
+            state->serial = plan->restore->serial;
+            ngx_memcpy(state->epoch, plan->restore->epoch, 10);
+            plan->restore->exact = plan->restore->prefix = NULL;
+            plan->restore->allocated = plan->restore->tail = NULL;
+        } else {
+            ngx_http_cache_purge_generation_reset(state);
+            state->baseline = state->serial = 1;
+            state->full = 0;
+            ngx_memcpy(state->epoch, plan->restore->epoch, 10);
+        }
+        state->full = 0;
+        state->draining = 0;
+
+        ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+        ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
+        state->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+        state->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
+        ngx_shmtx_unlock(&slab->mutex);
+
+#if (NGX_CACHE_PURGE_HAVE_OFD_LOCK)
+        (void) ngx_http_cache_purge_persistence_transition(
+            registry, NGX_CACHE_PURGE_REGISTRY_LOCKED,
+            NGX_CACHE_PURGE_REGISTRY_ACTIVE);
+#endif
+        return;
+    }
+
+    if (plan->outcome == NGX_CACHE_PURGE_BOOT_DEGRADED) {
+        ngx_http_cache_purge_generation_reset(state);
+        state->baseline = state->serial = 1;
+        state->full = 0;
+        ngx_memcpy(state->epoch, plan->probe, 10);
+
+        ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+        ns->degraded_reason = plan->reason;
+        state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DEGRADED;
+        state->degraded_reason = plan->reason;
+
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                      "ngx_cache_purge: namespace \"%V\": running "
+                      "non-persistent for this run (%V); snapshot restore "
+                      "and write, the state lock and the shutdown watchdog "
+                      "are skipped, the trusted lineage record now forbids "
+                      "automatic restore until the operator resets the "
+                      "state, cache invalidation keeps working in memory",
+                      &ns->name,
+                      &ngx_http_cache_purge_degraded_reasons[
+                          plan->reason
+                          < sizeof(ngx_http_cache_purge_degraded_reasons)
+                            / sizeof(ngx_http_cache_purge_degraded_reasons[0])
+                            - 1
+                          ? plan->reason
+                          : sizeof(ngx_http_cache_purge_degraded_reasons)
+                            / sizeof(ngx_http_cache_purge_degraded_reasons[0])
+                              - 1]);
+        return;
+    }
+
+    /* NGX_CACHE_PURGE_BOOT_DISABLED */
+    slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
+    ngx_shmtx_lock(&slab->mutex);
+    ngx_http_cache_purge_generation_reset(state);
+    state->baseline = state->serial = 1;
+    state->full = 0;
+    ngx_memset(state->epoch, '0', 10);
+
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
+    ns->degraded_reason = plan->reason;
+    state->persistence = NGX_CACHE_PURGE_PERSISTENCE_DISABLED;
+    state->degraded_reason = plan->reason;
+    ngx_shmtx_unlock(&slab->mutex);
+
+    ngx_log_error(NGX_LOG_ALERT, ns->zone->shm.log, 0,
+                  "ngx_cache_purge: namespace \"%V\": no safe cache epoch "
+                  "can be established (%s); the cache is disabled and "
+                  "requests pass through without caching until nginx is "
+                  "restarted", &ns->name,
+                  plan->reason == NGX_CACHE_PURGE_DEGRADED_NO_ENTROPY
+                      ? "no operating system randomness available"
+                      : "persistent state is unusable");
+}
+
+
+/*
+ * A precommit failure aborts the whole boot: roll every namespace back in
+ * reverse order.  Artifacts this boot created are removed, directory modes
+ * are restored, descriptors are released, and dirty evidence is preserved
+ * (a pre-existing dirty marker stays in place and any running lease this
+ * boot published stays running, so the next start still refuses to
+ * restore).  No durable state created by an earlier run is touched.
+ */
+static void
+ngx_http_cache_purge_generation_rollback(ngx_cycle_t *cycle)
+{
+    ngx_http_cache_purge_main_conf_t    *cmcf;
+    ngx_http_cache_purge_namespace_t   **namespaces;
+    ngx_http_cache_purge_persistence_t  *registry;
+    ngx_uint_t                           i;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    u_char                               path[NGX_MAX_PATH + 1];
+    size_t                               len;
+#endif
+
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                               ngx_http_cache_purge_module);
+    if (cmcf == NULL) {
+        ngx_cache_purge_state_booted = 0;
+        return;
+    }
+
+    namespaces = cmcf->namespaces.elts;
+
+    for (i = cmcf->namespaces.nelts; i > 0; i--) {
+        registry = namespaces[i - 1]->registry;
+        if (registry == NULL) {
+            continue;
+        }
+
+        ngx_http_cache_purge_boot_plan_free(namespaces[i - 1]);
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        if (registry->state_dir_fd != NGX_INVALID_FILE) {
+            if (registry->running_created && !registry->boot_dirty) {
+                (void) ngx_http_cache_purge_running_remove(namespaces[i - 1]);
+            }
+            if (registry->epoch_created) {
+                (void) ngx_http_cache_purge_state_unlink(
+                          namespaces[i - 1],
+                          (u_char *) registry->epoch_name);
+                registry->epoch_created = 0;
+            }
+        }
+#endif
+
+        ngx_http_cache_purge_state_unlock(namespaces[i - 1]);
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        if (registry->state_dir_fd != NGX_INVALID_FILE) {
+            if (registry->lock_created) {
+                (void) ngx_http_cache_purge_state_unlink(
+                          namespaces[i - 1],
+                          (u_char *) NGX_CACHE_PURGE_LOCK_NAME);
+                registry->lock_created = 0;
+            }
+            if (registry->dir_mode_changed) {
+                if (fchmod(registry->state_dir_fd, registry->dir_mode) == -1) {
+                    ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
+                                  "ngx_cache_purge: cannot restore state "
+                                  "directory mode during rollback");
+                }
+                registry->dir_mode_changed = 0;
+            }
+        }
+#endif
+
+        if (registry->state_dir_fd != NGX_INVALID_FILE) {
+            (void) ngx_close_file(registry->state_dir_fd);
+            registry->state_dir_fd = NGX_INVALID_FILE;
+            registry->dev = 0;
+            registry->ino = 0;
+        }
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        if (registry->dir_created) {
+            len = namespaces[i - 1]->state_path->name.len;
+            if (len > 0 && len < sizeof(path)) {
+                ngx_memcpy(path, namespaces[i - 1]->state_path->name.data,
+                           len);
+                path[len] = '\0';
+                if (ngx_delete_dir(path) == NGX_FILE_ERROR) {
+                    ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
+                                  "ngx_cache_purge: cannot remove new state "
+                                  "directory \"%s\" during rollback", path);
+                }
+            }
+            registry->dir_created = 0;
+        }
+#endif
+
+        registry->persistent = 0;
+        registry->running_created = 0;
+
+        if (registry->phase != NGX_CACHE_PURGE_REGISTRY_POISONED
+            && registry->phase != NGX_CACHE_PURGE_REGISTRY_RELEASED)
+        {
+            (void) ngx_http_cache_purge_persistence_transition(
+                registry, registry->phase, NGX_CACHE_PURGE_REGISTRY_FAILED);
+        }
+    }
+
+    ngx_cache_purge_state_booted = 0;
 }
 
 
@@ -2794,26 +3703,118 @@ ngx_http_cache_purge_generation_boot(ngx_cycle_t *cycle)
     }
 #endif
 
+    /*
+     * Phase A: preflight.  Every namespace plan is decided before any
+     * namespace publishes an outcome; two namespaces resolving to the same
+     * state directory are a configuration contradiction and abort the boot
+     * (a plain duplicate spelling is already refused at configuration
+     * time).
+     */
     for (i = 0; i < cmcf->namespaces.nelts; i++) {
-        if (ngx_http_cache_purge_generation_boot_namespace(namespaces[i],
-                                                           same_uid)
+        if (ngx_http_cache_purge_persistence_acquire(namespaces[i],
+                                                     cycle->log)
+            == NULL)
+        {
+            goto failed;
+        }
+        if (ngx_http_cache_purge_boot_plan_alloc(namespaces[i]) != NGX_OK) {
+            goto failed;
+        }
+        if (ngx_http_cache_purge_boot_preflight(namespaces[i], same_uid)
             != NGX_OK)
         {
-            for (j = 0; j <= i; j++) {
-                if (namespaces[j]->lock_fd == NGX_INVALID_FILE) {
-                    continue;
-                }
-                if (!namespaces[j]->boot_dirty) {
-                    (void) ngx_http_cache_purge_running_remove(namespaces[j]);
-                }
-                ngx_http_cache_purge_state_unlock(namespaces[j]);
-            }
-            return NGX_ERROR;
+            goto failed;
         }
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        if (namespaces[i]->registry->persistent) {
+            for (j = 0; j < i; j++) {
+                if (namespaces[j]->registry != NULL
+                    && namespaces[j]->registry->persistent
+                    && namespaces[j]->registry->dev
+                       == namespaces[i]->registry->dev
+                    && namespaces[j]->registry->ino
+                       == namespaces[i]->registry->ino)
+                {
+                    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                                  "ngx_cache_purge: namespaces \"%V\" and "
+                                  "\"%V\" resolve to the same state "
+                                  "directory (device %uL, inode %uL); use "
+                                  "a separate directory per namespace",
+                                  &namespaces[j]->name, &namespaces[i]->name,
+                                  namespaces[i]->registry->dev,
+                                  namespaces[i]->registry->ino);
+                    goto failed;
+                }
+            }
+        }
+#endif
+    }
+
+    /* Phase B: acquire every state lock before any precommit. */
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        if (ngx_http_cache_purge_boot_lock(namespaces[i]) != NGX_OK) {
+            goto failed;
+        }
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+        if (namespaces[i]->registry->state_lock_fd != NGX_INVALID_FILE) {
+            for (j = 0; j < i; j++) {
+                if (namespaces[j]->registry != NULL
+                    && namespaces[j]->registry->state_lock_fd
+                       != NGX_INVALID_FILE
+                    && namespaces[j]->registry->lock_dev
+                       == namespaces[i]->registry->lock_dev
+                    && namespaces[j]->registry->lock_ino
+                       == namespaces[i]->registry->lock_ino)
+                {
+                    ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                                  "ngx_cache_purge: namespaces \"%V\" and "
+                                  "\"%V\" use the same lock inode; use a "
+                                  "separate directory per namespace",
+                                  &namespaces[j]->name, &namespaces[i]->name);
+                    goto failed;
+                }
+            }
+        }
+#endif
+    }
+
+    /* Phase B2: plan restoration without touching the shared state. */
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        if (ngx_http_cache_purge_boot_plan(namespaces[i]) != NGX_OK) {
+            goto failed;
+        }
+    }
+
+    /* Phase C: every fallible durable precommit. */
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        if (ngx_http_cache_purge_boot_finalize(namespaces[i]) != NGX_OK) {
+            goto failed;
+        }
+    }
+
+    /*
+     * Phase D: the global commit point.  Publishing is pure memory work;
+     * nothing fallible remains, so no partial success can be exposed as
+     * active.
+     */
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        ngx_http_cache_purge_boot_commit(namespaces[i]);
+        ngx_http_cache_purge_boot_plan_free(namespaces[i]);
+        namespaces[i]->registry->dir_created = 0;
+        namespaces[i]->registry->dir_mode_changed = 0;
+        namespaces[i]->registry->lock_created = 0;
+        namespaces[i]->registry->running_created = 0;
+        namespaces[i]->registry->epoch_created = 0;
     }
 
     ngx_cache_purge_state_booted = 1;
     return NGX_OK;
+
+failed:
+    ngx_http_cache_purge_generation_rollback(cycle);
+    return NGX_ERROR;
 }
 
 
@@ -2917,6 +3918,37 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
             }
 
             ngx_http_cache_purge_state_unlock(namespaces[i]);
+
+            if (namespaces[i]->registry != NULL) {
+                ngx_http_cache_purge_persistence_t  *registry;
+
+                registry = namespaces[i]->registry;
+
+                if (registry->state_dir_fd != NGX_INVALID_FILE) {
+                    (void) ngx_close_file(registry->state_dir_fd);
+                    registry->state_dir_fd = NGX_INVALID_FILE;
+                    registry->dev = 0;
+                    registry->ino = 0;
+                }
+
+                /*
+                 * The descriptor lifetime ends here.  A namespace that
+                 * committed cleanly reaches RELEASED; the marker kept
+                 * after a failed commit (or a runtime revocation)
+                 * already guarantees the next boot refuses to restore,
+                 * and the entry records FAILED for completeness.
+                 */
+#if (NGX_CACHE_PURGE_HAVE_OFD_LOCK)
+                if (registry->phase == NGX_CACHE_PURGE_REGISTRY_ACTIVE) {
+                    (void) ngx_http_cache_purge_persistence_transition(
+                        registry, NGX_CACHE_PURGE_REGISTRY_ACTIVE,
+                        NGX_CACHE_PURGE_REGISTRY_FINALIZING);
+                    (void) ngx_http_cache_purge_persistence_transition(
+                        registry, NGX_CACHE_PURGE_REGISTRY_FINALIZING,
+                        NGX_CACHE_PURGE_REGISTRY_RELEASED);
+                }
+#endif
+            }
         }
     }
 
@@ -3080,9 +4112,29 @@ ngx_http_cache_purge_generation_init(ngx_shm_zone_t *zone, void *data)
             return NGX_ERROR;
         }
         ns->shared = state;
-        if (old != NULL) {
-            /* The lock outlives the old cycle that owns its descriptor. */
-            ns->lock_fd = old->lock_fd;
+        /*
+         * Attach the master-owned registry entry.  A reload only attaches:
+         * the descriptors, identity and evidence belong to the still
+         * running master and are neither re-verified nor replaced here.
+         */
+        {
+            ngx_http_cache_purge_persistence_t  *registry;
+
+            registry = ngx_http_cache_purge_persistence_acquire(ns,
+                                                          zone->shm.log);
+            if (registry == NULL
+                || registry->shared != (void *) state
+                || (registry->phase != NGX_CACHE_PURGE_REGISTRY_NEW
+                    && registry->phase != NGX_CACHE_PURGE_REGISTRY_ACTIVE
+                    && registry->phase != NGX_CACHE_PURGE_REGISTRY_POISONED
+                    && registry->phase != NGX_CACHE_PURGE_REGISTRY_FAILED))
+            {
+                ngx_log_error(NGX_LOG_EMERG, zone->shm.log, 0,
+                              "ngx_cache_purge: namespace \"%V\" has no "
+                              "active master persistence registry; restart "
+                              "nginx", &ns->name);
+                return NGX_ERROR;
+            }
         }
         /*
          * A reload never re-evaluates the environment: the mode and reason
@@ -3162,9 +4214,8 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
     }
     ns->name = *name;
     ns->pool = cf->pool;
-    ns->lock_fd = NGX_INVALID_FILE;
-    ns->boot_dirty = 0;
-    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
+    ns->registry = NULL;
+    ns->persistence = NGX_CACHE_PURGE_REGISTRY_ACTIVE;
     ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
     ns->state_path = ngx_pcalloc(cf->pool, sizeof(ngx_path_t));
     if (ns->state_path == NULL) {

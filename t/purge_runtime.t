@@ -125,8 +125,9 @@ sub config {
         ? "cache_purge_refresh_batch $s->{refresh_batch};" : '';
     my $state_slash = $s->{state_trailing_slash} ? '/' : '';
     my $state_dot = $s->{state_dot_path} ? '/.' : '';
+    my $state_dir = $s->{state_path} || "$s->{root}/purge-state";
     my $namespace = $s->{strict}
-        ? "cache_purge_namespace $namespace_name $namespace_size $s->{root}/purge-state$state_dot$state_slash;\n"
+        ? "cache_purge_namespace $namespace_name $namespace_size $state_dir$state_dot$state_slash;\n"
           . "cache_purge_key $namespace_name $logical;" : '';
     # Unused extra namespaces with the longest allowed name (32 bytes). They only
     # exist to make the status "namespaces" list outgrow its reply buffer.
@@ -607,7 +608,9 @@ sub start_server {
                                      Listen => 1) or die $!;
     $s->{port} = $socket->sockport;
     close $socket;
-    write_file("$s->{root}/nginx.conf", config($s));
+    my $config_text = $s->{config_text};
+    $config_text = $config_text->($s) if ref $config_text eq 'CODE';
+    write_file("$s->{root}/nginx.conf", $config_text || config($s));
     my $pid = fork();
     die "fork: $!" unless defined $pid;
     if (!$pid) {
@@ -3793,6 +3796,7 @@ my $open_preload = "$base/open-fail.so";
 #include <string.h>
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
 static int fail_hit(const char *path)
 {
     const char *hit = getenv("OPEN_FAIL_SUBSTR");
@@ -3826,6 +3830,20 @@ int open64(const char *path, int flags, ...)
     return (flags & O_CREAT) ? real_open64(path, flags, mode)
                              : real_open64(path, flags);
 }
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (fail_hit(path)) { errno = EMFILE; return -1; }
+    if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    return (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
+                             : real_openat(dirfd, path, flags);
+}
 C
     system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
            '-o', $open_preload, '-ldl') == 0
@@ -3857,7 +3875,7 @@ subtest 'a spare I/O error after a primary collision disables the cache' => sub 
                              ld_preload => "$fixed_epoch_preload:$open_preload",
                              env => { FIXED_EPOCH_1 => 1111111111,
                                       FIXED_EPOCH_2 => 2222222222,
-                                      OPEN_FAIL_SUBSTR => 'purge-state/2222222222' },
+                                      OPEN_FAIL_SUBSTR => '2222222222' },
                              expected_severe => [
                                  qr/\[alert\].*collide|candidate|epoch/,
                                  qr/\[alert\].*cache is disabled and requests pass through/,
@@ -3969,6 +3987,7 @@ my $fsync_preload = "$base/fsync-fail.so";
 #include <unistd.h>
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
 static int (*real_fsync)(int);
 static int tracked[64];
 static size_t ntracked;
@@ -4014,6 +4033,20 @@ int open64(const char *path, int flags, ...)
     if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
     return track_open(path, (flags & O_CREAT) ? real_open64(path, flags, mode)
                                                : real_open64(path, flags));
+}
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    return track_open(path, (flags & O_CREAT)
+                             ? real_openat(dirfd, path, flags, mode)
+                             : real_openat(dirfd, path, flags));
 }
 static int (*real_close)(int);
 static long fail_after = -1;
@@ -4227,7 +4260,7 @@ subtest 'an unproven spare marker after a collision disables the cache' => sub {
                              env => {
                                  FIXED_EPOCH_1 => 1111111111,
                                  FIXED_EPOCH_2 => 2222222222,
-                                 FSYNC_FAIL_OPEN_SUBSTR => 'purge-state/2222222222',
+                                 FSYNC_FAIL_OPEN_SUBSTR => '2222222222',
                                  FSYNC_FAIL_DIR_SUBSTR => "$s->{root}/purge-state",
                              },
                              expected_severe => [
@@ -4389,7 +4422,7 @@ subtest 'each unproven-epoch durability failure names its branch' => sub {
                          env => {
                              FIXED_EPOCH_1 => 1111111111,
                              FIXED_EPOCH_2 => 2222222222,
-                             FSYNC_FAIL_OPEN_SUBSTR => 'purge-state/2222222222',
+                             FSYNC_FAIL_OPEN_SUBSTR => '2222222222',
                          },
                          expected_severe => [
                              qr/\[alert\].*cannot sync the new epoch/,
@@ -4446,7 +4479,7 @@ subtest 'each unproven-epoch durability failure names its branch' => sub {
                          env => {
                              FIXED_EPOCH_1 => 1111111111,
                              FIXED_EPOCH_2 => 2222222222,
-                             FD_TRACK_SUBSTR => 'purge-state/2222222222',
+                             FD_TRACK_SUBSTR => '2222222222',
                              CLOSE_FAIL_SUBSTR => '1',
                          },
                          expected_severe => [
@@ -5244,6 +5277,257 @@ subtest 'the single snapshot read rejects a swapped body' => sub {
          qr/\[warn\].*refusing to restore.*lease/s,
          'the refusal is explicit');
     stop_server($t);
+};
+
+
+# -- PR80 M3: OFD locks and close-only descriptor abandonment -------------
+
+# Pids of the cache manager and cache loader helpers of any live nginx.
+sub cache_helpers {
+    my @pids;
+    opendir my $proc, '/proc' or die $!;
+    for my $pid (grep /^\d+$/, readdir $proc) {
+        open my $fh, '<', "/proc/$pid/cmdline" or next;
+        local $/;
+        my $cmd = <$fh>;
+        close $fh;
+        next unless defined $cmd;
+        $cmd =~ s/\0/ /g;
+        push @pids, $pid if $cmd =~ /nginx: cache (?:manager|loader) process/;
+    }
+    closedir $proc;
+    return sort { $a <=> $b } @pids;
+}
+
+# How many of a process's descriptors resolve into the namespace state path.
+sub state_descriptor_count {
+    my ($pid, $state_dir) = @_;
+    my $count = 0;
+    opendir my $fds, "/proc/$pid/fd" or return 0;
+    for my $fd (grep /^\d+$/, readdir $fds) {
+        my $target = readlink "/proc/$pid/fd/$fd";
+        $count++ if defined $target && index($target, $state_dir) == 0;
+    }
+    closedir $fds;
+    return $count;
+}
+
+sub assert_no_state_descriptors {
+    my ($s, $pids, $label) = @_;
+    my $state_dir = abs_path("$s->{root}/purge-state");
+    for my $pid (@$pids) {
+        is(state_descriptor_count($pid, $state_dir), 0,
+           "$label $pid holds no state descriptor");
+    }
+}
+
+sub shared_state_config {
+    my ($s, $state_root) = @_;
+    $s->{state_path} = "$state_root/purge-state";
+    return config($s);
+}
+
+subtest 'a live state lock excludes a second master until the final close (daemon on)' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $s = start_server('second-master-daemon', workers => 1, strict => 1,
+                         throttle => '60s', daemon => 1);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+
+    # A second master on the same state directory must be refused while the
+    # first one lives: the OFD lock survives daemonization, so the intruder
+    # cannot take ownership of the state files.
+    my $other = start_server('second-master-daemon-intruder', workers => 1,
+                             strict => 1, throttle => '60s', daemon => 1,
+                             config_text => sub {
+                                 shared_state_config(shift, "$base/second-master-daemon")
+                             },
+                             expected_severe => [
+                                 qr/\[alert\].*no safe cache epoch can be established/,
+                             ]);
+    my $view = namespace_view($other, 'objects');
+    is($view->{persistence}, 'disabled', 'the intruder namespace is disabled');
+    is($view->{degraded_reason}, 'lock-contention',
+       'the live first master owns the state lock');
+    like(read_file("$other->{root}/error.log"),
+         qr/\[warn\].*locked by another live nginx master/,
+         'the intruder names the contended state lock');
+    my $r = request($other, '/cache/warm');
+    is($r->{status}, 200, 'the intruder keeps serving requests');
+    is($r->{headers}{'x-cache'}, 'BYPASS', 'the intruder serves without caching');
+    is(request($other, '/cache/warm', 'PURGE')->{status}, 500,
+       'the intruder refuses invalidation');
+
+    stop_server($other);
+    stop_server($s);
+    ok(!pid_running($s->{pid}), 'the first master exited (the final close)');
+
+    # A successor after the final close owns the state again and restores it.
+    my $live = start_server('second-master-daemon', workers => 1, strict => 1,
+                            throttle => '60s', daemon => 1);
+    is(namespace_view($live, 'objects')->{epoch}, $epoch,
+       'the successor restores the committed epoch');
+    is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the successor keeps the live cache entry');
+    stop_server($live);
+};
+
+subtest 'a live state lock excludes a second master until the final close (daemon off)' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $s = start_server('second-master-foreground', workers => 1, strict => 1,
+                         throttle => '60s');
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+
+    my $other = start_server('second-master-foreground-intruder', workers => 1,
+                             strict => 1, throttle => '60s',
+                             config_text => sub {
+                                 shared_state_config(shift, "$base/second-master-foreground")
+                             },
+                             expected_severe => [
+                                 qr/\[alert\].*no safe cache epoch can be established/,
+                             ]);
+    my $view = namespace_view($other, 'objects');
+    is($view->{persistence}, 'disabled', 'the intruder namespace is disabled');
+    is($view->{degraded_reason}, 'lock-contention',
+       'the live first master owns the state lock');
+    is(request($other, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'the intruder serves without caching');
+    is(request($other, '/cache/warm', 'PURGE')->{status}, 500,
+       'the intruder refuses invalidation');
+
+    stop_server($other);
+    stop_server($s);
+    ok(!pid_running($s->{pid}), 'the first master exited (the final close)');
+
+    my $live = start_server('second-master-foreground', workers => 1,
+                            strict => 1, throttle => '60s');
+    is(namespace_view($live, 'objects')->{epoch}, $epoch,
+       'the successor restores the committed epoch');
+    is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the successor keeps the live cache entry');
+    stop_server($live);
+};
+
+subtest 'workers and cache helpers abandon every inherited state descriptor' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $s = start_server('descriptor-abandonment', workers => 2, strict => 1,
+                         throttle => '60s', daemon => 1);
+    warm($s);
+    my @workers = live_workers($s);
+    is(scalar @workers, 2, 'two workers are running');
+    my @helpers = cache_helpers();
+    ok(scalar @helpers >= 1, 'cache manager and loader helpers are running');
+
+    my $state_dir = abs_path("$s->{root}/purge-state");
+    ok(state_descriptor_count($s->{pid}, $state_dir) >= 2,
+       'the daemon master retains the state directory and lock descriptors');
+
+    assert_no_state_descriptors($s, \@workers, 'worker');
+    assert_no_state_descriptors($s, \@helpers, 'cache helper');
+
+    reload_server($s, 1);
+    my @reloaded = live_workers($s);
+    is(scalar @reloaded, 2, 'two workers run after the reload');
+    ok(state_descriptor_count($s->{pid}, $state_dir) >= 2,
+       'the master keeps the descriptors across a reload');
+    assert_no_state_descriptors($s, \@reloaded, 'reloaded worker');
+    assert_no_state_descriptors($s, [cache_helpers()], 'reloaded cache helper');
+
+    stop_server($s);
+};
+
+subtest 'the single-process master retains the state descriptors' => sub {
+    plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
+
+    my $single = sub {
+        my $s = shift;
+        return "master_process off;\ndaemon off;\n" . config($s);
+    };
+    my $s = start_server('single-process-retention', workers => 1,
+                         strict => 1, throttle => '60s',
+                         config_text => $single);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    my $state_dir = abs_path("$s->{root}/purge-state");
+    ok(state_descriptor_count($s->{pid}, $state_dir) >= 2,
+       'the single process retains the state directory and lock descriptors');
+    stop_server($s);
+
+    my $live = start_server('single-process-retention', workers => 1,
+                            strict => 1, throttle => '60s',
+                            config_text => $single);
+    is(namespace_view($live, 'objects')->{epoch}, $epoch,
+       'the single-process restart restores the committed epoch');
+    is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the single-process restart keeps the live cache entry');
+    stop_server($live);
+};
+
+subtest 'state directory aliases are refused and the boot rolls back' => sub {
+    # objects resolves its state path through a mid-path link; objects2
+    # names the real directory.  Both open the same device and inode, which
+    # the boot-wide deduplication must refuse instead of letting two
+    # namespaces share one set of state files.
+    my $name = 'state-alias-rollback';
+    make_path("$base/$name/target");
+    make_path("$base/$name/target/state");
+    chmod 0755, "$base/$name/target/state"
+        or die "cannot set up the alias fixture: $!";
+    symlink "$base/$name/target", "$base/$name/through"
+        or die "cannot link the alias fixture: $!";
+
+    my $s = start_server($name, workers => 1, strict => 1,
+                         throttle => '60s', expect_failure => 1,
+                         config_text => sub {
+                             my $s = shift;
+                             $s->{state_path} = "$base/$name/through/state";
+                             my $text = config($s);
+                             $text .= "\ncache_purge_namespace objects2 128k "
+                                    . "$base/$name/target/state;\n"
+                                    . "cache_purge_key objects2 \$uri;\n";
+                             return $text;
+                         });
+    like(read_file("$s->{root}/error.log"),
+         qr/\[emerg\].*resolve to the same state directory/,
+         'the boot refuses the aliased state directories');
+    is((stat("$base/$name/target/state"))[2] & 07777, 0755,
+       'rollback restores the directory mode the boot tightened');
+    ok(!-e "$base/$name/target/state/.lock",
+       'rollback removes the lock file this boot created');
+    is_deeply([grep { !/alias\.lock$/ } glob("$base/$name/target/state/*")], [],
+              'rollback leaves no state artifacts behind');
+};
+
+subtest 'a lock file with a hardlink alias or foreign access is refused' => sub {
+    for my $label (qw(hardlink group-writable)) {
+        my $name = "lock-alias-$label";
+        my $dir = "$base/$name/purge-state";
+        make_path($dir);
+        chmod 0700, $dir or die $!;
+        write_file("$dir/.lock", '');
+        if ($label eq 'hardlink') {
+            link "$dir/.lock", "$base/$name/alias.lock"
+                or die "cannot hardlink the lock: $!";
+        } else {
+            chmod 0660, "$dir/.lock" or die $!;
+        }
+
+        my $s = start_server($name, workers => 1, strict => 1,
+                             throttle => '60s');
+        like(read_file("$s->{root}/error.log"),
+             qr/\[warn\].*namespace lock file is not a regular file owned by the nginx master/,
+             "$label: startup warns about the untrusted lock file");
+        my $view = namespace_view($s, 'objects');
+        is($view->{persistence}, 'degraded', "$label: the namespace runs non-persistent");
+        is($view->{degraded_reason}, 'state-lock', "$label: the lock is the reason");
+        is(request($s, '/cache/warm')->{status}, 200,
+           "$label: the namespace keeps serving");
+        stop_server($s);
+    }
 };
 
 done_testing();

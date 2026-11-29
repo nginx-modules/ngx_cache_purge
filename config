@@ -47,6 +47,7 @@ fi
 
 CACHE_PURGE_SRCS="$ngx_addon_dir/ngx_cache_purge_handler.c \
                   $ngx_addon_dir/ngx_cache_purge_invalidation.c \
+                  $ngx_addon_dir/ngx_cache_purge_persistence.c \
                   $ngx_addon_dir/ngx_cache_purge_module.c \
                   $ngx_addon_dir/ngx_cache_purge_queue.c \
                   $ngx_addon_dir/ngx_cache_purge_refresh.c \
@@ -54,6 +55,7 @@ CACHE_PURGE_SRCS="$ngx_addon_dir/ngx_cache_purge_handler.c \
                   $ngx_addon_dir/ngx_cache_purge_walk.c"
 CACHE_PURGE_DEPS="$ngx_addon_dir/ngx_cache_purge.h \
                   $ngx_addon_dir/ngx_cache_purge_invalidation.h \
+                  $ngx_addon_dir/ngx_cache_purge_persistence.h \
                   $ngx_addon_dir/ngx_cache_purge_posix.h \
                   $ngx_addon_dir/ngx_cache_purge_upstream.h \
                   $ngx_addon_dir/ngx_cache_purge_win32.h"

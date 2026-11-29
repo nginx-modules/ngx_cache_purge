@@ -56,3 +56,64 @@ ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
     (void) ns;
     return NGX_OK;
 }
+
+/* The generation fixture builds without a verified descriptor backend, so
+ * the descriptor-relative helpers resolve plain names below the configured
+ * state path exactly like the pre-dirfd code did.  The real anchored
+ * implementations are covered by the runtime suite and the persistence
+ * registry fixture. */
+
+static ngx_int_t
+ngx_http_cache_purge_state_name(ngx_http_cache_purge_namespace_t *ns,
+    const char *suffix, ngx_pid_t pid, u_char *buf, size_t size)
+{
+    int  n;
+
+    if (pid) {
+        n = snprintf((char *) buf, size, "%*s.%ld.%s", (int) ns->name.len,
+                     ns->name.data, (long) pid, suffix);
+    } else {
+        n = snprintf((char *) buf, size, "%*s.%s", (int) ns->name.len,
+                     ns->name.data, suffix);
+    }
+
+    return n < 0 || (size_t) n >= size ? NGX_ERROR : NGX_OK;
+}
+
+
+static ngx_fd_t
+ngx_http_cache_purge_state_open_at(ngx_http_cache_purge_namespace_t *ns,
+    u_char *name, ngx_uint_t mode, ngx_uint_t create, ngx_uint_t access)
+{
+    char  path[1024];
+
+    snprintf(path, sizeof(path), "%s/%s", (char *) ns->state_path->name.data,
+             (char *) name);
+    return open(path, mode|create, access);
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_state_unlink(ngx_http_cache_purge_namespace_t *ns,
+    u_char *name)
+{
+    char  path[1024];
+
+    snprintf(path, sizeof(path), "%s/%s", (char *) ns->state_path->name.data,
+             (char *) name);
+    return unlink(path) == 0 ? NGX_OK : NGX_ERROR;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_state_rename(ngx_http_cache_purge_namespace_t *ns,
+    u_char *old, u_char *new)
+{
+    char  old_path[1024], new_path[1024];
+
+    snprintf(old_path, sizeof(old_path), "%s/%s",
+             (char *) ns->state_path->name.data, (char *) old);
+    snprintf(new_path, sizeof(new_path), "%s/%s",
+             (char *) ns->state_path->name.data, (char *) new);
+    return rename(old_path, new_path) == 0 ? NGX_OK : NGX_ERROR;
+}

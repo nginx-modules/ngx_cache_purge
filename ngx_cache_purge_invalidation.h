@@ -9,14 +9,22 @@
 typedef struct ngx_http_cache_purge_generation_s
     ngx_http_cache_purge_generation_t;
 
-typedef struct {
+typedef struct ngx_http_cache_purge_persistence_s
+    ngx_http_cache_purge_persistence_t;
+
+typedef struct ngx_http_cache_purge_namespace_s {
     ngx_str_t                           name;
     ngx_shm_zone_t                     *zone;
     ngx_path_t                         *state_path;
     ngx_pool_t                         *pool;
     ngx_http_cache_purge_generation_t  *shared;
-    ngx_fd_t                            lock_fd;
-    ngx_flag_t                          boot_dirty;
+    /*
+     * Master-owned persistence registry entry (heap lifetime, survives
+     * reloads).  Owns the verified state directory descriptor and the OFD
+     * lock descriptor; workers and cache helpers hold none after their
+     * init_process close-only abandonment.
+     */
+    ngx_http_cache_purge_persistence_t *registry;
     /*
      * Persistence health decided once per master run in generation_boot().
      * Immutable afterwards: workers inherit the flag, reload never re-runs

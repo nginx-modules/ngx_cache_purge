@@ -28,6 +28,8 @@
 
 #include <ngx_config.h>
 #include "ngx_cache_purge.h"
+#include "ngx_cache_purge_invalidation.h"
+#include "ngx_cache_purge_persistence.h"
 
 #if (NGX_HTTP_CACHE)
 
@@ -314,6 +316,26 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle)
 #if (NGX_THREADS && !NGX_WIN32)
     ngx_core_conf_t                  *ccf;
     ngx_flag_t                       use_threads;
+#endif
+
+#if !(NGX_WIN32)
+    /*
+     * OFD + init_process close-only: a forked worker or cache helper
+     * inherits references to the master's persistence control
+     * descriptors, which would otherwise keep the open-file-description
+     * lock alive after the master exits and let a fully compromised
+     * helper reach the state directory through a descriptor that path
+     * checks no longer govern.  Abandonment closes exactly those
+     * inherited descriptors: it never unlocks, unlinks, rewrites state or
+     * publishes anything.  The master itself never runs this hook and the
+     * single-process nginx is the master equivalent, so both retain their
+     * descriptors.
+     */
+    if (ngx_process == NGX_PROCESS_WORKER
+        || ngx_process == NGX_PROCESS_HELPER)
+    {
+        (void) ngx_http_cache_purge_persistence_abandon(cycle->log);
+    }
 #endif
 
     if (ngx_process != NGX_PROCESS_WORKER
