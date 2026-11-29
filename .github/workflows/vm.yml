@@ -1,0 +1,162 @@
+# Extra platform coverage in QEMU guests started by https://github.com/vmactions.
+#
+# UNTRUSTED AND REPORT ONLY. A vmactions step runs third-party code on the host
+# runner with sudo, and that code downloads a launcher (anyvm) and disk images
+# which the commit pin does not cover. Treat the whole job as hostile:
+#   - no token permissions, no secrets, no environment, no Actions cache;
+#   - GitHub-hosted runners only;
+#   - nothing is copied back from the guest, no artifacts are uploaded, and the
+#     vmactions step is always the last one;
+#   - no other workflow may depend on this one, and its result must not be a
+#     required check or release evidence (the job itself reports the result).
+# t/test_platform_workflows.py checks these rules in the main CI.
+name: VM coverage (untrusted)
+
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+  pull_request:
+    branches: [ main, 'releases/**', 'dev/**' ]
+    paths:
+      - '.github/workflows/vm.yml'
+      - 't/portable_test.sh'
+
+permissions: {}
+
+cache-mode: none
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NGINX_VERSION: '1.31.10'
+
+jobs:
+  freebsd:
+    name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['15.1', '14.5']
+        arch: [x86_64]
+        include:
+          # Emulated without KVM, so slow.
+          - {release: '15.1', arch: aarch64}
+          - {release: '15.1', arch: riscv64}
+          - {release: '15.1', arch: powerpc64}
+    steps:
+      # Anonymous fetch: no step ever receives the job token. The download runs
+      # before any third-party code does.
+      - &source
+        name: Fetch the module and NGINX sources
+        run: |
+          git init -q .
+          git fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          sh t/download.sh "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" "nginx-$NGINX_VERSION.tar.gz"
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          sync: rsync
+          copyback: false
+          disable-cache: true
+          debug-on-error: false
+          token: ''
+          prepare: pkg install -y perl5
+          run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
+
+  openbsd:
+    name: OpenBSD ${{ matrix.release }} ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['8.0']
+        # sparc64 is big-endian with strict alignment.
+        arch: [x86_64, aarch64, riscv64, sparc64]
+    steps:
+      - *source
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          sync: rsync
+          copyback: false
+          disable-cache: true
+          debug-on-error: false
+          token: ''
+          run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
+
+  netbsd:
+    name: NetBSD ${{ matrix.release }} ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['11.1']
+        arch: [x86_64, aarch64, riscv64, sparc64]
+    steps:
+      - *source
+      - uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          sync: rsync
+          copyback: false
+          disable-cache: true
+          debug-on-error: false
+          token: ''
+          prepare: /usr/sbin/pkg_add perl
+          run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
+
+  dragonflybsd:
+    name: DragonFly BSD ${{ matrix.release }} x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['6.4.2']
+    steps:
+      - *source
+      - uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1.3.5
+        with:
+          release: ${{ matrix.release }}
+          sync: rsync
+          copyback: false
+          disable-cache: true
+          debug-on-error: false
+          token: ''
+          prepare: pkg install -y perl5
+          run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
+
+  omnios:
+    name: OmniOS ${{ matrix.release }} x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['r151060']
+    steps:
+      - *source
+      - uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        with:
+          release: ${{ matrix.release }}
+          sync: rsync
+          copyback: false
+          disable-cache: true
+          debug-on-error: false
+          token: ''
+          # pkg exits with 4 when everything is already installed.
+          prepare: |
+            pkg install developer/gcc14 developer/build/gnu-make developer/linker \
+                system/header runtime/perl || [ $? -eq 4 ]
+          run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' gcc
