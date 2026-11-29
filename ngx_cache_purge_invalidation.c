@@ -1122,7 +1122,7 @@ ngx_http_cache_purge_lineage_name_at(ngx_http_cache_purge_namespace_t *ns,
     len = (size_t) (last - base);
 
     if (len == 0
-        || 2 + len + sizeof(NGX_CACHE_PURGE_LINEAGE_SUFFIX) > size)
+        || 3 + len + sizeof(NGX_CACHE_PURGE_LINEAGE_SUFFIX) > size)
     {
         return NGX_ERROR;
     }
@@ -3401,6 +3401,37 @@ ngx_http_cache_purge_boot_plan(ngx_http_cache_purge_namespace_t *ns)
 
 
 /*
+ * The single revocation path for every ordinary boot failure that leaves
+ * the namespace degraded.  A degraded run accepts in-memory
+ * invalidations, so automatic restore of the previous snapshot must be
+ * revoked BEFORE it serves: the run poisons the trusted lineage record,
+ * exactly like the M2 boot-fail path this phased boot replaces.  When
+ * the record cannot be written reliably (the parent directory is not
+ * provably master-private), the run stays disabled and passes through
+ * instead of caching without a revocation.  A log-only degraded claim
+ * would resurrect purged objects after the next clean boot.
+ */
+static void
+ngx_http_cache_purge_boot_degrade_revoke(ngx_http_cache_purge_namespace_t *ns,
+    ngx_http_cache_purge_boot_plan_t *plan)
+{
+#if (NGX_WIN32)
+    plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+#else
+    if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
+        || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
+    {
+        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
+        return;
+    }
+
+    (void) ngx_http_cache_purge_persistence_transition(
+        ns->registry, ns->registry->phase, NGX_CACHE_PURGE_REGISTRY_POISONED);
+#endif
+}
+
+
+/*
  * Phase C: the durable precommits.  After this phase every artifact the
  * run depends on exists on disk; a failure here converts the namespace
  * plan (never the whole boot) to the disabled or degraded outcome.
@@ -3413,26 +3444,7 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
     ngx_int_t                           rc;
 
     if (plan->outcome == NGX_CACHE_PURGE_BOOT_DEGRADED) {
-#if (NGX_WIN32)
-        plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
-#else
-        /*
-         * The run revokes automatic restore by poisoning the trusted
-         * lineage record.  When that record cannot be written reliably
-         * (the parent directory is not provably master-private), the
-         * namespace is disabled and passes through instead: nothing
-         * mutates, so the previous snapshot stays safe to restore.
-         */
-        if (ngx_http_cache_purge_state_parent_trusted(ns) != NGX_OK
-            || ngx_http_cache_purge_lineage_poison(ns) != NGX_OK)
-        {
-            plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
-            return NGX_OK;
-        }
-
-        (void) ngx_http_cache_purge_persistence_transition(
-            registry, registry->phase, NGX_CACHE_PURGE_REGISTRY_POISONED);
-#endif
+        ngx_http_cache_purge_boot_degrade_revoke(ns, plan);
         return NGX_OK;
     }
 
@@ -3506,9 +3518,16 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
             return NGX_OK;
         }
         if (rc != NGX_OK) {
+            /*
+             * An ordinary epoch I/O error may still run degraded, but the
+             * degraded run will accept invalidations: revoke automatic
+             * restore through the single poison path before serving.  A
+             * revocation failure keeps the run disabled instead.
+             */
             ngx_http_cache_purge_boot_release(ns);
             plan->outcome = NGX_CACHE_PURGE_BOOT_DEGRADED;
             plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
+            ngx_http_cache_purge_boot_degrade_revoke(ns, plan);
             return NGX_OK;
         }
     }

@@ -198,6 +198,7 @@ subtest 'master persistence registry identity, phases, close-only abandon and st
                . function('persistence_acquire')
                . function('persistence_abandon')
                . function('persistence_transition')
+               . function('lineage_name_at')
                . function('state_open_at')
                . function('state_unlink')
                . function('state_rename')

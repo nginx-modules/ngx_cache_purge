@@ -3811,7 +3811,10 @@ static int (*real_openat)(int, const char *, int, ...);
 static int fail_hit(const char *path)
 {
     const char *hit = getenv("OPEN_FAIL_SUBSTR");
-    return hit && *hit && strstr(path, hit) != NULL;
+    const char *hit2 = getenv("OPEN_FAIL_SUBSTR2");
+    if (hit && *hit && strstr(path, hit) != NULL) { return 1; }
+    if (hit2 && *hit2 && strstr(path, hit2) != NULL) { return 1; }
+    return 0;
 }
 int open(const char *path, int flags, ...)
 {
@@ -4172,7 +4175,14 @@ static void record_fire(void)
     fprintf(f, "%ld\n", seen);
     fclose(f);
 }
-static void maybe_replace(const char *path)
+/*
+ * Replace the intercepted path with the forged body.  The descriptor-
+ * relative hooks pass the real dirfd: a relative name must be written
+ * through that descriptor, not through the process working directory.
+ * The success statistic is recorded only after the target was fully
+ * written and closed, so a statistic always proves real on-disk bytes.
+ */
+static void maybe_replace(int dirfd, const char *path)
 {
     const char *substr = getenv("OPEN_REPLACE_SUBSTR");
     const char *src = getenv("OPEN_REPLACE_SRC");
@@ -4183,7 +4193,6 @@ static void maybe_replace(const char *path)
     if (!substr || !*substr || !src || !*src || !at || !*at) { return; }
     if (strstr(path, substr) == NULL) { return; }
     if (++seen != atol(at)) { return; }
-    record_fire();
     sfd = real_open(src, O_RDONLY);
     if (sfd < 0) { return; }
     buf = malloc(64 * 1024 * 1024);
@@ -4192,7 +4201,11 @@ static void maybe_replace(const char *path)
         total += r;
     }
     close(sfd);
-    tfd = real_open(path, O_WRONLY);
+    if (dirfd == AT_FDCWD) {
+        tfd = real_open(path, O_WRONLY);
+    } else {
+        tfd = real_openat(dirfd, path, O_WRONLY);
+    }
     if (tfd < 0) { free(buf); return; }
     off = 0;
     while (off < total) {
@@ -4200,7 +4213,7 @@ static void maybe_replace(const char *path)
         if (w <= 0) { break; }
         off += w;
     }
-    close(tfd);
+    if (close(tfd) == 0) { record_fire(); }
     free(buf);
 }
 int open(const char *path, int flags, ...)
@@ -4216,7 +4229,7 @@ int open(const char *path, int flags, ...)
     if (real_open == NULL) { real_open = dlsym(RTLD_NEXT, "open"); }
     fd = (flags & O_CREAT) ? real_open(path, flags, mode)
                            : real_open(path, flags);
-    if (fd >= 0) { maybe_replace(path); }
+    if (fd >= 0) { maybe_replace(AT_FDCWD, path); }
     return fd;
 }
 int open64(const char *path, int flags, ...)
@@ -4232,7 +4245,7 @@ int open64(const char *path, int flags, ...)
     if (real_open64 == NULL) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
     fd = (flags & O_CREAT) ? real_open64(path, flags, mode)
                            : real_open64(path, flags);
-    if (fd >= 0) { maybe_replace(path); }
+    if (fd >= 0) { maybe_replace(AT_FDCWD, path); }
     return fd;
 }
 int openat(int dirfd, const char *path, int flags, ...)
@@ -4248,7 +4261,7 @@ int openat(int dirfd, const char *path, int flags, ...)
     if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
     fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
                            : real_openat(dirfd, path, flags);
-    if (fd >= 0) { maybe_replace(path); }
+    if (fd >= 0) { maybe_replace(dirfd, path); }
     return fd;
 }
 int openat64(int dirfd, const char *path, int flags, ...)
@@ -4264,7 +4277,7 @@ int openat64(int dirfd, const char *path, int flags, ...)
     if (real_openat == NULL) { real_openat = dlsym(RTLD_NEXT, "openat"); }
     fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
                            : real_openat(dirfd, path, flags);
-    if (fd >= 0) { maybe_replace(path); }
+    if (fd >= 0) { maybe_replace(dirfd, path); }
     return fd;
 }
 C
@@ -5308,10 +5321,17 @@ subtest 'a body swapped on the loading read is refused by the trusted digest' =>
                          });
     is(read_file($stats), "1\n",
        'the injection fired exactly on the single anchored read');
+    is(read_file(generation_state_path($t)), $forged,
+       'the injection actually rewrote the snapshot bytes on disk');
+    isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
+         'the trusted digest refused the swapped body and the epoch rotated');
     ok(!exists namespace_view($t, 'objects')->{persistence},
-       'the run stays healthy around the loading read');
+       'the run stays healthy around the refused body');
     is(request($t, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
        'the purged object stays purged');
+    like(read_file("$t->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*lease/s,
+         'the refusal is explicit in the log');
     stop_server($t);
 };
 
@@ -5767,6 +5787,109 @@ subtest 'a SIGKILLed master releases the state lock for a successor (daemon off)
     isnt($view->{epoch}, $epoch,
          'the crashed run left dirty evidence and the epoch rotates');
     stop_server($live);
+};
+
+
+
+subtest 'an epoch I/O degraded run revokes restore before accepting PURGE' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %fixed = (ld_preload => $fixed_epoch_preload,
+                 env => { FIXED_EPOCH_1 => 1111111111,
+                          FIXED_EPOCH_2 => 2222222222 });
+    my $name = 'epoch-degrade-revoke';
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         %fixed);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    my $lineage = read_file(lineage_path($s));
+    stop_server($s);
+    ok(-f lease_path($s), 'the clean run committed a CLEAN lease');
+
+    # Both the lease open and the first epoch creation fail with EMFILE:
+    # restore is refused and epoch creation hits the ordinary I/O error
+    # branch.  The degraded run accepts invalidations, so it must revoke
+    # automatic restore BEFORE serving; otherwise the next clean boot
+    # would resurrect the purged object from the untouched CLEAN set.
+    my $lease_name = substr(lease_path($s), length(lease_path($s)) - 46);
+    my $f = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         %fixed,
+                         ld_preload => "$fixed_epoch_preload:$open_preload",
+                         env => {
+                             FIXED_EPOCH_1 => 1111111111,
+                             FIXED_EPOCH_2 => 2222222222,
+                             OPEN_FAIL_SUBSTR => $lease_name,
+                             OPEN_FAIL_SUBSTR2 => '1111111111',
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*running non-persistent for this run \(state-directory\)/,
+                         ]);
+    my $view = namespace_view($f, 'objects');
+    is($view->{persistence}, 'degraded',
+       'the ordinary epoch error runs the namespace degraded');
+    is($view->{degraded_reason}, 'state-directory',
+       'the state directory is the reason');
+    isnt(read_file(lineage_path($f)), $lineage,
+         'the degraded boot revoked the trusted lineage record before serving');
+    is(request($f, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the degraded run still serves the warmed object');
+    is(request($f, '/cache/warm', 'PURGE')->{status}, 200,
+       'the degraded run accepts the invalidation');
+    stop_server($f);
+
+    # A plain restart must never restore the pre-degraded snapshot: the
+    # poisoned lineage record forbids it and the epoch rotates.
+    my $live = start_server($name, workers => 1, strict => 1,
+                            throttle => '60s');
+    isnt(namespace_view($live, 'objects')->{epoch}, $epoch,
+         'the revoked run starts cold with a rotated epoch');
+    is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'the invalidated object is never resurrected by a clean boot');
+    like(read_file("$live->{root}/error.log"),
+         qr/\[warn\].*refusing to restore.*lease/s,
+         'the refusal names the revoked lineage');
+    stop_server($live);
+};
+
+subtest 'a degraded epoch error without a reliable revocation stays disabled' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %fixed = (ld_preload => $fixed_epoch_preload,
+                 env => { FIXED_EPOCH_1 => 1111111111,
+                          FIXED_EPOCH_2 => 2222222222 });
+    my $name = 'epoch-degrade-norevoke';
+    my $s = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         %fixed);
+    warm($s);
+    stop_server($s);
+
+    # The lineage path occupied by a directory makes the revocation
+    # poison fail; the epoch I/O error may not degrade-cache without a
+    # revocation, so the run stays disabled and refuses invalidation.
+    mkdir lineage_path($s) or die "cannot occupy the lineage path: $!";
+    my $lease_name = substr(lease_path($s), length(lease_path($s)) - 46);
+    my $f = start_server($name, workers => 1, strict => 1, throttle => '60s',
+                         %fixed,
+                         ld_preload => "$fixed_epoch_preload:$open_preload",
+                         env => {
+                             FIXED_EPOCH_1 => 1111111111,
+                             FIXED_EPOCH_2 => 2222222222,
+                             OPEN_FAIL_SUBSTR => $lease_name,
+                             OPEN_FAIL_SUBSTR2 => '1111111111',
+                         },
+                         expected_severe => [
+                             qr/\[alert\].*no safe cache epoch can be established/,
+                         ]);
+    my $view = namespace_view($f, 'objects');
+    is($view->{persistence}, 'disabled',
+       'no revocation means no degraded caching');
+    is(request($f, '/cache/warm')->{headers}{'x-cache'}, 'BYPASS',
+       'requests pass through without caching');
+    is(request($f, '/cache/warm', 'PURGE')->{status}, 500,
+       'purge is refused while the revocation is impossible');
+    stop_server($f);
+
+    rmdir lineage_path($f) or die "cannot free the lineage path: $!";
 };
 
 
