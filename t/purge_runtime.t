@@ -2,7 +2,7 @@ use strict;
 use warnings;
 use Test::More;
 use Digest::MD5 qw(md5_hex);
-use Digest::SHA qw(sha1);
+use Digest::SHA qw(sha1 sha1_hex);
 use Compress::Raw::Zlib qw(crc32);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
@@ -409,6 +409,21 @@ sub lineage_path {
 sub running_marker_path {
     my ($s, $name) = @_;
     return "$s->{root}/purge-state/" . namespace_token($name) . '.running';
+}
+
+# The control-directory restore lease names itself with the SHA-1 hex of
+# the state path; its big-endian status word is 1 (RUNNING) or 2 (CLEAN).
+sub lease_status {
+    my ($s) = @_;
+    my $path = '/var/lib/ngx-cache-purge/'
+               . sha1_hex("$s->{root}/purge-state") . '.lease';
+    open my $fh, '<', $path or return undef;
+    binmode $fh;
+    local $/;
+    my $buf = <$fh>;
+    close $fh;
+    return undef unless defined $buf && length $buf >= 12;
+    return unpack('N', substr($buf, 8, 4));
 }
 
 sub epoch_files {
@@ -869,7 +884,9 @@ sub reload_server {
     my ($s, $settle) = @_;
     my %old = map { $_ => 1 } ($settle ? live_workers($s) : ());
     $s->{generation}++;
-    write_file("$s->{root}/nginx.conf", config($s));
+    my $config_text = $s->{config_text};
+    $config_text = $config_text->($s) if ref $config_text eq 'CODE';
+    write_file("$s->{root}/nginx.conf", $config_text || config($s));
     kill 'HUP', $s->{pid};
     await(sub { (request($s, '/status-a')->{headers}{'x-generation'} || '-1')
                 eq $s->{generation} }, 'new generation did not serve a response');
@@ -7254,8 +7271,12 @@ sub expect_interrupted_mutation {
     # The killed worker may have died holding the admission mutex (nginx
     # shared mutexes are not robust), in which case a graceful worker exit
     # wedges in exit_worker and the final snapshot can never run; that
-    # impossibility is documented, not worked around.  Either way the dirty
-    # marker must still be there for the next boot: force the group down.
+    # impossibility is documented, not worked around.  These runtime tests
+    # therefore prove the early-refusal gate and the fail-closed restart;
+    # the final-refusal and poison-latch behavior is covered by the native
+    # generation fixture (t/fixtures/generation_main.c).  Either way the
+    # dirty marker must still be there for the next boot: force the group
+    # down.
     kill 'KILL', -$s->{pid};
     is(waitpid($s->{pid}, 0), $s->{pid}, 'the master group is reaped');
     delete $s->{pid};
@@ -7624,8 +7645,8 @@ subtest 'both failed snapshots leave fail-closed restart evidence' => sub {
     delete $s->{pid};
     stop_origin($s);
     ok(-e $marker, 'both failed snapshots keep the dirty marker');
-    ok(-f generation_state_path($s) || 1,
-       'no clean state is claimed by the failed pair');
+    is(lease_status($s), 1,
+       'the restore lease never turned CLEAN after the double failure');
 
     my $again = start_server($name, workers => 1, strict => 1,
                              throttle => '60s');
@@ -7658,6 +7679,60 @@ subtest 'committed invalidations survive a restart through the authenticated sna
     is(request($again, '/cache/item')->{headers}{'x-cache'}, 'HIT',
        'the untouched sibling survives with it');
     stop_server($again);
+};
+
+
+subtest 'a foreground reload hands the active watchdog to the newest cycle under the mutex' => sub {
+    # A daemon-off master always owns the watchdog.  Reloading replaces the
+    # cycle the serving thread must inspect: the reload-time init_module
+    # publishes that newest cycle under the same mutex the thread reads it
+    # with, so the early snapshot after the reload commits the reloaded
+    # cycle's content, not a racy or stale one.
+    my $s = start_server('reload-watchdog-cycle', workers => 1, strict => 1,
+                         throttle => '60s');
+    warm($s);
+    my $marker = running_marker_path($s);
+
+    reload_server($s, 1);
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the reloaded master keeps serving');
+
+    # A mutation accepted after the reload must reach the snapshot the
+    # reloaded watchdog thread commits.
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
+    is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'the sibling is cached after the reload');
+    is(request($s, '/cache/item', 'PURGE')->{status}, 200,
+       'the post-reload invalidation is accepted');
+
+    ok(kill('QUIT', $s->{pid}), 'SIGQUIT reaches the reloaded master');
+    await(sub { !-e $marker },
+          'the reloaded watchdog did not persist early', 10);
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the reloaded master exits');
+    delete $s->{pid};
+    stop_origin($s);
+
+    my $again = start_server('reload-watchdog-cycle', workers => 1,
+                             strict => 1, throttle => '60s');
+    is(request($again, '/cache/item')->{headers}{'x-cache'}, 'MISS',
+       'the reloaded watchdog committed the post-reload purge');
+    is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the pre-reload state restores with it');
+    stop_server($again);
+
+    # Regression pin: init_module must reach the lifecycle state only
+    # through the locked decision helper, never through a lock-free cycle
+    # write of its own.  (The daemon-on live-thread branch of the same
+    # helper is exercised natively by the watchdog_real fixture.)
+    my $module = read_file(dirname(abs_path(__FILE__))
+                           . '/../ngx_cache_purge_module.c');
+    $module =~ /ngx_http_cache_purge_init_module\(ngx_cycle_t \*cycle\)\n\{(.*?)\n\}/s
+        or die 'missing init_module';
+    my $body = $1;
+    ok(index($body, 'ngx_cache_purge_shutdown_cycle = cycle') < 0,
+       'init_module no longer publishes the watchdog cycle without the mutex');
+    ok(index($body, 'ngx_http_cache_purge_shutdown_watchdog_start_for_cycle') >= 0,
+       'init_module delegates the decision to the locked helper');
 };
 
 done_testing();

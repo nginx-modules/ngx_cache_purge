@@ -260,13 +260,24 @@ static ngx_http_module_t  ngx_http_cache_purge_module_ctx = {
 static pthread_t        ngx_cache_purge_shutdown_thread;
 
 /*
- * Shutdown lifecycle state shared between the master thread and the
- * shutdown-watchdog thread.  None of it is volatile: every field is plain
- * memory guarded by ngx_cache_purge_fork_mutex, and the mutex is held
- * across fork() so the atfork child inherits it locked and releases it once.
- * The only lock-free reads left are the nginx shutdown flags ngx_quit and
- * ngx_terminate themselves, which are nginx's own sig_atomic_t state
- * written by the master's signal handler.
+ * Shutdown watchdog lifecycle, unified under one discipline: every field
+ * below is plain memory guarded by ngx_cache_purge_fork_mutex, and the
+ * mutex is held across fork() so the atfork child inherits it locked and
+ * releases it once.  The only lock-free reads left are the nginx shutdown
+ * flags ngx_quit and ngx_terminate themselves, which are nginx's own
+ * sig_atomic_t state written by the master's signal handler.
+ *
+ * Terminal-state rules:
+ *   - !started: no thread exists and start may create exactly one.
+ *   - started: exactly one thread exists; the unified stop sets stop and
+ *     joins it only AFTER releasing the mutex, because the thread takes
+ *     the mutex in its loop and cannot observe the stop request, let alone
+ *     exit, while the caller holds it.  A join under the mutex is the one
+ *     operation that must never happen (it self-deadlocks).
+ *   - start resets stop/done under the mutex before creating; a thread
+ *     that was created but could not be armed (a failed mask restore) is
+ *     accounted as started and returned as NGX_ABORT, and the caller
+ *     finishes it through the same unified stop.
  */
 static ngx_cycle_t     *ngx_cache_purge_shutdown_cycle;
 static ngx_flag_t       ngx_cache_purge_shutdown_stop;
@@ -277,16 +288,19 @@ static ngx_flag_t       ngx_cache_purge_atfork_restart;
 static pthread_mutex_t  ngx_cache_purge_fork_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
- * Bounded best-effort budget for the early snapshot: at most 50 attempts at
- * 100ms spacing, so repeated persist failures can stretch the observed
+ * Bounded best-effort budget for the early snapshot: at most 50 attempts
+ * at 100ms spacing, so repeated persist failures can stretch the observed
  * shutdown by roughly five seconds and never more -- no unbounded retry.
- * Exhausting the budget leaves the dirty marker in place and lets the final
- * exit_master snapshot act as the single backstop.
+ * Exhausting the budget leaves the dirty marker in place and lets the
+ * final exit_master snapshot act as the single backstop.
  */
 #define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS  50
 
 
-static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle);
+static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(
+    ngx_cycle_t *cycle);
+static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(
+    ngx_cycle_t *cycle, ngx_flag_t daemon);
 static void ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle);
 
 
@@ -319,10 +333,11 @@ ngx_http_cache_purge_demote_all(ngx_cycle_t *cycle, ngx_uint_t reason)
 
 /*
  * Fork discipline: the watchdog thread must never be copied into a child.
- * The prepare handler flags the thread for a restart, stops and joins it,
- * then takes the fork mutex and keeps it locked across the fork itself, so
- * the child inherits consistent lifecycle state plus a locked mutex that
- * its handler releases exactly once.
+ * The prepare handler flags the thread for a restart, stops and joins it
+ * (through the unified stop, so the join happens without the mutex), then
+ * takes the fork mutex and keeps it locked across the fork itself, so the
+ * child inherits consistent lifecycle state plus a locked mutex that its
+ * handler releases exactly once.
  */
 static void
 ngx_http_cache_purge_atfork_prepare(void)
@@ -339,7 +354,7 @@ ngx_http_cache_purge_atfork_prepare(void)
     (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 
     if (ngx_cache_purge_atfork_restart) {
-        /* Without the mutex: the thread needs it to observe the stop. */
+        /* The unified stop joins without the mutex. */
         ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
     }
 
@@ -443,28 +458,25 @@ ngx_http_cache_purge_shutdown_watchdog(void *arg)
 }
 
 
+/*
+ * Requires fork_mutex held.  Publishes the newest cycle for both a running
+ * thread and a new one, then creates the watchdog when none exists: the
+ * fork-handler registration happens once, signals are blocked around the
+ * creation, and a successful pthread_create is accounted as started before
+ * the mask restore is attempted.  A restore failure therefore leaves a
+ * real thread behind and returns NGX_ABORT; the caller must finish it via
+ * the unified stop, which is the only join path and never holds the mutex.
+ */
 static ngx_int_t
-ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
+ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
 {
     int       rc, restore_rc;
     sigset_t  set, oldset;
 
-    if (ngx_test_config) {
-        return NGX_OK;
-    }
-#if (nginx_version >= 1009002)
-    if (ngx_dump_config) {
-        return NGX_OK;
-    }
-#endif
-
-    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
-
-    /* The newest cycle wins, also when the thread is already running. */
+    /* The newest cycle wins, also for an already running thread. */
     ngx_cache_purge_shutdown_cycle = cycle;
 
     if (ngx_cache_purge_shutdown_started) {
-        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         return NGX_OK;
     }
 
@@ -473,7 +485,6 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
                             ngx_http_cache_purge_atfork_parent,
                             ngx_http_cache_purge_atfork_child);
         if (rc != 0) {
-            (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
             ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                           "ngx_cache_purge: cannot register fork handlers");
             return NGX_ERROR;
@@ -485,14 +496,14 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
     ngx_cache_purge_shutdown_done = 0;
 
     /*
-     * The master uses sigsuspend() and must receive every process signal on
-     * its own thread.  Block signals before creation so the watchdog inherits
-     * the mask from its first instruction, then restore the master's mask.
+     * The master uses sigsuspend() and must receive every process signal
+     * on its own thread.  Block signals before creation so the watchdog
+     * inherits the mask from its first instruction, then restore the
+     * master's mask.
      */
     sigfillset(&set);
     rc = pthread_sigmask(SIG_BLOCK, &set, &oldset);
     if (rc != 0) {
-        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot block watchdog signals");
         return NGX_ERROR;
@@ -500,32 +511,104 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
 
     rc = pthread_create(&ngx_cache_purge_shutdown_thread, NULL,
                         ngx_http_cache_purge_shutdown_watchdog, cycle);
+    if (rc == 0) {
+        /*
+         * The thread exists from this point: account it before anything
+         * fallible so the unified stop is always able to join it, and so a
+         * restore failure below can hand it to the caller as NGX_ABORT.
+         */
+        ngx_cache_purge_shutdown_started = 1;
+    }
+
     restore_rc = pthread_sigmask(SIG_SETMASK, &oldset, NULL);
     if (restore_rc != 0) {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, restore_rc,
                       "ngx_cache_purge: cannot restore master signals");
         if (rc == 0) {
             ngx_cache_purge_shutdown_stop = 1;
-            (void) pthread_join(ngx_cache_purge_shutdown_thread, NULL);
+            return NGX_ABORT;
         }
-        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         return NGX_ERROR;
     }
 
     if (rc != 0) {
-        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot create the shutdown watchdog");
         return NGX_ERROR;
     }
 
-    ngx_cache_purge_shutdown_started = 1;
-    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
-
     return NGX_OK;
 }
 
 
+/*
+ * Convert an internal start result for callers.  NGX_ABORT means a thread
+ * was created but could not be armed (the mask restore failed); the
+ * unified stop joins it after releasing fork_mutex and the start reports
+ * NGX_ERROR.  Every join goes through that path and none while holding the
+ * mutex, so a restore failure can never wedge the master the way a
+ * mutex-held join of a mutex-waiting thread would.
+ */
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_finish_start(ngx_cycle_t *cycle,
+    ngx_int_t rc)
+{
+    if (rc != NGX_ABORT) {
+        return rc;
+    }
+
+    ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
+    return NGX_ERROR;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
+{
+    ngx_int_t  rc;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    rc = ngx_http_cache_purge_shutdown_watchdog_start_locked(cycle);
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    return ngx_http_cache_purge_shutdown_watchdog_finish_start(cycle, rc);
+}
+
+
+/*
+ * The single locked decision path used by init_module: a foreground
+ * master always owns the watchdog, a daemon master starts one only when a
+ * thread from a previous incarnation is still running (the single-process
+ * reload hand-off).  The started inspection, the newest-cycle publication
+ * and the create-or-reuse decision all happen in one critical section, so
+ * the watchdog thread can never observe a cycle write that raced with a
+ * lock-free reader.
+ */
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(ngx_cycle_t *cycle,
+    ngx_flag_t daemon)
+{
+    ngx_int_t  rc;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    rc = (!daemon || ngx_cache_purge_shutdown_started)
+         ? ngx_http_cache_purge_shutdown_watchdog_start_locked(cycle)
+         : NGX_OK;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    return ngx_http_cache_purge_shutdown_watchdog_finish_start(cycle, rc);
+}
+
+
+/*
+ * The unified stop/join, usable by exit paths, atfork prepare and the
+ * start failure path alike: set the stop request under the mutex, release
+ * the mutex, and only then join.  The thread takes fork_mutex in its loop,
+ * so joining while holding it would wait for a thread that is itself
+ * waiting for the mutex -- a self-deadlock.  After a successful join the
+ * thread is accounted as gone, which keeps repeated stops idempotent and
+ * prevents duplicate or leaked threads.
+ */
 static void
 ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle)
 {
@@ -539,7 +622,6 @@ ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle)
     ngx_cache_purge_shutdown_stop = 1;
     (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 
-    /* Join without the mutex: the thread must take it to see the stop. */
     rc = pthread_join(ngx_cache_purge_shutdown_thread, NULL);
     if (rc != 0) {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
@@ -551,6 +633,7 @@ ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle)
     (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 }
 #endif
+
 
 
 
@@ -638,19 +721,22 @@ ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
     ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
     if (cmcf->namespaces.nelts != 0
         && ngx_http_cache_purge_persistence_active(&cmcf->namespaces)
-        && (!ccf->daemon || ngx_cache_purge_shutdown_started))
+        && ccf != NULL)
     {
-        /* Daemon mode forks after this hook and cannot retain the thread. */
-        /* Reload keeps the thread but replaces the cycle it must inspect. */
-        ngx_cache_purge_shutdown_cycle = cycle;
-        if (ngx_http_cache_purge_shutdown_watchdog_start(cycle) != NGX_OK) {
-            /*
-             * Early shutdown snapshots are unavailable.  Degrade every
-             * namespace to non-persistent for this run and keep serving:
-             * boot already left the on-disk state consistent, the exit
-             * snapshot is skipped, and the poisoned trusted lineage
-             * record makes the next boot rotate the epoch.
-             */
+        /*
+         * One locked path decides whether this run needs the shutdown
+         * watchdog (always in a foreground master; on reload when a
+         * thread from a previous incarnation is still running) and
+         * publishes the newest cycle under the same mutex discipline the
+         * watchdog thread reads it with.  A failure here demotes exactly
+         * like any other watchdog unavailability: boot already left the
+         * on-disk state consistent, the exit snapshot is skipped, and the
+         * poisoned trusted lineage record makes the next boot rotate.
+         */
+        if (ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(cycle,
+                                                                   ccf->daemon)
+            != NGX_OK)
+        {
             ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
                           "ngx_cache_purge: the shutdown watchdog is "
                           "unavailable; every namespace is degraded to "

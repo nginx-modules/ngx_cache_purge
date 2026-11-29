@@ -149,6 +149,31 @@ ngx_http_cache_purge_generation_shutdown(ngx_cycle_t *cycle)
 
 
 static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(ngx_cycle_t *cycle,
+    ngx_flag_t daemon)
+{
+    /* Mirrors the real locked decision: a daemon master with no running
+     * thread starts none and never even publishes the cycle. */
+    if (daemon && !ngx_cache_purge_shutdown_started) {
+        return NGX_OK;
+    }
+    if (fail_watchdog_start) {
+        fail_watchdog_start = 0;
+        return NGX_ERROR;
+    }
+    if (ngx_cache_purge_shutdown_started) {
+        /* The newest cycle wins, also for an already running thread. */
+        ngx_cache_purge_shutdown_cycle = cycle;
+        return NGX_OK;
+    }
+    ngx_cache_purge_shutdown_started = 1;
+    ngx_cache_purge_shutdown_cycle = cycle;
+    record_lock_event('R');
+    watchdog_calls++;
+    return NGX_OK;
+}
+
+static ngx_int_t
 ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
 {
     (void) cycle;

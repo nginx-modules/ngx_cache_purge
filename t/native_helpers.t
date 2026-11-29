@@ -172,6 +172,38 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
     run("$tmp/daemon-watchdog");
 };
 
+subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under the mutex' => sub {
+    my $module = read_file("$root/ngx_cache_purge_module.c");
+    my ($watchdog_types) = $module
+        =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?\nstatic void ngx_http_cache_purge_shutdown_watchdog_stop\(ngx_cycle_t \*cycle\);\n)/s
+        or die 'missing watchdog lifecycle state';
+    my ($watchdog_thread) = $module
+        =~ /(static void \*\nngx_http_cache_purge_shutdown_watchdog\(void \*arg\)\n\{.*?\n\}\n)/s
+        or die 'missing watchdog thread function';
+    write_file("$tmp/watchdog-real.c",
+               fixture('watchdog_real_shim')
+               . $watchdog_types . "\n"
+               . join("\n", map { function($_, $module) }
+                      qw(atfork_prepare atfork_parent atfork_child))
+               . "\n" . $watchdog_thread . "\n"
+               . join("\n", map { function($_, $module) }
+                      qw(shutdown_watchdog_start_locked
+                         shutdown_watchdog_finish_start
+                         shutdown_watchdog_start
+                         shutdown_watchdog_start_for_cycle
+                         shutdown_watchdog_stop))
+               . "\n#endif\n\n"
+               . fixture('watchdog_real_main'));
+    run(@cc, "$tmp/watchdog-real.c", '-o', "$tmp/watchdog-real",
+        # The fixture's no-op ngx_log_error discards the only use of the
+        # stop helper's cycle parameter.
+        '-Wno-error=unused-parameter',
+        '-Wl,--wrap=pthread_sigmask', '-lpthread');
+    # The hard timeout proves the restore-failure paths cannot hang: on the
+    # reviewed tip the mutex-held join deadlocked the master here.
+    run('timeout', '20', "$tmp/watchdog-real");
+};
+
 subtest 'generation mutation evidence gate' => sub {
     my $invalidation = read_file("$root/ngx_cache_purge_invalidation.c");
     $invalidation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?ngx_http_cache_purge_boot_plan_t;)/s
