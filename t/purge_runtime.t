@@ -5984,8 +5984,9 @@ subtest 'a short or failed swap write never records a success hit' => sub {
            'the trusted run purges the object');
         my $epoch = namespace_view($s, 'objects')->{epoch};
         stop_server($s);
+        my $body = read_file(generation_state_path($s));
 
-        my $forged = read_file(generation_state_path($s));
+        my $forged = $body;
         my $ns_len = unpack('N', substr($forged, 8, 4));
         my $count = unpack('N', substr($forged, 12, 4));
         my $off = 64 + $ns_len;
@@ -6021,8 +6022,7 @@ subtest 'a short or failed swap write never records a success hit' => sub {
         my $mixed = read_file(generation_state_path($t));
         is(substr($mixed, 56, 4), substr($forged, 56, 4),
            'the forged CRC prefix landed on disk');
-        isnt(substr($mixed, 56, 4), substr(read_file(generation_state_path($s)),
-                                           56, 4),
+        isnt(substr($mixed, 56, 4), substr($body, 56, 4),
              'the landed bytes really are the forged prefix');
         isnt($mixed, $forged, 'the full forged body did not land');
         isnt(namespace_view($t, 'objects')->{epoch}, $epoch,
