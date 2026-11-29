@@ -38,11 +38,13 @@ jobs:
           - {arch: x86_64,  platform: linux/amd64,   runner: ubuntu-24.04}
           - {arch: i386,    platform: linux/386,     runner: ubuntu-24.04}
           - {arch: aarch64, platform: linux/arm64,   runner: ubuntu-24.04-arm}
-          - {arch: armv7,   platform: linux/arm/v7,  runner: ubuntu-24.04-arm, qemu: arm}
-          - {arch: armv6,   platform: linux/arm/v6,  runner: ubuntu-24.04-arm, qemu: arm}
+          # Not every arm64 runner host can execute 32-bit code, so these use
+          # QEMU only when the probe below fails.
+          - {arch: armv7,   platform: linux/arm/v7,  runner: ubuntu-24.04-arm, qemu: arm, probe: true}
+          - {arch: armv6,   platform: linux/arm/v6,  runner: ubuntu-24.04-arm, qemu: arm, probe: true}
           - {arch: riscv64, platform: linux/riscv64, runner: ubuntu-24.04-arm, qemu: riscv64}
-          - {arch: ppc64le, platform: linux/ppc64le, runner: ubuntu-24.04,     qemu: ppc64le}
-          # Big-endian.
+          - {arch: ppc64le, platform: linux/ppc64le, runner: ubuntu-24.04-arm, qemu: ppc64le}
+          # Big-endian. Its strong memory ordering suits an x86 host better.
           - {arch: s390x,   platform: linux/s390x,   runner: ubuntu-24.04,     qemu: s390x}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,8 +52,19 @@ jobs:
           persist-credentials: false
       - name: Download NGINX
         run: sh t/download.sh "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" "nginx-$NGINX_VERSION.tar.gz"
+      - name: Probe native execution
+        id: native
+        if: matrix.probe
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if docker run --rm --platform "$PLATFORM" "alpine:$ALPINE_VERSION" true; then
+            echo 'supported=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no native $PLATFORM execution on this host, using QEMU"
+          fi
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: matrix.qemu
+        if: matrix.qemu && steps.native.outputs.supported != 'true'
         with:
           image: tonistiigi/binfmt:qemu-v10.2.3
           platforms: ${{ matrix.qemu }}
