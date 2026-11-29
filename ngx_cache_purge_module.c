@@ -2038,6 +2038,47 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     has_any_upstream |= has_uwsgi_pass;
 # endif
 
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+    /* An "if" copies the parent's upstreams; prefer its own *_pass. */
+    conf->upstreams = 0;
+#  if (NGX_HTTP_FASTCGI)
+    if (has_fastcgi_pass) {
+        conf->upstreams |= NGX_CACHE_PURGE_UPSTREAM_FASTCGI;
+    }
+#  endif
+#  if (NGX_HTTP_PROXY)
+    if (has_proxy_pass) {
+        conf->upstreams |= NGX_CACHE_PURGE_UPSTREAM_PROXY;
+    }
+#  endif
+#  if (NGX_HTTP_SCGI)
+    if (has_scgi_pass) {
+        conf->upstreams |= NGX_CACHE_PURGE_UPSTREAM_SCGI;
+    }
+#  endif
+#  if (NGX_HTTP_UWSGI)
+    if (has_uwsgi_pass) {
+        conf->upstreams |= NGX_CACHE_PURGE_UPSTREAM_UWSGI;
+    }
+#  endif
+
+    if (clcf->noname && (conf->upstreams & ~prev->upstreams)) {
+        conf->upstreams &= ~prev->upstreams;
+#  if (NGX_HTTP_FASTCGI)
+        has_fastcgi_pass = conf->upstreams & NGX_CACHE_PURGE_UPSTREAM_FASTCGI;
+#  endif
+#  if (NGX_HTTP_PROXY)
+        has_proxy_pass = conf->upstreams & NGX_CACHE_PURGE_UPSTREAM_PROXY;
+#  endif
+#  if (NGX_HTTP_SCGI)
+        has_scgi_pass = conf->upstreams & NGX_CACHE_PURGE_UPSTREAM_SCGI;
+#  endif
+#  if (NGX_HTTP_UWSGI)
+        has_uwsgi_pass = conf->upstreams & NGX_CACHE_PURGE_UPSTREAM_UWSGI;
+#  endif
+    }
+# endif
+
     /*
      * A matching upstream wins, then a local directive.  A location without
      * an upstream or a local directive keeps the inherited purge.

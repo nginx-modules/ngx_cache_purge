@@ -13,6 +13,12 @@
 #define NGX_CACHE_PURGE_RESPONSE_TYPE_TEXT  4
 #define NGX_CACHE_PURGE_RESPONSE_TYPE_NONE  5
 
+/* Protocols with an upstream (*_pass) in a location. */
+#define NGX_CACHE_PURGE_UPSTREAM_FASTCGI  0x01
+#define NGX_CACHE_PURGE_UPSTREAM_PROXY    0x02
+#define NGX_CACHE_PURGE_UPSTREAM_SCGI     0x04
+#define NGX_CACHE_PURGE_UPSTREAM_UWSGI    0x08
+
 #define NGX_CACHE_PURGE_QUEUE_SIZE_DEFAULT   1024
 #define NGX_CACHE_PURGE_BATCH_SIZE_DEFAULT   10
 #define NGX_CACHE_PURGE_BATCH_SIZE_MAX       64
@@ -269,6 +275,7 @@ typedef struct {
     ngx_http_handler_pt           handler;
     ngx_http_handler_pt           original_handler;
     ngx_flag_t                    enforce_method_gate;
+    ngx_uint_t                    upstreams;
     ngx_uint_t                    response_type;
     ngx_str_t                     queue_status_cache_path;
     ngx_http_cache_purge_path_t  *queue_status_path;

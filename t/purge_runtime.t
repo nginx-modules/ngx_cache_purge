@@ -168,6 +168,11 @@ REFRESH
             $gateway_http .= "\n${g}_cache_purge PURGE from 127.0.0.1;";
         }
         my $gateway_if = $s->{gateway_if} ? 'if ($arg_t) { set $gateway_if 1; }' : '';
+        # gateway_if_pass: proxy_pass in the location, *_pass only inside "if"
+        my $gateway_pass = $s->{gateway_if_pass}
+            ? "proxy_pass http://127.0.0.1:$origin_port;\n"
+              . "            if (\$arg_t) { ${g}_pass 127.0.0.1:$origin_port; }"
+            : "${g}_pass 127.0.0.1:$origin_port;";
         $gateway_location = <<"GATEWAY";
         location /gateway/ {
             $proxy_purge
@@ -179,7 +184,7 @@ REFRESH
             ${g}_param REQUEST_METHOD \$request_method;
             ${g}_param REQUEST_URI \$request_uri;
             $length_param
-            ${g}_pass 127.0.0.1:$origin_port;
+            $gateway_pass
             $gateway_purge
             add_header X-Cache \$upstream_cache_status always;
         }
@@ -1047,6 +1052,28 @@ subtest 'inherited proxy_cache_purge does not take over *_pass locations' => sub
                "$protocol/if=$if: purged entry is unreachable");
             stop_server($s);
         }
+    }
+};
+
+subtest '*_pass inside "if" wins over the copied proxy_pass' => sub {
+    plan skip_all => 'nginx without the rewrite module' unless nginx_has_rewrite();
+    for my $protocol (qw(fastcgi scgi uwsgi)) {
+        my $s = start_server("gateway-if-pass-$protocol", workers => 1,
+                             gateway => $protocol, gateway_inherit => 1,
+                             gateway_if_pass => 1, controlled_origin => 1,
+                             background => 0);
+        my $uri = '/gateway/first?t=1';
+        is(request($s, $uri)->{content}, "$protocol origin content\n",
+           "$protocol: request is served by the *_pass inside if");
+        await(sub { (request($s, $uri)->{headers}{'x-cache'} || '') eq 'HIT' },
+              "$protocol: native cache did not warm");
+        my $r = request($s, $uri, 'PURGE');
+        is($r->{status}, 200, "$protocol: PURGE completed");
+        is($r->{headers}{'cache-purge-code'}, 'purged',
+           "$protocol: PURGE uses the $protocol cache, not proxy_cache");
+        is(request($s, $uri)->{headers}{'x-cache'}, 'MISS',
+           "$protocol: purged entry is unreachable");
+        stop_server($s);
     }
 };
 
