@@ -128,6 +128,24 @@ start rotates the epoch so invalidated entries stay unreachable. With the defaul
 `daemon on`, nginx has no post-daemonization module hook to retain the
 watchdog, so only final master shutdown persists state and a forced kill may
 still start cold. `nginx -t` and `nginx -T` do not touch this state.
+
+Supported trust model for warm restore: the control path
+(`/var/lib/ngx-cache-purge`), the state directory, their parent
+directories, and every relevant ancestor must remain non-attacker-writable
+for the entire supported lifetime. A fully compromised worker is in scope
+but cannot modify, rename, recreate or replace those paths in the first
+place; a currently untrusted path degrades or disables immediately with a
+visible diagnostic and never restores. Any external compromise, rename,
+recreation, or ancestor-writable interval invalidates the restoration
+lineage and requires an explicit operator reset (delete the state files
+and the lease record) or a genuinely fresh state path before warm
+restore. This is an operational trust boundary, not a claim of automatic
+historical detection: no record on the same writable disk can prove the
+violation happened, so automatic restore will trust a merely repaired path
+again, and permission repair is not a recovery procedure. Deployments that
+must keep warm restore safe after such a violation need a non-rollbackable
+trust anchor (for example a TPM or remote attestation), which is out of
+scope for this module.
 Persistence never aborts startup: an untrusted or unavailable state
 directory, a master that shares its UID with the workers, a contended state
 lock, or an unavailable OS CSPRNG degrades the namespace explicitly
