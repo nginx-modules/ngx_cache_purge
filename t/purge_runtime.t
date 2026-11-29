@@ -5822,6 +5822,7 @@ subtest 'an epoch I/O degraded run revokes restore before accepting PURGE' => su
                              OPEN_FAIL_SUBSTR2 => '1111111111',
                          },
                          expected_severe => [
+                             qr/\[emerg\].*cannot create a new epoch/,
                              qr/\[alert\].*running non-persistent for this run \(state-directory\)/,
                          ]);
     my $view = namespace_view($f, 'objects');
@@ -5840,7 +5841,10 @@ subtest 'an epoch I/O degraded run revokes restore before accepting PURGE' => su
     # A plain restart must never restore the pre-degraded snapshot: the
     # poisoned lineage record forbids it and the epoch rotates.
     my $live = start_server($name, workers => 1, strict => 1,
-                            throttle => '60s');
+                            throttle => '60s',
+                            expected_severe => [
+                                qr/\[emerg\].*cannot create a new epoch/,
+                            ]);
     isnt(namespace_view($live, 'objects')->{epoch}, $epoch,
          'the revoked run starts cold with a rotated epoch');
     is(request($live, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
@@ -5878,6 +5882,7 @@ subtest 'a degraded epoch error without a reliable revocation stays disabled' =>
                              OPEN_FAIL_SUBSTR2 => '1111111111',
                          },
                          expected_severe => [
+                             qr/\[emerg\].*cannot create a new epoch/,
                              qr/\[alert\].*no safe cache epoch can be established/,
                          ]);
     my $view = namespace_view($f, 'objects');
