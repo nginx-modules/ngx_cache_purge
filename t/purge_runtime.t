@@ -5512,9 +5512,10 @@ subtest 'state directory aliases are refused and the boot rolls back' => sub {
                              my $s = shift;
                              $s->{state_path} = "$base/$name/through/state";
                              my $text = config($s);
-                             $text .= "\ncache_purge_namespace objects2 128k "
-                                    . "$base/$name/target/state;\n"
-                                    . "cache_purge_key objects2 \$uri;\n";
+                             my $extra = "    cache_purge_namespace objects2 "
+                                         . "128k $base/$name/target/state;\n";
+                             $text =~ s/\}\n\z/$extra}\n/
+                                 or die 'cannot place the second namespace';
                              return $text;
                          });
     like(read_file("$s->{root}/error.log"),
