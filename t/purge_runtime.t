@@ -5870,6 +5870,7 @@ subtest 'a degraded epoch error without a reliable revocation stays disabled' =>
     # The lineage path occupied by a directory makes the revocation
     # poison fail; the epoch I/O error may not degrade-cache without a
     # revocation, so the run stays disabled and refuses invalidation.
+    unlink lineage_path($s) or die "cannot clear the lineage record: $!";
     mkdir lineage_path($s) or die "cannot occupy the lineage path: $!";
     my $lease_name = substr(lease_path($s), length(lease_path($s)) - 46);
     my $f = start_server($name, workers => 1, strict => 1, throttle => '60s',
