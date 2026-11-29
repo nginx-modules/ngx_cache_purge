@@ -13,6 +13,9 @@ static int count_renameat, count_unlinkat;
 static int inject_openat_errno;    /* every openat fails with this */
 static int inject_openat_eexist_n; /* the first N openat calls get EEXIST */
 static int inject_write_fd;        /* write fails on this fd while armed */
+static int inject_zero_fd;         /* write makes zero progress, errno untouched */
+static int inject_short_zero_fd;   /* one byte of progress, then zero */
+static int short_zero_done;
 static int inject_close_fd;        /* close fails on this fd while armed */
 static int inject_fsync_fd;        /* fsync fails on this fd while armed */
 static int inject_renameat;        /* every renameat fails with EIO */
@@ -70,6 +73,18 @@ ssize_t
 __wrap_write(int fd, const void *buf, size_t count)
 {
     count_write++;
+    if (inject_zero_fd >= 0 && fd == inject_zero_fd) {
+        errno = 0;
+        return 0;
+    }
+    if (inject_short_zero_fd >= 0 && fd == inject_short_zero_fd) {
+        if (!short_zero_done) {
+            short_zero_done = 1;
+            return 1;
+        }
+        errno = 0;
+        return 0;
+    }
     if (inject_write_fd >= 0 && fd == inject_write_fd) {
         errno = EIO;
         return -1;
@@ -149,6 +164,9 @@ reset_counters(void)
     inject_openat_errno = 0;
     inject_openat_eexist_n = 0;
     inject_write_fd = -1;
+    inject_zero_fd = -1;
+    inject_short_zero_fd = -1;
+    short_zero_done = 0;
     inject_close_fd = -1;
     inject_fsync_fd = -1;
     inject_renameat = 0;
@@ -440,6 +458,59 @@ int main(int argc, char **argv)
     fixture_registry.state_dir_fd = NGX_INVALID_FILE;
     assert(!dir_has_tmp(dir));
     puts("8 failed directory fsync keeps the authentic committed bytes");
+
+    /* 9. A zero-progress first write: the commit must hard-fail with a
+     * deterministic EIO even though the write set no errno; the temporary
+     * is removed and the target never appears. */
+    reset_counters();
+    scenario_dir(dir, sizeof(dir));
+    fixture_registry.state_dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(fixture_registry.state_dir_fd >= 0);
+    {
+        ngx_fd_t probe = ngx_http_cache_purge_state_tmp_create(
+                             &fixture_ns, tmpname, sizeof(tmpname));
+        assert(probe != NGX_INVALID_FILE);
+        errno = 0;
+        inject_zero_fd = publish_fd;
+        rc = ngx_http_cache_purge_state_tmp_commit(&fixture_ns, probe,
+                                                   buf, sizeof(buf));
+        assert(rc == NGX_ERROR && errno == EIO);
+        assert(count_write == 1);
+        (void) ngx_http_cache_purge_state_unlink(&fixture_ns, tmpname);
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        assert(stat(path, &sb) == -1 && errno == ENOENT);
+    }
+    (void) __real_close(fixture_registry.state_dir_fd);
+    fixture_registry.state_dir_fd = NGX_INVALID_FILE;
+    inject_zero_fd = -1;
+    assert(!dir_has_tmp(dir));
+    puts("9 zero-progress write hard-fails with EIO and publishes nothing");
+
+    /* 10. One byte of progress followed by a stuck zero-progress write:
+     * still a hard failure, never a truncated publication. */
+    reset_counters();
+    scenario_dir(dir, sizeof(dir));
+    fixture_registry.state_dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
+    assert(fixture_registry.state_dir_fd >= 0);
+    {
+        ngx_fd_t probe = ngx_http_cache_purge_state_tmp_create(
+                             &fixture_ns, tmpname, sizeof(tmpname));
+        assert(probe != NGX_INVALID_FILE);
+        errno = 0;
+        inject_short_zero_fd = publish_fd;
+        rc = ngx_http_cache_purge_state_tmp_commit(&fixture_ns, probe,
+                                                   buf, sizeof(buf));
+        assert(rc == NGX_ERROR && errno == EIO);
+        assert(count_write == 2);
+        (void) ngx_http_cache_purge_state_unlink(&fixture_ns, tmpname);
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        assert(stat(path, &sb) == -1 && errno == ENOENT);
+    }
+    (void) __real_close(fixture_registry.state_dir_fd);
+    fixture_registry.state_dir_fd = NGX_INVALID_FILE;
+    inject_short_zero_fd = -1;
+    assert(!dir_has_tmp(dir));
+    puts("10 short write followed by zero progress hard-fails with EIO");
 
     puts("snapshot publication fault-injection windows checked");
     return 0;

@@ -614,10 +614,13 @@ ngx_http_cache_purge_state_tmp_create(
 
 
 /*
- * Ordered durability for the serialized snapshot bytes: complete writes
- * (a short or failed write is an error), file fsync, and a checked close.
- * The descriptor is closed exactly once on every path and the first
- * failure's errno is kept, so a failed close cannot mask a failed fsync.
+ * Ordered durability for the serialized snapshot bytes: complete writes,
+ * file fsync, and a checked close.  The descriptor is closed exactly once
+ * on every path and the first failure's errno is kept, so a failed close
+ * cannot mask a failed fsync.  A zero-progress write on a positive-length
+ * request need not set errno, so it is a deterministic hard error: an
+ * incomplete temporary must never reach the rename and be published as a
+ * clean snapshot.
  */
 static ngx_int_t
 ngx_http_cache_purge_state_tmp_commit(ngx_http_cache_purge_namespace_t *ns,
@@ -632,8 +635,15 @@ ngx_http_cache_purge_state_tmp_commit(ngx_http_cache_purge_namespace_t *ns,
 
     while (written < total) {
         n = ngx_write_fd(fd, buf + written, total - written);
-        if (n <= 0) {
+        if (n < 0) {
             err = ngx_errno;
+            if (err == 0) {
+                err = EIO;
+            }
+            break;
+        }
+        if (n == 0) {
+            err = EIO;
             break;
         }
         written += (size_t) n;
@@ -713,7 +723,22 @@ ngx_http_cache_purge_state_tmp_clear_all(ngx_http_cache_purge_namespace_t *ns)
     len = sizeof(".tmp") - 1;
 
     for ( ;; ) {
+        /*
+         * ngx_read_dir returns NGX_ERROR for both end-of-directory and a
+         * real readdir(2) failure without recording errno, so the caller
+         * must clear errno first: zero marks a normal end, anything else
+         * is an iteration error that must never be mistaken for a
+         * completed sweep.
+         */
+        ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
+            if (ngx_errno != 0) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot iterate the state "
+                              "directory while sweeping stale snapshot "
+                              "temporary files of namespace \"%V\"",
+                              &ns->name);
+            }
             break;
         }
 
@@ -1166,7 +1191,23 @@ ngx_http_cache_purge_running_exists(ngx_http_cache_purge_namespace_t *ns)
     found = 0;
 
     for ( ;; ) {
+        /*
+         * ngx_read_dir cannot distinguish end-of-directory from a real
+         * readdir(2) failure, so errno is cleared first: a nonzero value
+         * means the scan is incomplete, which must read as dirty -- never
+         * as a clean namespace -- and is reported loudly.
+         */
+        ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
+            if (ngx_errno != 0) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot iterate the state "
+                              "directory while checking the running marker "
+                              "of namespace \"%V\"; treating it as dirty",
+                              &ns->name);
+                (void) ngx_close_dir(&dir);
+                return 1;
+            }
             break;
         }
 
@@ -1222,7 +1263,21 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
     len = sizeof(".running") - 1;
 
     for ( ;; ) {
+        /*
+         * ngx_read_dir cannot distinguish end-of-directory from a real
+         * readdir(2) failure, so errno is cleared first: a nonzero value
+         * is an iteration error.  It is reported loudly; the legacy
+         * markers not yet scanned simply stay for the next boot, which
+         * recreates the current marker before sweeping again anyway.
+         */
+        ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
+            if (ngx_errno != 0) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot iterate the state "
+                              "directory while clearing running markers "
+                              "of namespace \"%V\"", &ns->name);
+            }
             break;
         }
 

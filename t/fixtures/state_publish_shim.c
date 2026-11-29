@@ -108,6 +108,17 @@ ngx_snprintf(u_char *buf, size_t size, const char *fmt, ...)
                     *p++ = (u_char) tmp[i];
                 }
             }
+        } else if (*fmt == 'V') {
+            /* ngx_str_t layout { size_t len; u_char *data; }, spelled out
+             * to stay independent of where the typedef lands. */
+            void    *vp = va_arg(ap, void *);
+            size_t   vlen = ((size_t *) vp)[0];
+            u_char  *vdata = ((u_char **) vp)[1];
+            size_t   i;
+            fmt++;
+            for (i = 0; i < vlen && p < last; i++) {
+                *p++ = vdata[i];
+            }
         } else {
             *p++ = (u_char) *fmt++;
         }
@@ -181,3 +192,7 @@ fixture_note(int level, ...)
 #define ngx_file_size(sb)  (sb)->st_size
 #define ngx_fd_info(fd, sb)  fstat((fd), (sb))
 typedef struct stat  ngx_file_info_t;
+
+/* snapshot_load owns its single bounded buffer through these. */
+#define ngx_alloc(size, log)  malloc(size)
+#define ngx_free(p)           free(p)

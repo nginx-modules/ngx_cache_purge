@@ -6295,9 +6295,11 @@ subtest 'a mismatched-size replacement source leaves the target untouched' => su
 
 # Publication-failure preload: every injection is gated on an arm file the
 # test creates only inside the window it drives, so boot-time operations stay
-# untouched.  Opens track the snapshot temporary file and the state directory
-# descriptor; the armed hooks fail exactly one named operation and record an
-# honest hit line per firing.
+# untouched.  Opens track the snapshot temporary file, the snapshot file and
+# the state directory descriptor; the armed hooks fail exactly one named
+# operation and record an honest hit line per firing.  The zero-progress
+# write modes deliberately leave errno untouched: the product must treat
+# them as hard errors on its own.
 my $publish_preload = "$base/publish-fail.so";
 {
     my $source = "$base/publish-fail.c";
@@ -6312,22 +6314,38 @@ my $publish_preload = "$base/publish-fail.so";
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 static int (*real_open)(const char *, int, ...);
 static int (*real_open64)(const char *, int, ...);
 static int (*real_openat)(int, const char *, int, ...);
 static int (*real_openat64)(int, const char *, int, ...);
 static ssize_t (*real_write)(int, const void *, size_t);
+static ssize_t (*real_read)(int, void *, size_t);
+static int (*real_fstat)(int, struct stat *);
+static int (*real_fstat64)(int, struct stat64 *);
 static int (*real_fsync)(int);
 static int (*real_close)(int);
 static int (*real_renameat)(int, const char *, int, const char *);
 static int (*real_unlinkat)(int, const char *, int);
 static DIR *(*real_fdopendir)(int);
-static int tmp_fd = -1, dir_fd = -1;
+static struct dirent *(*real_readdir)(DIR *);
+static struct dirent64 *(*real_readdir64)(DIR *);
+static int tmp_fd = -1, dir_fd = -1, snap_fd = -1;
+static long short_zero_progress;
 static const char *which(void) { return getenv("PUBLISH_FAIL_WHICH"); }
 static int armed(void)
 {
     const char *a = getenv("PUBLISH_FAIL_ARM");
-    return a && *a && access(a, F_OK) == 0;
+    int saved, ready;
+    if (!a || !*a) { return 0; }
+    /* access(2) on the absent arm file sets ENOENT; hooks must not leak
+     * errno into the caller, whose contract allows libc to leave errno
+     * arbitrary across these very calls. */
+    saved = errno;
+    errno = 0;
+    ready = access(a, F_OK) == 0;
+    errno = saved;
+    return ready;
 }
 static int has_suffix(const char *path, const char *suffix)
 {
@@ -6349,6 +6367,7 @@ static void track_open(const char *path, int flags, int fd)
     if (fd < 0) { return; }
     if ((flags & O_EXCL) && has_suffix(path, ".tmp")) { tmp_fd = fd; }
     if ((flags & O_DIRECTORY) && strstr(path, "purge-state")) { dir_fd = fd; }
+    if (!(flags & O_EXCL) && has_suffix(path, ".state")) { snap_fd = fd; }
 }
 int open(const char *path, int flags, ...)
 {
@@ -6395,12 +6414,65 @@ int openat64(int dirfd, const char *path, int flags, ...)
 ssize_t write(int fd, const void *buf, size_t count)
 {
     if (!real_write) { real_write = dlsym(RTLD_NEXT, "write"); }
-    if (armed() && which() && strcmp(which(), "write") == 0 && fd == tmp_fd) {
-        note("write");
+    if (armed() && which()) {
+        if (fd == tmp_fd) {
+            if (strcmp(which(), "write-zero") == 0) {
+                /* Zero progress without touching errno: the product must
+                 * hard-fail this on its own. */
+                note("write-zero");
+                return 0;
+            }
+            if (strcmp(which(), "write-short-zero") == 0) {
+                /* One byte of progress, then a stuck zero-progress write. */
+                note("write-short-zero");
+                if (short_zero_progress++ == 0) { return 1; }
+                return 0;
+            }
+            if (strcmp(which(), "write") == 0) {
+                note("write");
+                errno = EIO;
+                return -1;
+            }
+        }
+    }
+    return real_write(fd, buf, count);
+}
+ssize_t read(int fd, void *buf, size_t count)
+{
+    if (!real_read) { real_read = dlsym(RTLD_NEXT, "read"); }
+    if (armed() && which() && strcmp(which(), "snap-read") == 0
+        && fd == snap_fd)
+    {
+        note("snap-read");
         errno = EIO;
         return -1;
     }
-    return real_write(fd, buf, count);
+    return real_read(fd, buf, count);
+}
+int fstat(int fd, struct stat *sb)
+{
+    if (!real_fstat) { real_fstat = dlsym(RTLD_NEXT, "fstat"); }
+    if (armed() && which() && strcmp(which(), "snap-fstat") == 0
+        && fd == snap_fd)
+    {
+        note("snap-fstat");
+        errno = EIO;
+        return -1;
+    }
+    return real_fstat(fd, sb);
+}
+int fstat64(int fd, struct stat64 *sb)
+{
+    if (!real_fstat64) { real_fstat64 = dlsym(RTLD_NEXT, "fstat64"); }
+    if (armed() && which() && strcmp(which(), "snap-fstat") == 0
+        && fd == snap_fd)
+    {
+        /* The LFS alias reports under the same logical hit. */
+        note("snap-fstat");
+        errno = EIO;
+        return -1;
+    }
+    return real_fstat64(fd, sb);
 }
 int fsync(int fd)
 {
@@ -6430,6 +6502,7 @@ int close(int fd)
     }
     if (fd == tmp_fd) { tmp_fd = -1; }
     if (fd == dir_fd) { dir_fd = -1; }
+    if (fd == snap_fd) { snap_fd = -1; }
     if (fail) { return -1; }
     return real_close(fd);
 }
@@ -6460,12 +6533,34 @@ int unlinkat(int dirfd, const char *path, int flags)
 DIR *fdopendir(int fd)
 {
     if (!real_fdopendir) { real_fdopendir = dlsym(RTLD_NEXT, "fdopendir"); }
-    if (armed() && which() && strcmp(which(), "readdir") == 0) {
-        note("readdir");
+    if (armed() && which() && strcmp(which(), "fdopendir") == 0) {
+        note("fdopendir");
         errno = EIO;
         return NULL;
     }
     return real_fdopendir(fd);
+}
+struct dirent *readdir(DIR *d)
+{
+    if (!real_readdir) { real_readdir = dlsym(RTLD_NEXT, "readdir"); }
+    if (armed() && which() && strcmp(which(), "readdir") == 0) {
+        /* The directory stream exists; this is the iteration failure. */
+        note("readdir");
+        errno = EIO;
+        return NULL;
+    }
+    return real_readdir(d);
+}
+struct dirent64 *readdir64(DIR *d)
+{
+    if (!real_readdir64) { real_readdir64 = dlsym(RTLD_NEXT, "readdir64"); }
+    if (armed() && which() && strcmp(which(), "readdir") == 0) {
+        /* The LFS alias reports under the same logical hit. */
+        note("readdir");
+        errno = EIO;
+        return NULL;
+    }
+    return real_readdir64(d);
 }
 C
     system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
@@ -6616,13 +6711,17 @@ subtest 'publication failure windows preserve dirty evidence' => sub {
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
 
-    for my $window (['write', qr/cannot publish the snapshot temporary file/],
-                    ['close', qr/cannot publish the snapshot temporary file/],
-                    ['file-fsync', qr/cannot publish the snapshot temporary file/],
-                    ['rename', qr/cannot replace/],
-                    ['dir-fsync', qr/cannot sync the state directory/])
+    # window: name, expected log, whether the committed snapshot file must
+    # stay byte-identical (the failed publication never replaced it)
+    for my $window (['write', qr/cannot publish the snapshot temporary file/, 1],
+                    ['write-zero', qr/cannot publish the snapshot temporary file/, 1],
+                    ['write-short-zero', qr/cannot publish the snapshot temporary file/, 1],
+                    ['close', qr/cannot publish the snapshot temporary file/, 1],
+                    ['file-fsync', qr/cannot publish the snapshot temporary file/, 1],
+                    ['rename', qr/cannot replace/, 1],
+                    ['dir-fsync', qr/cannot sync the state directory/, 0])
     {
-        my ($which, $log) = @$window;
+        my ($which, $log, $target_unchanged) = @$window;
         my $name = "publish-fail-$which";
         my $stats = "$base/$name.stats";
         my $arm = "$base/$name.arm";
@@ -6651,6 +6750,13 @@ subtest 'publication failure windows preserve dirty evidence' => sub {
              "$which: the failure is named in the log");
         ok(-e running_marker_path($s),
            "$which: the dirty marker survives the failed publication");
+        if ($target_unchanged) {
+            ok(!-e generation_state_path($s),
+               "$which: the failed publication never created the snapshot");
+        } else {
+            ok(-f generation_state_path($s),
+               "$which: the directory-fsync failure keeps the renamed snapshot");
+        }
 
         my $again = start_server($name, %trusted);
         isnt(namespace_view($again, 'objects')->{epoch}, $epoch,
@@ -6699,6 +6805,99 @@ subtest 'publication failure windows preserve dirty evidence' => sub {
     }
 };
 
+# The boot-time snapshot load itself must fail closed under fstat and read
+# faults: the committed snapshot is refused loudly, the epoch rotates and
+# no stale entry can be served.  The arm file exists from boot here, so the
+# injection is inert without it -- that dormant case proves the restore
+# really drove the observed behavior.
+subtest 'snapshot load fstat and read faults refuse the restore' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'snapshot-load-fault';
+    my $stats = "$base/$name.stats";
+
+    my $s = start_server($name, %trusted);
+    warm($s);
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the fixture confirms a warm committed entry');
+    stop_server($s);
+
+    for my $mode (['snap-read', 'read'], ['snap-fstat', 'fstat']) {
+        my ($which, $label) = @$mode;
+        my $arm = "$base/$name-$which.arm";
+        unlink $stats, $arm;
+        write_file($arm, '');
+
+        my $failing = start_server($name, %trusted,
+                                   ld_preload => $publish_preload,
+                                   env => { PUBLISH_FAIL_WHICH => $which,
+                                            PUBLISH_FAIL_STATS => $stats,
+                                            PUBLISH_FAIL_ARM => $arm });
+        my @hits = split /\n/, read_file($stats);
+        ok((grep { $_ eq $which } @hits) >= 1,
+           "$label fault: the injection hit the snapshot load");
+        isnt(namespace_view($failing, 'objects')->{epoch}, $epoch,
+             "$label fault: the epoch rotates instead of restoring");
+        like(read_file("$failing->{root}/error.log"),
+             qr/\[warn\].*refusing to restore the persisted state/,
+             "$label fault: the refusal is loud");
+        is(request($failing, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+           "$label fault: the stale committed entry cannot be served");
+        is(request($failing, '/cache/warm')->{status}, 200,
+           "$label fault: the namespace keeps serving");
+        stop_server($failing);
+        unlink $arm;
+        # The rotated boot committed a fresh CLEAN state on stop, so the
+        # next case starts from a consistent committed snapshot whose
+        # epoch differs from the original one.
+    }
+
+    # Recommit the warm entry: the fault boots rotated the epoch and
+    # re-fetched it under the new one, so a normal boot serves it again
+    # and commits a reachable CLEAN state for the dormant proof.
+    my $recommit_epoch;
+    {
+        my $recommit = start_server($name, %trusted);
+        is(request($recommit, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+           'recommit: the warm entry is cached again');
+        $recommit_epoch = namespace_view($recommit, 'objects')->{epoch};
+        stop_server($recommit);
+    }
+
+    # Dormant proof: the same preload with an arm path that never exists
+    # must stay inert -- the namespace restores normally and serves the
+    # committed HIT, so the refusals above were driven by the injection.
+    {
+        my $arm = "$base/$name-dormant.arm";
+        unlink $stats, $arm;
+        my $restored = start_server($name, %trusted,
+                                    ld_preload => $publish_preload,
+                                    env => { PUBLISH_FAIL_WHICH => 'snap-read',
+                                             PUBLISH_FAIL_STATS => $stats,
+                                             PUBLISH_FAIL_ARM => $arm });
+        is(-e $stats ? read_file($stats) : '', '',
+           'dormant injection: no hit was recorded');
+        my $dw = request($restored, '/cache/warm');
+        is($dw->{headers}{'x-cache'}, 'HIT',
+           'dormant injection: the committed snapshot restores and serves')
+            or do {
+                my @lines = grep /ngx_cache_purge/,
+                    split /\n/, read_file("$restored->{root}/error.log");
+                diag("dormant x-cache=$dw->{headers}{'x-cache'} " .
+                     "status=$dw->{status} epoch=" .
+                     namespace_view($restored, 'objects')->{epoch} .
+                     " recommit_epoch=$recommit_epoch log:\n" .
+                     join("\n", @lines > 6 ? @lines[-6 .. -1] : @lines) .
+                     "\nprocess:\n" .
+                     (grep /RDEX1/, split /\n/,
+                      read_file("$restored->{root}/process.log"))[-1]);
+            };
+        stop_server($restored);
+    }
+};
+
 # A crashed publication leaves an unpredictable <token>.<random>.tmp behind.
 # The next persistent boot, holding the exclusive state lock, sweeps only
 # that namespace's own temporary names; a sibling namespace and the snapshot
@@ -6737,31 +6936,42 @@ subtest 'stale publication temporaries are swept at boot' => sub {
     ok(-f generation_state_path($again),
        'a clean stop still commits a snapshot after the sweep');
 
-    # A failed sweep warns and leaves the boot fully functional.
+    # A failed sweep warns and leaves the boot fully functional, whether
+    # the directory stream cannot be created (fdopendir) or its iteration
+    # fails after creation (readdir/readdir64).  Both cases keep the stale
+    # temporary, keep serving, and the next boot sweeps it.
     my $stats = "$base/$name.stats";
-    my $arm = "$base/$name.arm";
-    unlink $stats, $arm;
-    write_file("$state_dir/$token.deadbeefcafe.tmp", 'stale again');
-    write_file($arm, '');
-    my $failing = start_server($name, %trusted,
-                               ld_preload => $publish_preload,
-                               env => { PUBLISH_FAIL_WHICH => 'readdir',
-                                        PUBLISH_FAIL_STATS => $stats,
-                                        PUBLISH_FAIL_ARM => $arm });
-    like(read_file("$failing->{root}/error.log"),
-         qr/cannot sweep stale snapshot temporary files of namespace "objects"/,
-         'the failed sweep is named');
-    ok(-e "$state_dir/$token.deadbeefcafe.tmp",
-       'a failed sweep leaves the stale temporary in place');
-    is(request($failing, '/cache/warm')->{status}, 200,
-       'a failed sweep does not break the boot');
-    stop_server($failing);
-    unlink $arm;
+    for my $mode (['fdopendir', qr/cannot sweep stale snapshot temporary files of namespace "objects"/],
+                  ['readdir', qr/cannot iterate the state directory while sweeping stale snapshot temporary files of namespace "objects"/])
+    {
+        my ($which, $warn) = @$mode;
+        my $arm = "$base/$name-$which.arm";
+        unlink $stats, $arm;
+        write_file("$state_dir/$token.deadbeefcafe.tmp", "stale under $which");
+        write_file($arm, '');
 
-    my $swept = start_server($name, %trusted);
-    ok(!-e "$state_dir/$token.deadbeefcafe.tmp",
-       'the next boot sweeps the leftover');
-    stop_server($swept);
+        my $failing = start_server($name, %trusted,
+                                   ld_preload => $publish_preload,
+                                   env => { PUBLISH_FAIL_WHICH => $which,
+                                            PUBLISH_FAIL_STATS => $stats,
+                                            PUBLISH_FAIL_ARM => $arm });
+        my @hits = split /\n/, read_file($stats);
+        ok((grep { $_ eq $which } @hits) >= 1,
+           "$which: the directory failure hit");
+        like(read_file("$failing->{root}/error.log"), $warn,
+             "$which: the failed sweep is named with the real error");
+        ok(-e "$state_dir/$token.deadbeefcafe.tmp",
+           "$which: a failed sweep leaves the stale temporary in place");
+        is(request($failing, '/cache/warm')->{status}, 200,
+           "$which: a failed sweep does not break the boot");
+        stop_server($failing);
+        unlink $arm;
+
+        my $swept = start_server($name, %trusted);
+        ok(!-e "$state_dir/$token.deadbeefcafe.tmp",
+           "$which: the next boot sweeps the leftover");
+        stop_server($swept);
+    }
 };
 
 # A failed commit never resurrects: purge, lose the commit to a publication

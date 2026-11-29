@@ -58,7 +58,7 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|uint32_t|size_t|ssize_t|void|u_char|u_char\s*\*|
+                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|uint32_t|size_t|ssize_t|void|u_char|u_char\s*\*|ngx_flag_t|
                     ngx_http_cache_purge_(?:path|stats)_t\s+\*|
                     ngx_http_cache_purge_persistence_t\s*\*)\n
                  \s*ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
@@ -472,6 +472,45 @@ subtest 'snapshot publication windows under syscall fault injection' => sub {
         '-Wl,--wrap=fsync', '-Wl,--wrap=close', '-Wl,--wrap=renameat',
         '-Wl,--wrap=unlinkat', '-o', "$tmp/state-publish");
     run("$tmp/state-publish", $tmp);
+};
+
+subtest 'snapshot load under fstat and read faults' => sub {
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my $code = fixture('state_publish_shim')
+               . "\n$namespace\n\n$persistence_types\n\n$defines\n"
+               . join("\n", map { function($_, $generation) }
+                      qw(state_token state_path state_name state_open_at
+                         open_refused_link snapshot_load))
+               . "\n"
+               . fixture('snapshot_load_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-load.c", $code);
+    # Ubuntu's default fortify level redirects read/fstat to checked
+    # aliases that --wrap cannot intercept; disable it for this driver.
+    run(@cc, @asan, '-U_FORTIFY_SOURCE', '-DNGX_HAVE_OPENAT=1',
+        '-DNGX_CACHE_PURGE_HAVE_AT=1',
+        "$tmp/snapshot-load.c",
+        '-Wl,--wrap=openat', '-Wl,--wrap=read', '-Wl,--wrap=fstat',
+        '-Wl,--wrap=fstat64', '-Wl,--wrap=close', '-o', "$tmp/snapshot-load");
+    run("$tmp/snapshot-load", $tmp);
 };
 
 subtest 'bounded native cache-header reader' => sub {
