@@ -5941,8 +5941,8 @@ subtest 'a short or failed swap write never records a success hit' => sub {
         my $s = start_server($name, %trusted);
         warm($s);
         my $epoch = namespace_view($s, 'objects')->{epoch};
-        my $body = read_file(generation_state_path($s));
         stop_server($s);
+        my $body = read_file(generation_state_path($s));
 
         my $forged = $body;
         substr($forged, 56, 4) = pack('N', 0);
