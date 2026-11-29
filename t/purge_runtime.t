@@ -5802,8 +5802,8 @@ subtest 'an epoch I/O degraded run revokes restore before accepting PURGE' => su
                          %fixed);
     warm($s);
     my $epoch = namespace_view($s, 'objects')->{epoch};
-    my $lineage = read_file(lineage_path($s));
     stop_server($s);
+    my $lineage = read_file(lineage_path($s));
     ok(-f lease_path($s), 'the clean run committed a CLEAN lease');
 
     # Both the lease open and the first epoch creation fail with EMFILE:
