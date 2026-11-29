@@ -4190,11 +4190,16 @@ static void record_reject(const char *gate)
     fclose(f);
 }
 /*
- * Replace the intercepted path with the forged body.  The descriptor-
- * relative hooks pass the real dirfd: a relative name must be written
- * through that descriptor, not through the process working directory.
- * The success statistic is recorded only after the target was fully
- * written and closed, so a statistic always proves real on-disk bytes.
+ * Replace the intercepted path with the forged body.  Contract: this
+ * interposer swaps an existing snapshot for a SAME-SIZE bounded regular
+ * source -- the snapshot files it substitutes are always built from the
+ * live bytes, so the source and target sizes must match exactly.  The
+ * descriptor-relative hooks pass the real dirfd: a relative name must
+ * be written through that descriptor, not through the process working
+ * directory.  The success statistic is recorded only after the source
+ * bound gates, the target same-size gate, the full write and the closes
+ * all succeeded, so a statistic always proves real, complete, on-disk
+ * replacement bytes.
  */
 static void maybe_replace(int dirfd, const char *path)
 {
@@ -4268,6 +4273,23 @@ static void maybe_replace(int dirfd, const char *path)
         tfd = real_openat(dirfd, path, O_WRONLY);
     }
     if (tfd < 0) { free(buf); return; }
+    /*
+     * Same-size gate, before any target byte is written: a shorter or
+     * longer source must not splice a prefix over an old target suffix,
+     * and an empty source must not count as replacing anything.  Prove
+     * the exact target size first; on mismatch or fstat failure close
+     * the target once, leave every target byte untouched and record no
+     * success.
+     */
+    {
+        struct stat tsb;
+        if (fstat(tfd, &tsb) != 0 || tsb.st_size != total) {
+            record_reject("target");
+            (void) close(tfd);
+            free(buf);
+            return;
+        }
+    }
     off = 0;
     {
         /*
@@ -6186,6 +6208,88 @@ subtest 'an oversized replacement source is rejected before the target' => sub {
     is(namespace_view($t, 'objects')->{epoch}, $epoch,
        'the untouched snapshot restores normally');
     stop_server($t);
+};
+
+
+subtest 'a mismatched-size replacement source leaves the target untouched' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
+        if $ENV{TEST_NGINX_VERIFY};
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+
+    # Short source: a proper prefix of the snapshot.  The same-size gate
+    # must refuse before any write, so the old suffix can never be
+    # spliced with a forged prefix, and no success may be recorded.
+    {
+        my $name = 'swap-short-source';
+        my $s = start_server($name, %trusted);
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        stop_server($s);
+        my $body = read_file(generation_state_path($s));
+
+        my $srcfile = "$s->{root}/short-source";
+        write_file($srcfile, substr($body, 0, 37));
+
+        my $stats = "$base/$name.replace-stats";
+        unlink $stats;
+        my $t = start_server($name, %trusted,
+                             ld_preload => $open_replace_preload,
+                             env => {
+                                 OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                     . '.state',
+                                 OPEN_REPLACE_SRC => $srcfile,
+                                 OPEN_REPLACE_AT => 1,
+                                 OPEN_REPLACE_STATS => $stats,
+                             });
+        is(read_file($stats), "reject target 1\n",
+           'the short source was rejected at the same-size gate');
+        is(read_file(generation_state_path($t)), $body,
+           'the short source left the snapshot byte-identical');
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        is(path_fd_holders(\@pids, $srcfile), 0,
+           'the rejected short source closed its descriptor everywhere');
+        is(namespace_view($t, 'objects')->{epoch}, $epoch,
+           'the untouched snapshot restores normally');
+        stop_server($t);
+    }
+
+    # Empty source: nothing can replace a nonempty snapshot.  The gate
+    # must refuse, leave the target byte-identical and record no success.
+    {
+        my $name = 'swap-empty-source';
+        my $s = start_server($name, %trusted);
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        stop_server($s);
+        my $body = read_file(generation_state_path($s));
+
+        my $srcfile = "$s->{root}/empty-source";
+        write_file($srcfile, '');
+
+        my $stats = "$base/$name.replace-stats";
+        unlink $stats;
+        my $t = start_server($name, %trusted,
+                             ld_preload => $open_replace_preload,
+                             env => {
+                                 OPEN_REPLACE_SUBSTR => unpack('H*', 'objects')
+                                     . '.state',
+                                 OPEN_REPLACE_SRC => $srcfile,
+                                 OPEN_REPLACE_AT => 1,
+                                 OPEN_REPLACE_STATS => $stats,
+                             });
+        is(read_file($stats), "reject target 1\n",
+           'the empty source was rejected at the same-size gate');
+        is(read_file(generation_state_path($t)), $body,
+           'the empty source left the snapshot byte-identical');
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        is(path_fd_holders(\@pids, $srcfile), 0,
+           'the rejected empty source closed its descriptor everywhere');
+        is(namespace_view($t, 'objects')->{epoch}, $epoch,
+           'the untouched snapshot restores normally');
+        stop_server($t);
+    }
 };
 
 done_testing();
