@@ -5,8 +5,9 @@
 # which the commit pin does not cover. Treat the whole job as hostile:
 #   - no token permissions, no secrets, no environment, no Actions cache;
 #   - GitHub-hosted runners only;
-#   - nothing is copied back from the guest, no artifacts are uploaded, and the
-#     vmactions step is always the last one;
+#   - sources are only pushed to the guest (rsync or scp, no shared mount),
+#     nothing is copied back, no artifacts are uploaded, and the vmactions step
+#     is always the last one;
 #   - no other workflow may depend on this one, and its result must not be a
 #     required check or release evidence (the job itself reports the result).
 # t/test_platform_workflows.py checks these rules in the main CI.
@@ -47,7 +48,8 @@ jobs:
           # Emulated without KVM, so slow.
           - {release: '15.1', arch: aarch64}
           - {release: '15.1', arch: riscv64}
-          - {release: '15.1', arch: powerpc64}
+          # This image has no rsync sync.
+          - {release: '15.1', arch: powerpc64, sync: scp}
     steps:
       # Anonymous fetch: no step ever receives the job token. The download runs
       # before any third-party code does.
@@ -62,7 +64,7 @@ jobs:
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
-          sync: rsync
+          sync: ${{ matrix.sync || 'rsync' }}
           copyback: false
           disable-cache: true
           debug-on-error: false
@@ -102,13 +104,16 @@ jobs:
       matrix:
         release: ['11.1']
         arch: [x86_64, aarch64, riscv64, sparc64]
+        include:
+          # This image has no rsync sync.
+          - {release: '11.1', arch: sparc64, sync: scp}
     steps:
       - *source
       - uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
-          sync: rsync
+          sync: ${{ matrix.sync || 'rsync' }}
           copyback: false
           disable-cache: true
           debug-on-error: false

@@ -46,10 +46,15 @@ class PlatformWorkflowTest(unittest.TestCase):
                                  r'^vmactions/[\w-]+-vm@[0-9a-f]{40}$')
                 tail = job.split('uses: ')[1]
                 self.assertNotRegex(tail, r'(?m)^      - ')
-                for setting in ('sync: rsync', 'copyback: false',
-                                'disable-cache: true',
+                for setting in ('copyback: false', 'disable-cache: true',
                                 'debug-on-error: false', "token: ''"):
                     self.assertIn(f'\n          {setting}\n', tail)
+                # Push-only transfers: nfs and sshfs are live mounts.
+                self.assertRegex(
+                    tail, r'(?m)^          sync: (rsync|'
+                          r"\$\{\{ matrix\.sync \|\| 'rsync' \}\})$")
+                for method in re.findall(r'\bsync: *([^\s$},]+)', job):
+                    self.assertIn(method, ('rsync', 'scp'))
 
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()
