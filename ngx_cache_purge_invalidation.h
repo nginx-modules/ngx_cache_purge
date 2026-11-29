@@ -56,6 +56,13 @@ typedef struct ngx_http_cache_purge_namespace_s {
 #define NGX_CACHE_PURGE_OPEN_NOFOLLOW  0
 #endif
 
+/* Close-on-exec for publication descriptors that nginx does not set it on. */
+#ifdef O_CLOEXEC
+#define NGX_CACHE_PURGE_OPEN_CLOEXEC  O_CLOEXEC
+#else
+#define NGX_CACHE_PURGE_OPEN_CLOEXEC  0
+#endif
+
 /*
  * Opening a FIFO blocks until a peer appears, which would hang the master at
  * startup if one is planted at a state file name.  Regular files ignore the

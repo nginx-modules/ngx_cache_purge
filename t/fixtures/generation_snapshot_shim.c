@@ -93,6 +93,47 @@ ngx_http_cache_purge_state_open_at(ngx_http_cache_purge_namespace_t *ns,
 }
 
 
+/* The publication temporary names carry the hex-encoded namespace token. */
+static size_t
+ngx_http_cache_purge_state_token(ngx_http_cache_purge_namespace_t *ns,
+    u_char *token)
+{
+    static const u_char  hex[] = "0123456789abcdef";
+    size_t               i;
+
+    for (i = 0; i < ns->name.len; i++) {
+        token[i * 2] = hex[ns->name.data[i] >> 4];
+        token[i * 2 + 1] = hex[ns->name.data[i] & 0x0f];
+    }
+
+    return ns->name.len * 2;
+}
+
+
+/*
+ * Deterministic stand-in for the OS CSPRNG: the generation fixture checks
+ * the publication flow, not randomness.  Distinct names per call keep the
+ * O_EXCL retry path reachable, and a fixed sequence keeps the test hermetic.
+ */
+static unsigned  fixture_tmp_counter;
+
+static ngx_int_t
+ngx_http_cache_purge_tmp_random(u_char hex[16], ngx_log_t *log)
+{
+    static const u_char  digits[] = "0123456789abcdef";
+    unsigned             v;
+    ngx_uint_t           i;
+
+    (void) log;
+    v = ++fixture_tmp_counter;
+    for (i = 0; i < 16; i++) {
+        hex[i] = digits[v & 0xf];
+        v >>= 4;
+    }
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_state_unlink(ngx_http_cache_purge_namespace_t *ns,
     u_char *name)

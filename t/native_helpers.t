@@ -58,7 +58,7 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|u_char\s*\*|
+                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|uint32_t|size_t|ssize_t|void|u_char|u_char\s*\*|
                     ngx_http_cache_purge_(?:path|stats)_t\s+\*|
                     ngx_http_cache_purge_persistence_t\s*\*)\n
                  \s*ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
@@ -387,12 +387,91 @@ subtest 'generation rules and conditional invalidation' => sub {
     $code .= "$1\n";
     $code .= join("\n", map { function($_, $generation) }
                    qw(generation_lookup generation_reset generation_decode
-                      put32 put64 rule_walk rule_write generation_persist_locked
+                      put32 put64 rule_walk rule_write
+                      state_tmp_name state_tmp_create state_tmp_commit
+                      state_tmp_install generation_persist_locked
                       generation_invalidate generation_stale generation_current));
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/generation.c", $code . fixture('generation_main'));
     run(@cc, @asan, '-Wno-unused-parameter', @inc, "$tmp/generation.c", '-o', "$tmp/generation");
     run("$tmp/generation", $tmp);
+};
+
+subtest 'restorable snapshot validation through a temporary model' => sub {
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
+        or die 'missing generation state';
+    my $generation_types = $1;
+    my ($entry_and_model) = $generation
+        =~ /(typedef struct \{\n    u_char      kind;.*?\}\s*ngx_http_cache_purge_snapshot_model_t;)/s
+        or die 'missing snapshot entry/model types';
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my ($cmp) = $generation
+        =~ /(static int\nngx_http_cache_purge_snapshot_entry_cmp\(.*?\n\})/s
+        or die 'missing snapshot entry comparator';
+    my $code = fixture('snapshot_validate_shim')
+               . "\n$namespace\n\n$generation_types\n\n$entry_and_model\n\n"
+               . "$defines\n$cmp\n"
+               . join("\n", map { function($_, $generation) }
+                      qw(get32 get64 put32 put64 insert_rule
+                         generation_lookup snapshot_model_free
+                         snapshot_validate_model snapshot_validate
+                         snapshot_commit))
+               . "\n"
+               . fixture('snapshot_validate_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-validate.c", $code);
+    run(@cc, @asan, "$tmp/snapshot-validate.c", '-o', "$tmp/snapshot-validate");
+    run("$tmp/snapshot-validate");
+};
+
+subtest 'snapshot publication windows under syscall fault injection' => sub {
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my $code = fixture('state_publish_shim')
+               . "\n$namespace\n\n$persistence_types\n\n$defines\n"
+               . join("\n", map { function($_, $generation) }
+                      qw(get32 get64 state_token state_name state_open_at
+                         state_unlink state_rename sync_state_dir entropy
+                         tmp_random state_tmp_name state_tmp_create
+                         state_tmp_commit state_tmp_install))
+               . "\n"
+               . fixture('state_publish_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/state-publish.c", $code);
+    run(@cc, @asan, '-DNGX_HAVE_OPENAT=1', '-DNGX_CACHE_PURGE_HAVE_AT=1',
+        "$tmp/state-publish.c",
+        '-Wl,--wrap=openat', '-Wl,--wrap=write', '-Wl,--wrap=read',
+        '-Wl,--wrap=fsync', '-Wl,--wrap=close', '-Wl,--wrap=renameat',
+        '-Wl,--wrap=unlinkat', '-o', "$tmp/state-publish");
+    run("$tmp/state-publish", $tmp);
 };
 
 subtest 'bounded native cache-header reader' => sub {

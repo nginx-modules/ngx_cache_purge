@@ -96,6 +96,18 @@ typedef struct {
 static void ngx_http_cache_purge_generation_reset(
     ngx_http_cache_purge_generation_t *state);
 
+#if !(NGX_WIN32)
+static ngx_int_t ngx_http_cache_purge_entropy(u_char *buf, size_t len,
+    ngx_log_t *log);
+static ngx_int_t ngx_http_cache_purge_tmp_random(u_char hex[16],
+    ngx_log_t *log);
+#endif
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+static ngx_int_t ngx_http_cache_purge_state_dir_open(
+    ngx_http_cache_purge_namespace_t *ns, ngx_dir_t *dir);
+#endif
+
 
 /* -- persisted namespace state ----------------------------------------- */
 
@@ -125,6 +137,10 @@ static void ngx_http_cache_purge_generation_reset(
 #define NGX_CACHE_PURGE_STATE_MAX      (64 * 1024 * 1024)
 #define NGX_CACHE_PURGE_STATE_HEADER   64
 #define NGX_CACHE_PURGE_STATE_CRC      56
+/* Exclusive-create retries for an unpredictable temporary name.  A fresh
+ * name is drawn from the OS CSPRNG on every attempt; the bound only caps a
+ * pathological EEXIST loop, it is never a predictable fallback. */
+#define NGX_CACHE_PURGE_TMP_RETRIES    8
 
 typedef ngx_int_t (*ngx_http_cache_purge_rule_visit_pt)(void *ctx,
     const u_char *key, size_t len, uint64_t generation);
@@ -140,6 +156,32 @@ typedef struct {
     ngx_uint_t   count;
     u_char       kind;
 } ngx_http_cache_purge_rule_write_t;
+
+/*
+ * Restorable snapshot, validated into a private temporary model before any
+ * shared state or slab memory is touched.  Every field a committed snapshot
+ * must have -- header, namespace identity, counters, rule kind, key length,
+ * generation relationships, duplicates and exact length -- is checked here;
+ * only a model that validates in full reaches the commit phase.  Entry keys
+ * borrow the caller's single bounded snapshot buffer, which the trusted
+ * lineage digest was computed over, so validation and parsing can never
+ * disagree about which body they saw.
+ */
+typedef struct {
+    u_char      kind;    /* 0 = exact rule, 1 = prefix rule */
+    u_char     *key;     /* borrowed: points into the snapshot buffer */
+    uint32_t    len;     /* 1..NGX_CACHE_PURGE_LOGICAL_KEY_MAX */
+    uint64_t    generation;
+} ngx_http_cache_purge_snapshot_entry_t;
+
+typedef struct {
+    u_char                               epoch[10];
+    uint64_t                             baseline;
+    uint64_t                             serial;
+    ngx_uint_t                           count;
+    ngx_http_cache_purge_snapshot_entry_t  *entries;
+    ngx_uint_t                           capacity;
+} ngx_http_cache_purge_snapshot_model_t;
 
 
 static u_char *
@@ -489,6 +531,218 @@ ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
     return NGX_OK;
 #endif
 }
+
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+/*
+ * Unpredictable exclusive temporary name below the verified state
+ * directory: <namespace-token>.<16 CSPRNG hex>.tmp.  The name is never
+ * pre-unlinked and never predictable, so nothing can be planted at it and
+ * no stale file is removed behind a racing peer; O_EXCL creation either
+ * succeeds on a fresh name or the publication fails, which leaves the dirty
+ * marker for the next start.
+ */
+static ngx_int_t
+ngx_http_cache_purge_state_tmp_name(ngx_http_cache_purge_namespace_t *ns,
+    u_char hex[16], u_char *buf, size_t size)
+{
+    u_char  token[65];
+    size_t  len;
+    u_char *p;
+
+    if (ngx_http_cache_purge_tmp_random(hex, ns->pool->log) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    len = ngx_http_cache_purge_state_token(ns, token);
+
+    if (len + 1 + 16 + 1 + sizeof(NGX_CACHE_PURGE_TMP_SUFFIX) > size) {
+        return NGX_ERROR;
+    }
+
+    p = ngx_cpymem(buf, token, len);
+    *p++ = '.';
+    p = ngx_cpymem(p, hex, 16);
+    *p++ = '.';
+    p = ngx_cpymem(p, NGX_CACHE_PURGE_TMP_SUFFIX,
+                   sizeof(NGX_CACHE_PURGE_TMP_SUFFIX) - 1);
+    *p = '\0';
+
+    return NGX_OK;
+}
+
+
+/*
+ * Create the exclusive temporary file of a snapshot publication.  Every
+ * attempt draws a fresh unpredictable name and opens it with
+ * O_WRONLY|O_EXCL|O_NOFOLLOW (plus close-on-exec) at owner-only mode below
+ * the verified directory descriptor; a collision only retries with a new
+ * name, and any other failure, including a missing entropy source, fails
+ * the publication outright.
+ */
+static ngx_fd_t
+ngx_http_cache_purge_state_tmp_create(
+    ngx_http_cache_purge_namespace_t *ns, u_char *tmpname, size_t size)
+{
+    ngx_fd_t  fd;
+    unsigned  tries;
+    u_char    hex[16];
+
+    for (tries = 0; tries < NGX_CACHE_PURGE_TMP_RETRIES; tries++) {
+        if (ngx_http_cache_purge_state_tmp_name(ns, hex, tmpname, size)
+            != NGX_OK)
+        {
+            return NGX_INVALID_FILE;
+        }
+
+        fd = ngx_http_cache_purge_state_open_at(
+                 ns, tmpname,
+                 NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
+                 NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+        if (fd != NGX_INVALID_FILE) {
+            return fd;
+        }
+
+        if (ngx_errno != NGX_EEXIST) {
+            return NGX_INVALID_FILE;
+        }
+    }
+
+    ngx_set_errno(NGX_EEXIST);
+    return NGX_INVALID_FILE;
+}
+
+
+/*
+ * Ordered durability for the serialized snapshot bytes: complete writes
+ * (a short or failed write is an error), file fsync, and a checked close.
+ * The descriptor is closed exactly once on every path and the first
+ * failure's errno is kept, so a failed close cannot mask a failed fsync.
+ */
+static ngx_int_t
+ngx_http_cache_purge_state_tmp_commit(ngx_http_cache_purge_namespace_t *ns,
+    ngx_fd_t fd, u_char *buf, size_t total)
+{
+    size_t   written;
+    ssize_t  n;
+    ngx_err_t  err;
+
+    written = 0;
+    err = 0;
+
+    while (written < total) {
+        n = ngx_write_fd(fd, buf + written, total - written);
+        if (n <= 0) {
+            err = ngx_errno;
+            break;
+        }
+        written += (size_t) n;
+    }
+
+#if !(NGX_WIN32)
+    if (err == 0 && fsync(fd) == -1) {
+        err = ngx_errno;
+    }
+#endif
+
+    if (ngx_close_file(fd) == NGX_FILE_ERROR && err == 0) {
+        err = ngx_errno;
+    }
+
+    if (err != 0) {
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, err,
+                      "ngx_cache_purge: cannot publish the snapshot "
+                      "temporary file of namespace \"%V\" in \"%V\"",
+                      &ns->name, &ns->state_path->name);
+        ngx_set_errno(err);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Atomic publication of the committed temporary file and the durability of
+ * the replacement itself: a descriptor-relative rename over the snapshot
+ * name, then the directory fsync that makes the rename survive a crash.
+ * The temporary name is gone once the rename succeeds, so failures after
+ * this point never touch it and never delete authentic state.
+ */
+static ngx_int_t
+ngx_http_cache_purge_state_tmp_install(ngx_http_cache_purge_namespace_t *ns,
+    u_char *tmpname, u_char *name)
+{
+    if (ngx_http_cache_purge_state_rename(ns, tmpname, name) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    return ngx_http_cache_purge_sync_state_dir(ns);
+}
+#endif
+
+
+/*
+ * Best-effort sweep of crashed snapshot publications: any leftover
+ * <namespace-token>.*.tmp name below the verified directory.  Called with
+ * the exclusive state lock held, so no other master can be writing a
+ * temporary file here; the leftovers are pure garbage and removing them
+ * loses no evidence.  A failed sweep must not fail the boot.
+ */
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+static void
+ngx_http_cache_purge_state_tmp_clear_all(ngx_http_cache_purge_namespace_t *ns)
+{
+    ngx_dir_t  dir;
+    u_char     token[65];
+    u_char     namebuf[96];
+    u_char    *name;
+    size_t     len, nlen, tlen;
+
+    if (ns->registry->state_dir_fd == NGX_INVALID_FILE) {
+        return;
+    }
+    if (ngx_http_cache_purge_state_dir_open(ns, &dir) == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                      "ngx_cache_purge: cannot sweep stale snapshot "
+                      "temporary files of namespace \"%V\"", &ns->name);
+        return;
+    }
+
+    tlen = ngx_http_cache_purge_state_token(ns, token);
+    len = sizeof(".tmp") - 1;
+
+    for ( ;; ) {
+        if (ngx_read_dir(&dir) == NGX_ERROR) {
+            break;
+        }
+
+        name = ngx_de_name(&dir);
+        nlen = ngx_de_namelen(&dir);
+
+        if (nlen <= tlen + len
+            || ngx_memcmp(name, token, tlen) != 0
+            || name[tlen] != '.'
+            || ngx_memcmp(name + nlen - len, ".tmp", len) != 0)
+        {
+            continue;
+        }
+
+        if (nlen + 1 <= sizeof(namebuf)) {
+            ngx_memcpy(namebuf, name, nlen);
+            namebuf[nlen] = '\0';
+            if (ngx_http_cache_purge_state_unlink(ns, namebuf) != NGX_OK) {
+                ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
+                              "ngx_cache_purge: cannot remove a stale "
+                              "snapshot temporary file of namespace \"%V\"",
+                              &ns->name);
+            }
+        }
+    }
+
+    (void) ngx_close_dir(&dir);
+}
+#endif
 
 
 /*
@@ -1023,6 +1277,87 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 
 #if !(NGX_WIN32)
 /*
+ * Sixteen hex characters from eight OS CSPRNG bytes: the unpredictable
+ * temporary part of a publication name.  A publication that cannot draw
+ * randomness fails instead of falling back to a guessable name.
+ */
+static ngx_int_t
+ngx_http_cache_purge_tmp_random(u_char hex[16], ngx_log_t *log)
+{
+    u_char     rnd[8];
+    uint64_t   v;
+    ngx_uint_t i;
+    static const u_char  digits[] = "0123456789abcdef";
+
+    if (ngx_http_cache_purge_entropy(rnd, sizeof(rnd), log) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    v = ngx_http_cache_purge_get64(rnd);
+    for (i = 0; i < 16; i++) {
+        hex[i] = digits[(v >> (60 - i * 4)) & 0xf];
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Build "<base>.<16 CSPRNG hex>.tmp" and open it exclusively at owner-only
+ * mode.  Used for trusted-side publications (the lineage record and the
+ * restore lease) whose base path already passed the control/parent trust
+ * chain.  The name is never pre-unlinked: O_EXCL on an unpredictable name
+ * either creates a fresh file or the publication fails, which keeps the
+ * previous authentic state in place.
+ */
+static ngx_fd_t
+ngx_http_cache_purge_tmp_open(const u_char *base, u_char *tmp, size_t size,
+    ngx_log_t *log)
+{
+    size_t   len;
+    u_char   hex[16];
+    u_char  *p;
+    unsigned tries;
+    ngx_fd_t fd;
+
+    len = ngx_strlen(base);
+
+    for (tries = 0; tries < NGX_CACHE_PURGE_TMP_RETRIES; tries++) {
+        if (ngx_http_cache_purge_tmp_random(hex, log) != NGX_OK) {
+            return NGX_INVALID_FILE;
+        }
+
+        if (len + 1 + 16 + 1 + sizeof("tmp") > size) {
+            ngx_set_errno(NGX_ENAMETOOLONG);
+            return NGX_INVALID_FILE;
+        }
+
+        p = ngx_cpymem(tmp, base, len);
+        *p++ = '.';
+        p = ngx_cpymem(p, hex, 16);
+        *p++ = '.';
+        p = ngx_cpymem(p, "tmp", sizeof("tmp") - 1);
+        *p = '\0';
+
+        fd = ngx_open_file(tmp,
+                           NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW
+                           |NGX_CACHE_PURGE_OPEN_CLOEXEC,
+                           NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+        if (fd != NGX_INVALID_FILE) {
+            return fd;
+        }
+
+        if (ngx_errno != NGX_EEXIST) {
+            return NGX_INVALID_FILE;
+        }
+    }
+
+    ngx_set_errno(NGX_EEXIST);
+    return NGX_INVALID_FILE;
+}
+
+
+/*
  * Trusted-side lineage record.  Everything inside the state directory can
  * be rolled back by whoever had write access during an untrusted run, so
  * the directory can never prove that no degraded run happened since the
@@ -1289,12 +1624,6 @@ ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
     if (ngx_http_cache_purge_lineage_path(ns, path, sizeof(path)) != NGX_OK) {
         return NGX_ERROR;
     }
-    /* The temporary sibling is exclusive and renamed over the record. */
-    p = ngx_snprintf(tmp, sizeof(tmp) - 1, "%s.%P.tmp", path, ngx_pid);
-    if (p >= tmp + sizeof(tmp) - 1) {
-        return NGX_ERROR;
-    }
-    *p = '\0';
 
     if (digest != NULL) {
         ngx_memcpy(buf + 34, digest, 20);
@@ -1320,10 +1649,15 @@ ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
     (void) ngx_http_cache_purge_put32(buf + NGX_CACHE_PURGE_LINEAGE_SIZE - 4,
                                       crc);
 
-    (void) ngx_delete_file(tmp);
-    fd = ngx_open_file(tmp, NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
-                       NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    /* The temporary sibling is an unpredictable exclusive file renamed over
+     * the record; nothing is pre-unlinked and nothing predictable is opened.
+     */
+    fd = ngx_http_cache_purge_tmp_open(path, tmp, sizeof(tmp), ns->pool->log);
     if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot create the lineage record "
+                      "temporary file \"%s\" of namespace \"%V\"",
+                      path, &ns->name);
         return NGX_ERROR;
     }
 
@@ -1657,18 +1991,16 @@ ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
         return NGX_ERROR;
     }
 
-    p = ngx_snprintf(tmp, sizeof(tmp) - 1, "%s.%P.tmp", path, ngx_pid);
-    if (p >= tmp + sizeof(tmp) - 1) {
-        return NGX_ERROR;
-    }
-    *p = '\0';
-
-    /* A stale tmp from an earlier attempt must not fail the publish. */
-    (void) ngx_delete_file(tmp);
-
-    fd = ngx_open_file(tmp, NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
-                       NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    /*
+     * The temporary name is unpredictable and exclusively created; nothing
+     * is pre-unlinked, so an unexpected file at a guessed name can only fail
+     * this publish, never redirect it.
+     */
+    fd = ngx_http_cache_purge_tmp_open(path, tmp, sizeof(tmp), ns->pool->log);
     if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot create the restore lease "
+                      "temporary file for namespace \"%V\"", &ns->name);
         return NGX_ERROR;
     }
 
@@ -2069,30 +2401,74 @@ ngx_http_cache_purge_insert_rule(ngx_slab_pool_t *slab,
 }
 
 
-static ngx_int_t
-ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
-    ngx_slab_pool_t *slab, u_char *buf, size_t file_size, ngx_flag_t *too_large,
-    ngx_http_cache_purge_generation_t *target)
+static void
+ngx_http_cache_purge_snapshot_model_free(
+    ngx_http_cache_purge_snapshot_model_t *model, ngx_log_t *log)
 {
-    ngx_http_cache_purge_generation_t *state = target;
-    ngx_str_t                          key;
-    uint64_t                           baseline, serial, generation;
-    uint32_t                           count, kind, crc, stored;
-    size_t                             len, ns_len;
-    u_char                            *p, *end;
-    ngx_int_t                          rc;
+    if (model->entries != NULL) {
+        ngx_free(model->entries);
+        model->entries = NULL;
+    }
+    model->count = 0;
+    model->capacity = 0;
+    (void) log;
+}
 
-    *too_large = 0;
 
-    /*
-     * The caller loaded these exact bytes once and bound them to the
-     * trusted lineage record, so the header checks, the full-snapshot
-     * digest and this parsing share one byte source.
-     */
-    if (ngx_http_cache_purge_get32(buf) != NGX_CACHE_PURGE_STATE_MAGIC
-        || ngx_http_cache_purge_get32(buf + 4)
-           != NGX_CACHE_PURGE_STATE_VERSION)
-    {
+static int
+ngx_http_cache_purge_snapshot_entry_cmp(const void *a, const void *b)
+{
+    const ngx_http_cache_purge_snapshot_entry_t  *ea = a, *eb = b;
+
+    if (ea->kind != eb->kind) {
+        return ea->kind < eb->kind ? -1 : 1;
+    }
+
+    if (ea->len != eb->len) {
+        return ea->len < eb->len ? -1 : 1;
+    }
+
+    return ngx_memcmp(ea->key, eb->key, ea->len);
+}
+
+
+/*
+ * Validate one loaded snapshot byte source into a temporary model.  Returns
+ * NGX_OK only when the entire image satisfies every contract of the committed
+ * format; NGX_DECLINED names the violated contract in *refusal (a static
+ * string, also logged); NGX_ERROR is reserved for model allocation failure,
+ * which the caller treats exactly like a snapshot I/O failure: no shared
+ * state is touched, the run takes the explicit degraded/cold path and never
+ * partially restores or reuses the epoch.  The caller loaded these exact
+ * bytes once and the trusted lineage record bound them, so header checks,
+ * the full-snapshot digest and this validation share one byte source.
+ */
+static ngx_int_t
+ngx_http_cache_purge_snapshot_validate_model(
+    ngx_http_cache_purge_namespace_t *ns, u_char *buf, size_t len,
+    ngx_http_cache_purge_snapshot_model_t *model, const char **refusal)
+{
+    uint64_t      baseline, serial, generation;
+    uint32_t      count, stored, crc;
+    size_t        ns_len, key_len, i;
+    u_char       *p, *end, *key;
+    ngx_uint_t    capacity;
+
+    *refusal = NULL;
+    ngx_memzero(model, sizeof(*model));
+
+    if (len < NGX_CACHE_PURGE_STATE_HEADER + 1) {
+        *refusal = "snapshot shorter than the format header";
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_get32(buf) != NGX_CACHE_PURGE_STATE_MAGIC) {
+        *refusal = "bad snapshot magic";
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_get32(buf + 4) != NGX_CACHE_PURGE_STATE_VERSION) {
+        *refusal = "unsupported snapshot version";
         return NGX_DECLINED;
     }
 
@@ -2102,73 +2478,247 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
     serial = ngx_http_cache_purge_get64(buf + 48);
     stored = ngx_http_cache_purge_get32(buf + NGX_CACHE_PURGE_STATE_CRC);
 
-    if (ns_len != ns->name.len
-        || NGX_CACHE_PURGE_STATE_HEADER + ns_len > (size_t) file_size
-        || ngx_memcmp(buf + NGX_CACHE_PURGE_STATE_HEADER, ns->name.data,
-                      ns_len)
-           != 0
-        || baseline == 0 || serial < baseline)
-    {
+    if (ns_len != ns->name.len) {
+        *refusal = "snapshot namespace length mismatch";
         return NGX_DECLINED;
     }
 
-    /* Recompute with the checksum field cleared, over the whole image. */
+    if (NGX_CACHE_PURGE_STATE_HEADER + ns_len > len) {
+        *refusal = "snapshot namespace overruns the image";
+        return NGX_DECLINED;
+    }
+
+    if (ngx_memcmp(buf + NGX_CACHE_PURGE_STATE_HEADER, ns->name.data, ns_len)
+        != 0)
+    {
+        *refusal = "snapshot namespace identity mismatch";
+        return NGX_DECLINED;
+    }
+
+    if (ngx_http_cache_purge_get32(buf + 16) != 0
+        || ngx_http_cache_purge_get32(buf + 20) != 0
+        || (buf[34] | buf[35] | buf[36] | buf[37] | buf[38] | buf[39]) != 0
+        || ngx_http_cache_purge_get32(buf + 60) != 0)
+    {
+        *refusal = "snapshot reserved header fields are not zero";
+        return NGX_DECLINED;
+    }
+
+    for (i = 24; i < 34; i++) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            *refusal = "snapshot epoch is not ten decimal digits";
+            return NGX_DECLINED;
+        }
+    }
+
+    if (baseline == 0 || serial < baseline) {
+        *refusal = "snapshot generation counters are inconsistent";
+        return NGX_DECLINED;
+    }
+
+    /* Every entry costs at least 11 bytes; bound the count before trusting it. */
+    if (count > (len - NGX_CACHE_PURGE_STATE_HEADER - ns_len) / 11) {
+        *refusal = "snapshot rule count exceeds the image";
+        return NGX_DECLINED;
+    }
+
+    /*
+     * Recompute the CRC32 exactly as the writer did: the checksum field
+     * contributes four zero bytes.  It is zeroed only for the computation
+     * and restored before anything returns, so the buffer stays
+     * byte-identical for the digest that already bound it and for any
+     * later use; skipping the field would change the checksum, which
+     * depends on the position of every byte.
+     */
     (void) ngx_http_cache_purge_put32(buf + NGX_CACHE_PURGE_STATE_CRC, 0);
     ngx_crc32_init(crc);
-    (void) ngx_crc32_update(&crc, buf, (size_t) file_size);
+    (void) ngx_crc32_update(&crc, buf, len);
     ngx_crc32_final(crc);
+    (void) ngx_http_cache_purge_put32(buf + NGX_CACHE_PURGE_STATE_CRC,
+                                      stored);
 
     if (crc != stored) {
+        *refusal = "snapshot CRC32 mismatch";
         return NGX_DECLINED;
     }
 
-    state->baseline = baseline;
-    state->serial = serial;
-    ngx_memcpy(state->epoch, buf + 24, 10);
-
     p = buf + NGX_CACHE_PURGE_STATE_HEADER + ns_len;
-    end = buf + (size_t) file_size;
-    rc = NGX_OK;
+    end = buf + len;
 
-    ngx_shmtx_lock(&slab->mutex);
+    for (i = 0; i < count; i++) {
+        u_char  kind;
 
-    for ( ;; ) {
-        if (count-- == 0) {
-            break;
-        }
-
-        if (p + 1 + 2 + 8 > end) {
-            rc = NGX_DECLINED;
-            break;
+        if ((size_t) (end - p) < 1 + 2 + 8) {
+            *refusal = "snapshot rule is truncated";
+            return NGX_DECLINED;
         }
 
         kind = *p++;
-        len = ((size_t) p[0] << 8) | (size_t) p[1];
+        key_len = ((size_t) p[0] << 8) | (size_t) p[1];
         p += 2;
         generation = ngx_http_cache_purge_get64(p);
         p += 8;
 
-        if (len == 0 || p + len > end || generation == 0) {
-            rc = NGX_DECLINED;
-            break;
+        if (kind > 1) {
+            *refusal = "snapshot rule kind is unknown";
+            return NGX_DECLINED;
         }
 
-        key.data = p;
-        key.len = len;
-        p += len;
+        if (key_len == 0 || key_len > NGX_CACHE_PURGE_LOGICAL_KEY_MAX) {
+            *refusal = "snapshot rule key length is out of range";
+            return NGX_DECLINED;
+        }
+
+        if ((size_t) (end - p) < key_len) {
+            *refusal = "snapshot rule key is truncated";
+            return NGX_DECLINED;
+        }
+
+        /* The writer only persists rules with baseline < generation <= serial. */
+        if (generation <= baseline || generation > serial) {
+            *refusal = "snapshot rule generation is outside the persisted range";
+            return NGX_DECLINED;
+        }
+
+        key = p;
+        p += key_len;
+
+        if (model->count == model->capacity) {
+            ngx_http_cache_purge_snapshot_entry_t  *grown;
+
+            capacity = model->capacity ? model->capacity * 2 : 16;
+
+            if (capacity > NGX_CACHE_PURGE_STATE_MAX
+                           / sizeof(ngx_http_cache_purge_snapshot_entry_t))
+            {
+                *refusal = "snapshot rule count overflows the model bound";
+                return NGX_DECLINED;
+            }
+
+            grown = ngx_alloc(capacity * sizeof(*grown), ns->zone->shm.log);
+            if (grown == NULL) {
+                return NGX_ERROR;
+            }
+            if (model->entries != NULL) {
+                ngx_memcpy(grown, model->entries,
+                           model->count * sizeof(*grown));
+                ngx_free(model->entries);
+            }
+            model->entries = grown;
+            model->capacity = capacity;
+        }
+
+        model->entries[model->count].kind = kind;
+        model->entries[model->count].key = key;
+        model->entries[model->count].len = (uint32_t) key_len;
+        model->entries[model->count].generation = generation;
+        model->count++;
+    }
+
+    if (p != end) {
+        *refusal = "snapshot has trailing bytes after its rules";
+        return NGX_DECLINED;
+    }
+
+    model->baseline = baseline;
+    model->serial = serial;
+    ngx_memcpy(model->epoch, buf + 24, 10);
+
+    /*
+     * The writer emits each stored selector once, so a restorable image has
+     * no duplicate rules.  Sort by (kind, key): the commit phase is order
+     * independent, and equal neighbors expose duplicates exactly.
+     */
+    if (model->count > 1) {
+        ngx_qsort(model->entries, model->count, sizeof(*model->entries),
+                  ngx_http_cache_purge_snapshot_entry_cmp);
+
+        for (i = 1; i < model->count; i++) {
+            if (ngx_http_cache_purge_snapshot_entry_cmp(&model->entries[i - 1],
+                                                        &model->entries[i])
+                == 0)
+            {
+                *refusal = "snapshot has duplicate rules";
+                return NGX_DECLINED;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Validate one loaded snapshot byte source into a temporary model.  On any
+ * failure the model is left empty: a refused or unallocatable snapshot
+ * never hands a partially built model to its caller, so no partial state
+ * of any kind survives a failed validation.  Every refusal is logged with
+ * its named contract, so an unrestorable snapshot is always loud.
+ */
+static ngx_int_t
+ngx_http_cache_purge_snapshot_validate(
+    ngx_http_cache_purge_namespace_t *ns, u_char *buf, size_t len,
+    ngx_http_cache_purge_snapshot_model_t *model, const char **refusal)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_cache_purge_snapshot_validate_model(ns, buf, len, model,
+                                                      refusal);
+    if (rc != NGX_OK) {
+        ngx_http_cache_purge_snapshot_model_free(model, ns->zone->shm.log);
+        if (refusal != NULL && *refusal != NULL) {
+            ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,
+                          "ngx_cache_purge: namespace \"%V\": refusing to "
+                          "restore the persisted state: %s", &ns->name,
+                          *refusal);
+        }
+        return rc;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Commit a fully validated temporary model into one generation state.  This
+ * is the first moment shared slab state is touched: validation already
+ * proved the whole image, so a failure here can only be shared-zone capacity,
+ * which the caller reports through *too_large and rolls back exactly like a
+ * fresh reset, never as a partial restore.
+ */
+static ngx_int_t
+ngx_http_cache_purge_snapshot_commit(ngx_slab_pool_t *slab,
+    ngx_http_cache_purge_snapshot_model_t *model,
+    ngx_http_cache_purge_generation_t *target, ngx_flag_t *too_large)
+{
+    ngx_http_cache_purge_generation_t *state = target;
+    ngx_str_t                          key;
+    ngx_uint_t                         i;
+    ngx_int_t                          rc;
+
+    *too_large = 0;
+
+    state->baseline = model->baseline;
+    state->serial = model->serial;
+    ngx_memcpy(state->epoch, model->epoch, 10);
+
+    rc = NGX_OK;
+
+    ngx_shmtx_lock(&slab->mutex);
+
+    for (i = 0; i < model->count; i++) {
+        key.data = model->entries[i].key;
+        key.len = model->entries[i].len;
 
         if (ngx_http_cache_purge_insert_rule(slab, state, &key,
-                                             kind == 1, generation)
+                                             model->entries[i].kind == 1,
+                                             model->entries[i].generation)
             != NGX_OK)
         {
             rc = NGX_ERROR;
             *too_large = 1;
             break;
         }
-    }
-
-    if (rc == NGX_OK && p != end) {
-        rc = NGX_DECLINED;
     }
 
     ngx_shmtx_unlock(&slab->mutex);
@@ -2192,6 +2742,36 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
 
 
 static ngx_int_t
+ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
+    ngx_slab_pool_t *slab, u_char *buf, size_t file_size, ngx_flag_t *too_large,
+    ngx_http_cache_purge_generation_t *target)
+{
+    ngx_http_cache_purge_snapshot_model_t  model;
+    const char                            *refusal;
+    ngx_int_t                              rc;
+
+    /*
+     * The temporary model validates the whole image first: nothing is
+     * committed to shared state until every header field, the namespace
+     * identity, the counters, every rule kind, key length, generation
+     * relationship, duplicate check and the exact length have passed.
+     */
+    rc = ngx_http_cache_purge_snapshot_validate(ns, buf, file_size, &model,
+                                                &refusal);
+    if (rc != NGX_OK) {
+        ngx_http_cache_purge_snapshot_model_free(&model, ns->zone->shm.log);
+        return rc;
+    }
+
+    rc = ngx_http_cache_purge_snapshot_commit(slab, &model, target, too_large);
+
+    ngx_http_cache_purge_snapshot_model_free(&model, ns->zone->shm.log);
+
+    return rc;
+}
+
+
+static ngx_int_t
 ngx_http_cache_purge_generation_persist_locked(
     ngx_http_cache_purge_namespace_t *ns, ngx_flag_t trylock)
 {
@@ -2201,20 +2781,22 @@ ngx_http_cache_purge_generation_persist_locked(
     uint64_t                           serial;
     uint32_t                           crc;
     uint64_t                           overflow;
-    size_t                             total, written;
+    size_t                             total;
     u_char                             path[NGX_MAX_PATH + 1];
-    u_char                             tmp[NGX_MAX_PATH + 1];
     u_char                             keybuf[NGX_CACHE_PURGE_LOGICAL_KEY_MAX + 1];
     u_char                             commit_digest[20];
     ngx_sha1_t                         sha;
 #if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
     u_char                             name[96];
     u_char                             tmpname[128];
+#else
+    size_t                             written;
+    ssize_t                            n;
+    u_char                             tmp[NGX_MAX_PATH + 1];
 #endif
     u_char                            *buf, *p;
     ngx_fd_t                           fd;
     ngx_int_t                          rc;
-    ssize_t                            n;
 
     if (ns->shared == NULL) {
         return NGX_OK;
@@ -2349,38 +2931,81 @@ ngx_http_cache_purge_generation_persist_locked(
         != NGX_OK
         || ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
                                            0, name, sizeof(name) - 1)
-        != NGX_OK
-        || ngx_http_cache_purge_state_name(ns, NGX_CACHE_PURGE_TMP_SUFFIX,
-                                           ngx_pid, tmpname,
-                                           sizeof(tmpname) - 1)
         != NGX_OK)
     {
         ngx_free(buf);
         return NGX_ERROR;
     }
-    ngx_memcpy(tmp, tmpname, sizeof(tmpname));
 
     /*
-     * The temporary name is predictable, so it must never be opened with
-     * O_TRUNC: a planted symbolic link would truncate and overwrite its
-     * target.  Unlink removes a stale file or a link itself without
-     * following it, and O_EXCL then refuses to follow or reuse anything
-     * that appears in between; that race can only fail the snapshot, which
-     * leaves the dirty marker for the next start.  Both names resolve only
-     * below the verified state directory descriptor.
+     * Durable publication through the verified directory descriptor: an
+     * unpredictable exclusive temporary file (never pre-unlinked, never a
+     * predictable name, so nothing planted can redirect the write), the
+     * complete ordered write, file fsync and checked close, the atomic
+     * rename, and the directory fsync that makes the replacement survive a
+     * crash.  Both names resolve only below the anchored descriptor.
      */
-    (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
-    fd = ngx_http_cache_purge_state_open_at(
-             ns, tmpname,
-             NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
-             NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
+    fd = ngx_http_cache_purge_state_tmp_create(ns, tmpname,
+                                               sizeof(tmpname) - 1);
     if (fd == NGX_INVALID_FILE) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
-                      "ngx_cache_purge: cannot create \"%s\"", tmp);
+                      "ngx_cache_purge: cannot create an exclusive snapshot "
+                      "temporary file for namespace \"%V\" in \"%V\"",
+                      &ns->name, &ns->state_path->name);
         ngx_free(buf);
         return NGX_ERROR;
     }
+
+    rc = ngx_http_cache_purge_state_tmp_commit(ns, fd, buf, total);
+    if (rc != NGX_OK) {
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+        ngx_free(buf);
+        return NGX_ERROR;
+    }
+
+    ngx_free(buf);
+    buf = NULL;
+
+    if (trylock) {
+        if (!ngx_shmtx_trylock(&slab->mutex)) {
+            (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+            return NGX_AGAIN;
+        }
+    } else {
+        ngx_shmtx_lock(&slab->mutex);
+    }
+
+    if (state->serial != serial) {
+        /* A newer invalidation owns the snapshot. */
+        ngx_shmtx_unlock(&slab->mutex);
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+        return trylock ? NGX_AGAIN : NGX_OK;
+    }
+
+    rc = ngx_http_cache_purge_state_tmp_install(ns, tmpname, name);
+
+    ngx_shmtx_unlock(&slab->mutex);
+
+    if (rc != NGX_OK) {
+        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
+                      "ngx_cache_purge: cannot replace \"%s\"", path);
+        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
+        return NGX_ERROR;
+    }
+
+    if (ns->registry != NULL) {
+        ngx_memcpy(ns->registry->snapshot_digest, commit_digest, 20);
+        ns->registry->snapshot_digest_valid = 1;
+    }
+
+    return NGX_OK;
 #else
+    /*
+     * Without the anchored descriptor backend no namespace is ever
+     * persistent (boot preflight degrades every one), so this publication
+     * path cannot run; it remains only so the translation unit compiles on
+     * such platforms.
+     */
     if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
                                         0, path, sizeof(path) - 1)
         != NGX_OK
@@ -2396,15 +3021,8 @@ ngx_http_cache_purge_generation_persist_locked(
     fd = ngx_open_file(tmp, NGX_FILE_WRONLY|NGX_FILE_TRUNCATE,
                        NGX_FILE_CREATE_OR_OPEN, NGX_FILE_OWNER_ACCESS);
 # else
-    /*
-     * The master may run as root while the state directory is writable by
-     * the worker user.  The temporary name is predictable, so it must never
-     * be opened with O_TRUNC: a planted symbolic link would truncate and
-     * overwrite its target.  Unlink removes a stale file or a link itself
-     * without following it, and O_EXCL then refuses to follow or reuse
-     * anything that appears in between; that race can only fail the
-     * snapshot, which leaves the dirty marker for the next start.
-     */
+    /* See the anchored backend above: never pre-unlink a predictable name
+     * where this path is actually reachable. */
     (void) ngx_delete_file(tmp);
     fd = ngx_open_file(tmp,
                        NGX_FILE_WRONLY|O_EXCL|NGX_CACHE_PURGE_OPEN_NOFOLLOW,
@@ -2416,7 +3034,6 @@ ngx_http_cache_purge_generation_persist_locked(
         ngx_free(buf);
         return NGX_ERROR;
     }
-#endif
 
     written = 0;
     rc = NGX_OK;
@@ -2431,11 +3048,11 @@ ngx_http_cache_purge_generation_persist_locked(
     }
 
     if (rc == NGX_OK) {
-#if !(NGX_WIN32)
+# if !(NGX_WIN32)
         if (fsync(fd) == -1) {
             rc = NGX_ERROR;
         }
-#endif
+# endif
     }
 
     if (ngx_close_file(fd) == NGX_FILE_ERROR) {
@@ -2445,11 +3062,7 @@ ngx_http_cache_purge_generation_persist_locked(
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot write \"%s\"", tmp);
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
-#else
         (void) ngx_delete_file(tmp);
-#endif
         ngx_free(buf);
         return NGX_ERROR;
     }
@@ -2458,11 +3071,7 @@ ngx_http_cache_purge_generation_persist_locked(
 
     if (trylock) {
         if (!ngx_shmtx_trylock(&slab->mutex)) {
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-            (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
-#else
             (void) ngx_delete_file(tmp);
-#endif
             return NGX_AGAIN;
         }
     } else {
@@ -2472,30 +3081,18 @@ ngx_http_cache_purge_generation_persist_locked(
     if (state->serial != serial) {
         /* A newer invalidation owns the snapshot. */
         ngx_shmtx_unlock(&slab->mutex);
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
-#else
         (void) ngx_delete_file(tmp);
-#endif
         return trylock ? NGX_AGAIN : NGX_OK;
     }
 
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-    rc = ngx_http_cache_purge_state_rename(ns, tmpname, name);
-#else
     rc = ngx_rename_file(tmp, path) != NGX_FILE_ERROR ? NGX_OK : NGX_ERROR;
-#endif
 
     ngx_shmtx_unlock(&slab->mutex);
 
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot replace \"%s\"", path);
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-        (void) ngx_http_cache_purge_state_unlink(ns, tmpname);
-#else
         (void) ngx_delete_file(tmp);
-#endif
         return NGX_ERROR;
     }
 
@@ -2506,6 +3103,7 @@ ngx_http_cache_purge_generation_persist_locked(
     }
 
     return rc;
+#endif
 }
 
 
@@ -3467,6 +4065,16 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
         }
         return NGX_OK;
     }
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    /*
+     * The exclusive state lock is held, so a leftover <token>.*.tmp name
+     * can only be garbage from a run this lock proves dead.  Sweeping it
+     * loses no evidence and keeps a crash-prone publication loop from
+     * accumulating unbounded temporary files.
+     */
+    ngx_http_cache_purge_state_tmp_clear_all(ns);
+#endif
 
     if (registry->boot_dirty) {
         ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, 0,

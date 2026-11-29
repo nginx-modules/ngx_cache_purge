@@ -1,3 +1,5 @@
+#include <dirent.h>
+
 int main(int argc, char **argv)
 {
     ngx_http_cache_purge_generation_t state;
@@ -140,9 +142,11 @@ int main(int argc, char **argv)
         assert(state.serial == serial);
 
         /*
-         * A link planted at the predictable temporary name must neither be
-         * followed nor truncated: its target keeps its bytes, the link is
-         * replaced and the snapshot still succeeds.
+         * A link planted at the legacy predictable temporary name must be
+         * neither followed nor truncated: publication now draws an
+         * unpredictable exclusive name that is never pre-unlinked, so the
+         * planted link keeps its target bytes and survives untouched while
+         * the snapshot still commits and no temporary is left behind.
          */
         {
             char         link_path[512], victim[512], bytes[8];
@@ -170,7 +174,29 @@ int main(int argc, char **argv)
             n = fread(bytes, 1, sizeof(bytes), f);
             assert(fclose(f) == 0);
             assert(n == 4 && memcmp(bytes, "keep", 4) == 0);
-            assert(lstat(link_path, &sb) == -1); /* renamed to .state */
+            assert(lstat(link_path, &sb) == 0 && S_ISLNK(sb.st_mode));
+
+            /* the unpredictable temporary was renamed over the snapshot;
+             * the only namespace .tmp left is the planted link itself */
+            {
+                DIR           *d = opendir(argv[1]);
+                struct dirent *e;
+                const char    *planted = strrchr(link_path, '/') + 1;
+                int            unexpected = 0;
+
+                assert(d != NULL);
+                while ((e = readdir(d)) != NULL) {
+                    size_t len = strlen(e->d_name);
+                    if (len > 4 && memcmp(e->d_name + len - 4, ".tmp", 4) == 0
+                        && strstr(e->d_name, "images.") == e->d_name
+                        && strcmp(e->d_name, planted) != 0)
+                    {
+                        unexpected++;
+                    }
+                }
+                closedir(d);
+                assert(unexpected == 0);
+            }
         }
 
         while (state.allocated != NULL) {

@@ -2,6 +2,7 @@ use strict;
 use warnings;
 use Test::More;
 use Digest::MD5 qw(md5_hex);
+use Digest::SHA qw(sha1);
 use Compress::Raw::Zlib qw(crc32);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
@@ -6290,6 +6291,550 @@ subtest 'a mismatched-size replacement source leaves the target untouched' => su
            'the untouched snapshot restores normally');
         stop_server($t);
     }
+};
+
+# Publication-failure preload: every injection is gated on an arm file the
+# test creates only inside the window it drives, so boot-time operations stay
+# untouched.  Opens track the snapshot temporary file and the state directory
+# descriptor; the armed hooks fail exactly one named operation and record an
+# honest hit line per firing.
+my $publish_preload = "$base/publish-fail.so";
+{
+    my $source = "$base/publish-fail.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dirent.h>
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
+static int (*real_openat64)(int, const char *, int, ...);
+static ssize_t (*real_write)(int, const void *, size_t);
+static int (*real_fsync)(int);
+static int (*real_close)(int);
+static int (*real_renameat)(int, const char *, int, const char *);
+static int (*real_unlinkat)(int, const char *, int);
+static DIR *(*real_fdopendir)(int);
+static int tmp_fd = -1, dir_fd = -1;
+static const char *which(void) { return getenv("PUBLISH_FAIL_WHICH"); }
+static int armed(void)
+{
+    const char *a = getenv("PUBLISH_FAIL_ARM");
+    return a && *a && access(a, F_OK) == 0;
+}
+static int has_suffix(const char *path, const char *suffix)
+{
+    size_t lp = strlen(path), ls = strlen(suffix);
+    return lp >= ls && memcmp(path + lp - ls, suffix, ls) == 0;
+}
+static void note(const char *what)
+{
+    const char *stats = getenv("PUBLISH_FAIL_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (!f) { return; }
+    fprintf(f, "%s\n", what);
+    fclose(f);
+}
+static void track_open(const char *path, int flags, int fd)
+{
+    if (fd < 0) { return; }
+    if ((flags & O_EXCL) && has_suffix(path, ".tmp")) { tmp_fd = fd; }
+    if ((flags & O_DIRECTORY) && strstr(path, "purge-state")) { dir_fd = fd; }
+}
+int open(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_open) { real_open = dlsym(RTLD_NEXT, "open"); }
+    fd = (flags & O_CREAT) ? real_open(path, flags, mode) : real_open(path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int open64(const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_open64) { real_open64 = dlsym(RTLD_NEXT, "open64"); }
+    fd = (flags & O_CREAT) ? real_open64(path, flags, mode) : real_open64(path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_openat) { real_openat = dlsym(RTLD_NEXT, "openat"); }
+    fd = (flags & O_CREAT) ? real_openat(dirfd, path, flags, mode)
+                           : real_openat(dirfd, path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+int openat64(int dirfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    int fd;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap); }
+    if (!real_openat64) { real_openat64 = dlsym(RTLD_NEXT, "openat64"); }
+    fd = (flags & O_CREAT) ? real_openat64(dirfd, path, flags, mode)
+                           : real_openat64(dirfd, path, flags);
+    track_open(path, flags, fd);
+    return fd;
+}
+ssize_t write(int fd, const void *buf, size_t count)
+{
+    if (!real_write) { real_write = dlsym(RTLD_NEXT, "write"); }
+    if (armed() && which() && strcmp(which(), "write") == 0 && fd == tmp_fd) {
+        note("write");
+        errno = EIO;
+        return -1;
+    }
+    return real_write(fd, buf, count);
+}
+int fsync(int fd)
+{
+    if (!real_fsync) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
+    if (armed() && which()) {
+        if (strcmp(which(), "file-fsync") == 0 && fd == tmp_fd) {
+            note("file-fsync");
+            errno = EIO;
+            return -1;
+        }
+        if (strcmp(which(), "dir-fsync") == 0 && fd == dir_fd) {
+            note("dir-fsync");
+            errno = EIO;
+            return -1;
+        }
+    }
+    return real_fsync(fd);
+}
+int close(int fd)
+{
+    int fail = 0;
+    if (!real_close) { real_close = dlsym(RTLD_NEXT, "close"); }
+    if (armed() && which() && strcmp(which(), "close") == 0 && fd == tmp_fd) {
+        note("close");
+        errno = EIO;
+        fail = 1;
+    }
+    if (fd == tmp_fd) { tmp_fd = -1; }
+    if (fd == dir_fd) { dir_fd = -1; }
+    if (fail) { return -1; }
+    return real_close(fd);
+}
+int renameat(int oldfd, const char *oldp, int newfd, const char *newp)
+{
+    if (!real_renameat) { real_renameat = dlsym(RTLD_NEXT, "renameat"); }
+    if (armed() && which() && strcmp(which(), "rename") == 0
+        && has_suffix(oldp, ".tmp"))
+    {
+        note("rename");
+        errno = EIO;
+        return -1;
+    }
+    return real_renameat(oldfd, oldp, newfd, newp);
+}
+int unlinkat(int dirfd, const char *path, int flags)
+{
+    if (!real_unlinkat) { real_unlinkat = dlsym(RTLD_NEXT, "unlinkat"); }
+    if (armed() && which() && strcmp(which(), "unlink") == 0
+        && has_suffix(path, ".running"))
+    {
+        note("unlink");
+        errno = EIO;
+        return -1;
+    }
+    return real_unlinkat(dirfd, path, flags);
+}
+DIR *fdopendir(int fd)
+{
+    if (!real_fdopendir) { real_fdopendir = dlsym(RTLD_NEXT, "fdopendir"); }
+    if (armed() && which() && strcmp(which(), "readdir") == 0) {
+        note("readdir");
+        errno = EIO;
+        return NULL;
+    }
+    return real_fdopendir(fd);
+}
+C
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
+           '-o', $publish_preload, '-ldl') == 0
+        or die 'cannot compile the publish failure preload';
+}
+
+# Every contract of the committed snapshot format is validated through the
+# temporary model.  The trusted lineage record binds the whole snapshot with
+# a SHA-1 digest, so exercising the format validator end to end means
+# resealing the committed state exactly as an honest writer of a malformed
+# image would: the snapshot CRC32, the lineage digest and record CRC, and --
+# for the one case that edits the epoch digits -- the restore-lease epoch
+# too.  Without that reforge the digest layer refuses first, which the
+# body-replacement tests already cover; with it, the boot reaches the format
+# validator and the named contract must appear in the log.
+subtest 'malformed persisted snapshots are refused loudly and rotated' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $name = 'snapshot-validate-corpus';
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $s = start_server($name, %trusted);
+    warm($s);
+    is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+       'the fixture records an invalidation');
+    my $epoch = namespace_view($s, 'objects')->{epoch};
+    stop_server($s);
+
+    my $state = generation_state_path($s);
+    my $lineage = lineage_path($s);
+    my $lease = lease_path($s);
+
+    my $reforge = sub {
+        my ($snapshot, %opts) = @_;
+        if ($opts{snapshot_crc}) {
+            substr($snapshot, 56, 4) = pack('N', 0);
+            substr($snapshot, 56, 4) = pack('N', crc32($snapshot));
+        }
+        write_file($state, $snapshot);
+        my $record = read_file($lineage);
+        if ($opts{lease_epoch}) {
+            substr($record, 8, 10) = substr($snapshot, 24, 10);
+        }
+        substr($record, 34, 20) = sha1('objects' . $snapshot);
+        substr($record, 54, 4) = pack('N', 0);
+        substr($record, 54, 4) = pack('N', crc32($record));
+        write_file($lineage, $record);
+        if ($opts{lease_epoch}) {
+            my $lrec = read_file($lease);
+            substr($lrec, 16, 10) = substr($snapshot, 24, 10);
+            # The lease checksum covers the record without its trailing
+            # four checksum bytes, exactly like the C reader verifies.
+            my $total = length($lrec);
+            my $body = substr($lrec, 0, $total - 4);
+            substr($lrec, $total - 4, 4) = pack('N', crc32($body));
+            write_file($lease, $lrec);
+        }
+    };
+
+    my @cases = (
+        { label => 'unknown rule kind',
+          mutate => sub { substr($_[0], 64 + 7, 1) = chr(2) },
+          refusal => 'snapshot rule kind is unknown' },
+        { label => 'zero key length',
+          mutate => sub { substr($_[0], 64 + 7 + 1, 2) = pack('n', 0) },
+          refusal => 'snapshot rule key length is out of range' },
+        { label => 'oversized key length',
+          mutate => sub { substr($_[0], 64 + 7 + 1, 2) = pack('n', 8097) },
+          refusal => 'snapshot rule key length is out of range' },
+        { label => 'zero rule generation',
+          mutate => sub { substr($_[0], 64 + 7 + 3, 8) = pack('Q>', 0) },
+          refusal => 'snapshot rule generation is outside the persisted range' },
+        { label => 'rule generation above serial',
+          mutate => sub { substr($_[0], 64 + 7 + 3, 8) = pack('Q>', 3) },
+          refusal => 'snapshot rule generation is outside the persisted range' },
+        { label => 'rule generation at the baseline',
+          mutate => sub { substr($_[0], 64 + 7 + 3, 8) = pack('Q>', 1) },
+          refusal => 'snapshot rule generation is outside the persisted range' },
+        { label => 'reserved header field',
+          mutate => sub { substr($_[0], 16, 1) = chr(1) },
+          refusal => 'snapshot reserved header fields are not zero' },
+        { label => 'non-decimal epoch',
+          mutate => sub { substr($_[0], 24, 1) = 'x' },
+          refusal => 'snapshot epoch is not ten decimal digits',
+          lease_epoch => 1 },
+        { label => 'rule count beyond the image',
+          mutate => sub { substr($_[0], 12, 4) = pack('N', 9) },
+          refusal => 'snapshot rule count exceeds the image' },
+        { label => 'corrupt checksum',
+          mutate => sub {
+              substr($_[0], -1, 1) =
+                  chr(ord(substr($_[0], -1, 1)) ^ 0x01);
+          },
+          refusal => 'snapshot CRC32 mismatch',
+          snapshot_crc => 0 },
+        # The remaining two shape violations need a second rule: duplicates
+        # and trailing bytes.
+        { label => 'duplicate rule',
+          mutate => sub {
+              my $count = unpack('N', substr($_[0], 12, 4));
+              my $nslen = unpack('N', substr($_[0], 8, 4));
+              my $first = substr($_[0], 64 + $nslen,
+                                 11 + length('/cache/warm'));
+              substr($_[0], 12, 4) = pack('N', $count + 1);
+              $_[0] .= $first;
+          },
+          refusal => 'snapshot has duplicate rules' },
+        { label => 'trailing byte',
+          mutate => sub { $_[0] .= 'Z' },
+          refusal => 'snapshot has trailing bytes after its rules' },
+    );
+
+    for my $case (@cases) {
+        my $snapshot = read_file($state);
+        $case->{mutate}->($snapshot);
+        $reforge->($snapshot,
+                   snapshot_crc => $case->{snapshot_crc} // 1,
+                   $case->{lease_epoch} ? (lease_epoch => 1) : ());
+        write_file("$s->{root}/error.log", '');
+
+        my $again = start_server($name, %trusted);
+        my $log = read_file("$again->{root}/error.log");
+        my $now = namespace_view($again, 'objects')->{epoch};
+        isnt($now, $epoch,
+             "$case->{label}: the epoch rotates instead of restoring");
+        like($log,
+             qr/\[warn\].*refusing to restore the persisted state: \Q$case->{refusal}\E/,
+             "$case->{label}: the named contract is in the log")
+            or diag("boot log:\n$log");
+        is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+           "$case->{label}: no invalidated entry can come back");
+        # Record the invalidation again and stop cleanly: every iteration
+        # then mutates the same canonical one-rule snapshot, and the lease
+        # and lineage records are freshly committed and consistent.
+        is(request($again, '/cache/warm', 'PURGE')->{status}, 200,
+           "$case->{label}: the rotated boot records the invalidation again");
+        $epoch = $now;
+        stop_server($again);
+    }
+};
+
+# Each durable-publication failure window must preserve dirty evidence and
+# never report a clean committed state falsely: the marker stays, the lease
+# never turns clean (or, for the marker-removal window, the marker outlives
+# the clean lease), and the next boot rotates instead of restoring.
+subtest 'publication failure windows preserve dirty evidence' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+
+    for my $window (['write', qr/cannot publish the snapshot temporary file/],
+                    ['close', qr/cannot publish the snapshot temporary file/],
+                    ['file-fsync', qr/cannot publish the snapshot temporary file/],
+                    ['rename', qr/cannot replace/],
+                    ['dir-fsync', qr/cannot sync the state directory/])
+    {
+        my ($which, $log) = @$window;
+        my $name = "publish-fail-$which";
+        my $stats = "$base/$name.stats";
+        my $arm = "$base/$name.arm";
+        unlink $stats, $arm;
+
+        my $s = start_server($name, %trusted,
+                             ld_preload => $publish_preload,
+                             env => { PUBLISH_FAIL_WHICH => $which,
+                                      PUBLISH_FAIL_STATS => $stats,
+                                      PUBLISH_FAIL_ARM => $arm });
+        warm($s);
+        is(request($s, '/cache/warm', 'PURGE')->{status}, 200,
+           "$which: the run records an invalidation");
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        write_file($arm, '');
+        stop_server($s);
+        unlink $arm;
+
+        # daemon-off shutdown may persist twice (the early watchdog and the
+        # final shutdown); every attempt must hit the same window and no
+        # other mechanism may fire.
+        my @hits = split /\n/, read_file($stats);
+        ok(@hits >= 1 && (grep { $_ ne $which } @hits) == 0,
+           "$which: every persist attempt hit the $which window and none other");
+        like(read_file("$s->{root}/error.log"), $log,
+             "$which: the failure is named in the log");
+        ok(-e running_marker_path($s),
+           "$which: the dirty marker survives the failed publication");
+
+        my $again = start_server($name, %trusted);
+        isnt(namespace_view($again, 'objects')->{epoch}, $epoch,
+             "$which: the next boot rotates instead of restoring");
+        is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+           "$which: the purged entry cannot resurrect");
+        stop_server($again);
+    }
+
+    # The marker-removal window is different: the snapshot, the lineage
+    # record and the CLEAN lease all committed; only the marker unlink
+    # failed.  The next boot must still treat the namespace as dirty and
+    # rotate -- a conservative, never-false-clean reading of the evidence.
+    {
+        my $name = 'publish-fail-unlink';
+        my $stats = "$base/$name.stats";
+        my $arm = "$base/$name.arm";
+        unlink $stats, $arm;
+
+        my $s = start_server($name, %trusted,
+                             ld_preload => $publish_preload,
+                             env => { PUBLISH_FAIL_WHICH => 'unlink',
+                                      PUBLISH_FAIL_STATS => $stats,
+                                      PUBLISH_FAIL_ARM => $arm });
+        warm($s);
+        my $epoch = namespace_view($s, 'objects')->{epoch};
+        write_file($arm, '');
+        stop_server($s);
+        unlink $arm;
+
+        my @uhits = split /\n/, read_file($stats);
+        ok(@uhits >= 1 && (grep { $_ ne 'unlink' } @uhits) == 0,
+           'unlink: every marker-removal attempt hit the unlink window and none other');
+        like(read_file("$s->{root}/error.log"),
+             qr/cannot remove the running marker/,
+             'unlink: the failed marker removal is named');
+        ok(-e running_marker_path($s),
+           'unlink: the marker outlives the clean lease');
+
+        my $again = start_server($name, %trusted);
+        isnt(namespace_view($again, 'objects')->{epoch}, $epoch,
+             'unlink: a conservative boot rotates despite the clean lease');
+        is(request($again, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+           'unlink: the old epoch cannot come back');
+        stop_server($again);
+    }
+};
+
+# A crashed publication leaves an unpredictable <token>.<random>.tmp behind.
+# The next persistent boot, holding the exclusive state lock, sweeps only
+# that namespace's own temporary names; a sibling namespace and the snapshot
+# itself are never touched.  A failed sweep must not fail the boot either.
+subtest 'stale publication temporaries are swept at boot' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'tmp-sweep';
+    my $s = start_server($name, %trusted);
+    warm($s);
+    my $pid = $s->{pid};
+    kill 'KILL', -$pid;
+    waitpid($pid, 0);
+    delete $s->{pid};
+    $s->{stopped} = [];
+    stop_origin($s);
+
+    my $state_dir = "$s->{root}/purge-state";
+    my $token = unpack('H*', 'objects');
+    write_file("$state_dir/$token.deadbeefcafe.tmp", 'stale one');
+    write_file("$state_dir/$token.$pid.tmp", 'stale legacy');
+    write_file("$state_dir/$token.1111111111", 'epoch marker stays');
+    write_file("$state_dir/" . unpack('H*', 'other') . ".ffff.tmp",
+               'other namespace stays');
+
+    my $again = start_server($name, %trusted);
+    ok(!-e "$state_dir/$token.deadbeefcafe.tmp",
+       'the crashed temporary is swept');
+    ok(!-e "$state_dir/$token.$pid.tmp",
+       'the legacy predictable temporary is swept too');
+    ok(-e "$state_dir/$token.1111111111", 'the epoch marker is untouched');
+    ok(-e "$state_dir/" . unpack('H*', 'other') . '.ffff.tmp',
+       'another namespace\'s temporary is untouched');
+    stop_server($again);
+    ok(-f generation_state_path($again),
+       'a clean stop still commits a snapshot after the sweep');
+
+    # A failed sweep warns and leaves the boot fully functional.
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+    write_file("$state_dir/$token.deadbeefcafe.tmp", 'stale again');
+    write_file($arm, '');
+    my $failing = start_server($name, %trusted,
+                               ld_preload => $publish_preload,
+                               env => { PUBLISH_FAIL_WHICH => 'readdir',
+                                        PUBLISH_FAIL_STATS => $stats,
+                                        PUBLISH_FAIL_ARM => $arm });
+    like(read_file("$failing->{root}/error.log"),
+         qr/cannot sweep stale snapshot temporary files of namespace "objects"/,
+         'the failed sweep is named');
+    ok(-e "$state_dir/$token.deadbeefcafe.tmp",
+       'a failed sweep leaves the stale temporary in place');
+    is(request($failing, '/cache/warm')->{status}, 200,
+       'a failed sweep does not break the boot');
+    stop_server($failing);
+    unlink $arm;
+
+    my $swept = start_server($name, %trusted);
+    ok(!-e "$state_dir/$token.deadbeefcafe.tmp",
+       'the next boot sweeps the leftover');
+    stop_server($swept);
+};
+
+# A failed commit never resurrects: purge, lose the commit to a publication
+# failure, rotate, and prove both the pre-purge and the uncommitted state
+# stayed unreachable through the whole chain until a fresh clean commit
+# restores exactly the committed generation view.
+subtest 'a failed commit never resurrects across a restart chain' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my %trusted = (workers => 1, strict => 1, throttle => '60s');
+    my $name = 'restart-chain';
+    my $stats = "$base/$name.stats";
+    my $arm = "$base/$name.arm";
+    unlink $stats, $arm;
+
+    # Boot A: commit a purge of /cache/warm.
+    my $a = start_server($name, %trusted);
+    warm($a);
+    is(request($a, '/cache/warm', 'PURGE')->{status}, 200,
+       'A records the purge');
+    stop_server($a);
+
+    # Boot B: the purge is visible; re-warm the sibling, then lose the
+    # commit to a failed publication write.
+    my $b = start_server($name, %trusted,
+                         ld_preload => $publish_preload,
+                         env => { PUBLISH_FAIL_WHICH => 'write',
+                                  PUBLISH_FAIL_STATS => $stats,
+                                  PUBLISH_FAIL_ARM => $arm });
+    is(request($b, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
+       'B restores the committed purge');
+    is(request($b, '/cache/item')->{status}, 200, 'B warms the sibling');
+    is(request($b, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'B observes the sibling HIT');
+    my $epoch = namespace_view($b, 'objects')->{epoch};
+    write_file($arm, '');
+    stop_server($b);
+    unlink $arm;
+    ok(-e running_marker_path($b), 'B leaves the dirty marker behind');
+
+    # Boot C: refused restore and rotation.  The origin content changes
+    # first, so anything served later provably comes from a fresh fetch
+    # under the new epoch, never from a resurrected pre-rotation entry.
+    my $c = start_server($name, %trusted);
+    isnt(namespace_view($c, 'objects')->{epoch}, $epoch,
+         'C rotates after the failed commit');
+    write_file("$c->{root}/origin/warm", 'cache fixture warm v2');
+    write_file("$c->{root}/origin/item", 'cache fixture item v2');
+    my $cw = request($c, '/cache/warm');
+    is($cw->{headers}{'x-cache'}, 'MISS', 'C keeps the purged entry purged');
+    is($cw->{content}, 'cache fixture warm v2',
+       'C fetches the purged key fresh under the new epoch');
+    my $ci = request($c, '/cache/item');
+    is($ci->{headers}{'x-cache'}, 'MISS',
+       'C never resurrects the uncommitted sibling HIT');
+    is($ci->{content}, 'cache fixture item v2',
+       'C fetches the sibling fresh under the new epoch');
+    is(request($c, '/cache/item')->{headers}{'x-cache'}, 'HIT',
+       'C re-warms the sibling under the new epoch');
+    stop_server($c);
+
+    # Boot D: the fresh clean commit restores exactly the committed view;
+    # the pre-rotation content never comes back.
+    my $d = start_server($name, %trusted);
+    my $dw = request($d, '/cache/warm');
+    is($dw->{headers}{'x-cache'}, 'HIT', 'D restores the re-fetched purge key');
+    is($dw->{content}, 'cache fixture warm v2',
+       'D serves only the post-rotation content');
+    my $di = request($d, '/cache/item');
+    is($di->{headers}{'x-cache'}, 'HIT', 'D restores the re-warmed sibling');
+    is($di->{content}, 'cache fixture item v2',
+       'D serves only the post-rotation sibling body');
+    stop_server($d);
 };
 
 done_testing();
