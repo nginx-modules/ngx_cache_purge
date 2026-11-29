@@ -619,8 +619,19 @@ sub start_server {
         open STDERR, '>&', \*STDOUT or die $!;
         # The child only ever execs: assign directly so the variables are
         # still set at exec time (a statement-scoped local would unwind
-        # before exec).
-        $ENV{LD_PRELOAD} = $s->{ld_preload} if $s->{ld_preload};
+        # before exec).  Under the sanitizer harness the instrumented
+        # binary aborts when the runtime is not first in the initial
+        # library list, so a test interposer must be chained after the
+        # ASan runtime instead of replacing the whole preload list.
+        if ($s->{ld_preload}) {
+            my $asan = '';
+            if ($ENV{TEST_NGINX_SANITIZE}) {
+                my $candidate = `gcc -print-file-name=libasan.so 2>/dev/null`;
+                chomp $candidate;
+                $asan = $candidate if $candidate && $candidate ne 'libasan.so';
+            }
+            $ENV{LD_PRELOAD} = join(':', grep { length } $asan, $s->{ld_preload});
+        }
         $ENV{$_} = $s->{env}{$_} for keys %{ $s->{env} || {} };
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
@@ -5530,7 +5541,9 @@ subtest 'state directory aliases are refused and the boot rolls back' => sub {
 };
 
 subtest 'a lock file with a hardlink alias or foreign access is refused' => sub {
-    for my $label (qw(hardlink group-writable)) {
+    plan skip_all => 'requires root' unless $> == 0;
+    my @nobody = getpwnam('nobody');
+    for my $label (qw(hardlink group-writable foreign-owned)) {
         my $name = "lock-alias-$label";
         my $dir = "$base/$name/purge-state";
         make_path($dir);
@@ -5539,8 +5552,11 @@ subtest 'a lock file with a hardlink alias or foreign access is refused' => sub 
         if ($label eq 'hardlink') {
             link "$dir/.lock", "$base/$name/alias.lock"
                 or die "cannot hardlink the lock: $!";
-        } else {
+        } elsif ($label eq 'group-writable') {
             chmod 0660, "$dir/.lock" or die $!;
+        } else {
+            die 'requires nobody' unless @nobody;
+            chown $nobody[2], $nobody[3], "$dir/.lock" or die $!;
         }
 
         my $s = start_server($name, workers => 1, strict => 1,
