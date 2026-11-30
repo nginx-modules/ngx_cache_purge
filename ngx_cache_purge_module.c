@@ -460,18 +460,29 @@ ngx_http_cache_purge_shutdown_watchdog(void *arg)
 
 /*
  * Requires fork_mutex held.  Publishes the newest cycle for both a running
- * thread and a new one, then creates the watchdog when none exists: the
- * fork-handler registration happens once, signals are blocked around the
- * creation, and a successful pthread_create is accounted as started before
- * the mask restore is attempted.  A restore failure therefore leaves a
- * real thread behind and returns NGX_ABORT; the caller must finish it via
- * the unified stop, which is the only join path and never holds the mutex.
+ * thread and a new one, then creates the watchdog when none exists.  Pure
+ * configuration checks (-t/-T) return before anything observable: no
+ * atfork registration, no signal-mask change, no thread.  Signals are
+ * blocked around the creation, and the mask rules below are absolute:
+ * every exit after a successful block either restores the caller's old
+ * mask first or stops the process explicitly, because a single-process
+ * nginx whose mask stayed blocked could never receive TERM or HUP again.
  */
 static ngx_int_t
 ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
 {
     int       rc, restore_rc;
     sigset_t  set, oldset;
+
+    /* Configuration checks never touch the watchdog lifecycle. */
+    if (ngx_test_config) {
+        return NGX_OK;
+    }
+#if (nginx_version >= 1009002)
+    if (ngx_dump_config) {
+        return NGX_OK;
+    }
+#endif
 
     /* The newest cycle wins, also for an already running thread. */
     ngx_cache_purge_shutdown_cycle = cycle;
@@ -498,12 +509,12 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
     /*
      * The master uses sigsuspend() and must receive every process signal
      * on its own thread.  Block signals before creation so the watchdog
-     * inherits the mask from its first instruction, then restore the
-     * master's mask.
+     * inherits the mask from its first instruction.
      */
     sigfillset(&set);
     rc = pthread_sigmask(SIG_BLOCK, &set, &oldset);
     if (rc != 0) {
+        /* The mask is unchanged; degrade normally. */
         ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
                       "ngx_cache_purge: cannot block watchdog signals");
         return NGX_ERROR;
@@ -514,8 +525,7 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
     if (rc == 0) {
         /*
          * The thread exists from this point: account it before anything
-         * fallible so the unified stop is always able to join it, and so a
-         * restore failure below can hand it to the caller as NGX_ABORT.
+         * fallible so the unified stop is always able to join it.
          */
         ngx_cache_purge_shutdown_started = 1;
     }
@@ -524,11 +534,29 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
     if (restore_rc != 0) {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, restore_rc,
                       "ngx_cache_purge: cannot restore master signals");
-        if (rc == 0) {
-            ngx_cache_purge_shutdown_stop = 1;
-            return NGX_ABORT;
+        /*
+         * The caller's mask is now permanently altered, which in a
+         * single-process nginx disables every termination and reload
+         * signal: there is no master sigsuspend to bypass a blocked
+         * mask, so the process would stay alive but unresponsive.
+         * One bounded retry is allowed; if the mask still cannot be
+         * restored this is unrecoverable process-control state, not a
+         * persistence problem, and the only safe path is an explicit
+         * process exit that does not depend on delivering the signals
+         * that are now blocked.
+         */
+        restore_rc = pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+        if (restore_rc != 0) {
+            ngx_log_error(NGX_LOG_EMERG, cycle->log, restore_rc,
+                          "ngx_cache_purge: cannot restore the master "
+                          "signal mask after a bounded retry; the process "
+                          "can no longer receive termination or reload "
+                          "signals and exits now");
+            exit(2);
         }
-        return NGX_ERROR;
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "ngx_cache_purge: restored the master signal mask on "
+                      "a bounded retry after the first restore failed");
     }
 
     if (rc != 0) {
@@ -541,27 +569,6 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
 }
 
 
-/*
- * Convert an internal start result for callers.  NGX_ABORT means a thread
- * was created but could not be armed (the mask restore failed); the
- * unified stop joins it after releasing fork_mutex and the start reports
- * NGX_ERROR.  Every join goes through that path and none while holding the
- * mutex, so a restore failure can never wedge the master the way a
- * mutex-held join of a mutex-waiting thread would.
- */
-static ngx_int_t
-ngx_http_cache_purge_shutdown_watchdog_finish_start(ngx_cycle_t *cycle,
-    ngx_int_t rc)
-{
-    if (rc != NGX_ABORT) {
-        return rc;
-    }
-
-    ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
-    return NGX_ERROR;
-}
-
-
 static ngx_int_t
 ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
 {
@@ -571,7 +578,7 @@ ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
     rc = ngx_http_cache_purge_shutdown_watchdog_start_locked(cycle);
     (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 
-    return ngx_http_cache_purge_shutdown_watchdog_finish_start(cycle, rc);
+    return rc;
 }
 
 
@@ -596,7 +603,7 @@ ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(ngx_cycle_t *cycle,
          : NGX_OK;
     (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
 
-    return ngx_http_cache_purge_shutdown_watchdog_finish_start(cycle, rc);
+    return rc;
 }
 
 

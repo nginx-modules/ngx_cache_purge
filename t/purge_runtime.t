@@ -411,6 +411,33 @@ sub running_marker_path {
     return "$s->{root}/purge-state/" . namespace_token($name) . '.running';
 }
 
+# Decode the committed snapshot's exact-rule set straight from its bytes,
+# so a test can prove which generation state an early snapshot carried
+# while the master is still alive.  Returns (serial, [[key, generation]]).
+sub snapshot_exact_rules {
+    my ($file) = @_;
+    open my $fh, '<', $file or return (undef, []);
+    binmode $fh;
+    local $/;
+    my $b = <$fh>;
+    close $fh;
+    return (undef, []) unless defined $b && length $b >= 64;
+    my ($magic, $ver, $nslen, $count) = unpack('NNNN', substr($b, 0, 16));
+    return (undef, []) unless $magic == 0x4e435047 && $ver == 2;
+    my $serial = unpack('Q>', substr($b, 48, 8));
+    my @rules;
+    my $pos = 64 + $nslen;
+    for (1 .. $count) {
+        last if $pos + 11 > length $b;
+        my ($kind, $klen) = unpack('Cn', substr($b, $pos, 3));
+        my $gen = unpack('Q>', substr($b, $pos + 3, 8));
+        my $key = substr($b, $pos + 11, $klen);
+        $pos += 11 + $klen;
+        push @rules, [$key, $gen] if $kind == 0;
+    }
+    return ($serial, \@rules);
+}
+
 # The control-directory restore lease names itself with the SHA-1 hex of
 # the state path; its big-endian status word is 1 (RUNNING) or 2 (CLEAN).
 sub lease_status {
@@ -7208,12 +7235,324 @@ C
         or die "cannot build persist-pause interposer: $?\n";
 }
 
+
+# Pthread probe preload: counts pthread_create and pthread_atfork into
+# PROBE_STATS, and fails the post-create SIG_SETMASK with EINVAL when
+# PROBE_SIGMASK_FAIL=always|once or while the PROBE_SIGMASK_FAIL_ARM file
+# exists.  Used to prove -t/-T purity and the signal-mask rollback rules.
+my $probe_preload = "$base/pthread-probe.so";
+{
+    my $source = "$base/pthread-probe.c";
+    write_file($source, <<'C');
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int (*real_sigmask)(int, const sigset_t *, sigset_t *);
+static int (*real_create)(pthread_t *, const pthread_attr_t *,
+                          void *(*)(void *), void *);
+static int (*real_atfork)(void (*)(void), void (*)(void), void (*)(void));
+static int once_done;
+static int restore_failing(void)
+{
+    const char *m = getenv("PROBE_SIGMASK_FAIL");
+    const char *arm = getenv("PROBE_SIGMASK_FAIL_ARM");
+    if (m && strcmp(m, "always") == 0) { return 1; }
+    if (m && strcmp(m, "once") == 0 && !once_done) { once_done = 1; return 1; }
+    if (arm && *arm && access(arm, F_OK) == 0) { return 1; }
+    return 0;
+}
+static void note(const char *what)
+{
+    const char *stats = getenv("PROBE_STATS");
+    FILE *f;
+    if (!stats || !*stats) { return; }
+    f = fopen(stats, "a");
+    if (!f) { return; }
+    fprintf(f, "%s\n", what);
+    fclose(f);
+}
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)
+{
+    if (!real_sigmask) { real_sigmask = dlsym(RTLD_NEXT, "pthread_sigmask"); }
+    if (how == SIG_SETMASK && restore_failing()) { return EINVAL; }
+    return real_sigmask(how, set, oldset);
+}
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start_routine) (void *), void *arg)
+{
+    if (!real_create) { real_create = dlsym(RTLD_NEXT, "pthread_create"); }
+    note("create");
+    return real_create(thread, attr, start_routine, arg);
+}
+int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void))
+{
+    if (!real_atfork) { real_atfork = dlsym(RTLD_NEXT, "pthread_atfork"); }
+    note("atfork");
+    return real_atfork(prepare, parent, child);
+}
+C
+    my $asan = '';
+    if ($ENV{TEST_NGINX_SANITIZE}) {
+        my $candidate = `gcc -print-file-name=libasan.so 2>/dev/null`;
+        chomp $candidate;
+        $asan = $candidate if $candidate && $candidate ne 'libasan.so';
+    }
+    my @preload = $asan ? ("-Wl,--no-as-needed", $asan) : ();
+    system('cc', '-shared', '-fPIC', '-O1', '-g', @preload, $source,
+           '-o', $probe_preload, '-ldl', '-lpthread') == 0
+        or die "cannot build pthread-probe interposer: $?\n";
+}
+
+# A tiny persistent namespace config for checks that must not start nginx.
+sub probe_config {
+    my ($root, $single) = @_;
+    make_path("$root/state", "$root/cache");
+    chmod 0700, "$root/state" or die "cannot restrict the state directory: $!";
+    my $socket = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
+                                     Listen => 1) or die $!;
+    my $port = $socket->sockport;
+    close $socket;
+    write_file("$root/probe.txt", 'ok');
+    my $single_directive = $single ? "master_process off;\n" : '';
+    # The namespace stays persistent only when the workers drop privileges;
+    # a same-UID run demotes before the watchdog decision and the probe
+    # would inject nothing.
+    my @pw = getpwnam('nobody');
+    die 'nobody account required' unless @pw;
+    my $group = (getgrgid($pw[3]))[0] || 'nogroup';
+    my $conf = <<EOF;
+daemon off;
+$single_directive
+user nobody $group;
+pid $root/nginx.pid;
+error_log $root/error.log notice;
+events { worker_connections 64; }
+http {
+    # the strict/sanitizer harness builds default access.log to a
+    # prefix-relative path that does not exist; never open it
+    access_log off;
+    proxy_cache_path $root/cache levels=1:2 keys_zone=a:1m inactive=1h;
+    cache_purge_namespace objects 1m $root/state;
+    cache_purge_key objects \$uri;
+    server {
+        listen 127.0.0.1:$port;
+        root $root;
+        location / { }
+    }
+}
+EOF
+    write_file("$root/nginx.conf", $conf);
+    return $port;
+}
+
+# Run nginx under the probe preload; returns the exit status.
+# The probe preload must stay behind the ASan runtime under the sanitizer
+# harness, or the instrumented nginx binary aborts at startup.
+sub probe_preload_value {
+    my $asan = '';
+    if ($ENV{TEST_NGINX_SANITIZE}) {
+        my $candidate = `gcc -print-file-name=libasan.so 2>/dev/null`;
+        chomp $candidate;
+        $asan = $candidate if $candidate && $candidate ne 'libasan.so';
+    }
+    return join(':', grep { length } $asan, $probe_preload);
+}
+
+sub probe_run {
+    my ($root, @args) = @_;
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        open STDOUT, '>', "$root/probe.out" or POSIX::_exit(127);
+        open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
+        exec $nginx, '-p', "$root/", '-c', "$root/nginx.conf", @args
+            or POSIX::_exit(127);
+    }
+    return ($pid, "$root/probe.out");
+}
+
+subtest 'configuration checks never create the watchdog lifecycle' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $root = "$base/config-check-purity";
+    probe_config($root, 0);
+
+    for my $check (['t', '-t'], ['T', '-T']) {
+        my ($tag, $flag) = @$check;
+        my $stats = "$root/$tag.stats";
+        unlink $stats;
+        local $ENV{LD_PRELOAD} = probe_preload_value();
+        local $ENV{PROBE_STATS} = $stats;
+        local $ENV{PROBE_SIGMASK_FAIL} = 'always';
+        my ($pid, $out) = probe_run($root, $flag);
+        is(waitpid($pid, 0), $pid, "nginx $flag ran");
+        is($? >> 8, 0, "nginx $flag exits zero");
+        my $counts = -f $stats ? read_file($stats) : '';
+        is(() = $counts =~ /^create$/mg, 0, "no pthread_create during $flag");
+        is(() = $counts =~ /^atfork$/mg, 0, "no pthread_atfork during $flag");
+        unlike(read_file($out), qr/cannot block watchdog signals/,
+               "no signal-mask change attempted during $flag");
+    }
+};
+
+# Start nginx under the probe with a mask-failure mode and return the
+# running server handle plus the probe stats path.
+sub mask_probe_server {
+    my (%opt) = @_;
+    my $name = $opt{name};
+    my $root = "$base/$name";
+    my $port = probe_config($root, $opt{single});
+    my $stats = "$root/stats";
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        setsid() >= 0 or POSIX::_exit(127);
+        open STDOUT, '>', "$root/process.log" or POSIX::_exit(127);
+        open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
+        $ENV{LD_PRELOAD} = probe_preload_value();
+        $ENV{PROBE_STATS} = $stats;
+        $ENV{PROBE_SIGMASK_FAIL} = $opt{fail};
+        $ENV{PROBE_SIGMASK_FAIL_ARM} = "$root/mask-arm" if $opt{armed};
+        delete $ENV{PROBE_SIGMASK_FAIL} unless $opt{fail};
+        exec $nginx, '-g', '', '-p', "$root/", '-c', "$root/nginx.conf"
+            or POSIX::_exit(127);
+    }
+    return { name => $name, root => $root, port => $port, pid => $pid,
+             stats => $stats, single => $opt{single} };
+}
+
+subtest 'an unrecoverable signal mask fails startup explicitly, never stays blocked' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    # master_process off: without the fix this process would start, demote,
+    # keep serving, and ignore TERM/HUP forever (review R2 P1).
+    my $s = mask_probe_server(name => 'mask-fatal-single', single => 1,
+                              fail => 'always');
+    my $rc;
+    my $exited = eval {
+        await(sub { my $done = waitpid($s->{pid}, WNOHANG) == $s->{pid};
+                    $rc = $? if $done; return $done; },
+              'the fatally-masked single process did not exit promptly', 15);
+        1;
+    };
+    ok($exited, 'master_process off exits promptly instead of serving blocked')
+        or diag($@);
+    is($rc >> 8, 2, 'the explicit fatal exit status is 2');
+    like(read_file("$s->{root}/error.log"),
+         qr/can no longer receive termination or reload signals and exits now/,
+         'the fatal reason is loud');
+    unlike(read_file("$s->{root}/error.log"),
+           qr/every namespace is degraded to non-persistent for this run/,
+           'unrecoverable process-control state is not downgraded to service');
+    kill 'KILL', -$s->{pid};
+    waitpid($s->{pid}, 0);
+    delete $s->{pid};
+};
+
+subtest 'a transient mask failure keeps the watchdog and restores control' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $s = mask_probe_server(name => 'mask-transient-single', single => 1,
+                              fail => 'once');
+    my $alive = eval {
+        await(sub {
+                  my $r = request({ port => $s->{port} }, '/probe.txt');
+                  $r->{status} == 200;
+              }, 'the transiently-demasked process never served', 10);
+        1;
+    };
+    ok($alive, 'the single process keeps serving after the retry restored the mask')
+        or do { kill 'KILL', -$s->{pid}; waitpid($s->{pid}, 0); die $@ };
+    like(read_file("$s->{root}/error.log"), qr/bounded retry/,
+         'the bounded retry is loud');
+    my $counts = -f $s->{stats} ? read_file($s->{stats}) : '';
+    is(() = $counts =~ /^create$/mg, 1, 'exactly one watchdog thread exists');
+
+    # The mask is observably restored: TERM shuts the process down cleanly.
+    ok(kill('TERM', $s->{pid}), 'SIGTERM reaches the recovered process');
+    my $rc;
+    my $exited = eval {
+        await(sub { my $done = waitpid($s->{pid}, WNOHANG) == $s->{pid};
+                    $rc = $? if $done; return $done; },
+              'the recovered process ignored SIGTERM', 15);
+        1;
+    };
+    ok($exited, 'SIGTERM shuts the recovered process down') or diag($@);
+    is($rc, 0, 'the shutdown is clean');
+    delete $s->{pid};
+};
+
+subtest 'an unrecoverable signal mask fails a normal master startup explicitly' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    my $s = mask_probe_server(name => 'mask-fatal-master', single => 0,
+                              fail => 'always');
+    my $rc;
+    my $exited = eval {
+        await(sub { my $done = waitpid($s->{pid}, WNOHANG) == $s->{pid};
+                    $rc = $? if $done; return $done; },
+              'the fatally-masked master did not exit promptly', 15);
+        1;
+    };
+    ok($exited, 'the master exits promptly') or diag($@);
+    is($rc >> 8, 2, 'the explicit fatal exit status is 2');
+    like(read_file("$s->{root}/error.log"),
+         qr/can no longer receive termination or reload signals and exits now/,
+         'the fatal reason is loud');
+    kill 'KILL', -$s->{pid};
+    waitpid($s->{pid}, 0);
+    delete $s->{pid};
+};
+
+subtest 'an unrecoverable mask at the atfork restart exits the old master explicitly' => sub {
+    plan skip_all => 'requires root' unless $> == 0;
+
+    # The failure arms only after boot, so the restart during the reload
+    # fork hits it in the parent's watchdog restart.
+    my $s = mask_probe_server(name => 'mask-fatal-atfork', single => 0,
+                              armed => 1);
+    my $up = eval {
+        await(sub {
+                  my $r = request({ port => $s->{port} }, '/probe.txt');
+                  $r->{status} == 200;
+              }, 'the unarmed server never served', 10);
+        1;
+    };
+    die $@ unless $up;
+
+    my $old = $s->{pid};
+    write_file("$s->{root}/mask-arm", '');
+    kill 'HUP', $old;
+    my $rc;
+    my $exited = eval {
+        await(sub { my $done = waitpid($old, WNOHANG) == $old;
+                    $rc = $? if $done; return $done; },
+              'the old master survived the fatally-masked restart', 15);
+        1;
+    };
+    ok($exited, 'the old master exits promptly at the restart failure') or diag($@);
+    is($rc >> 8, 2, 'the explicit fatal exit status is 2');
+    like(read_file("$s->{root}/error.log"),
+         qr/can no longer receive termination or reload signals and exits now/,
+         'the fatal reason is loud');
+    kill 'KILL', -$old;
+    waitpid($old, 0);
+    delete $s->{pid};
+};
+
 # Drive one real worker through the named mutation pause, kill it with
 # SIGKILL while the commit evidence is unfinished, and prove that no
-# snapshot may publish clean afterwards: every early attempt refuses, the
-# bounded budget is spent honestly, the final snapshot refuses too, the
-# dirty marker stays, and the next boot rotates instead of reviving
-# anything.
+# snapshot may publish clean afterwards: the early attempts refuse and the
+# dirty marker stays, so the next boot rotates instead of reviving
+# anything.  Runtime stops there (the group is force-killed); the final
+# snapshot's refusal and the poison latch are proven by the native
+# generation fixture, not here.
 sub expect_interrupted_mutation {
     my (%opt) = @_;
     my $s = $opt{server};
@@ -7686,29 +8025,58 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
     # A daemon-off master always owns the watchdog.  Reloading replaces the
     # cycle the serving thread must inspect: the reload-time init_module
     # publishes that newest cycle under the same mutex the thread reads it
-    # with, so the early snapshot after the reload commits the reloaded
-    # cycle's content, not a racy or stale one.
+    # with.  The proof stops a worker so the master cannot reach its final
+    # snapshot: while the master is still alive and the running marker is
+    # already gone, the only possible commit is the early watchdog snapshot
+    # on the newest cycle, and its bytes must carry the post-reload purge.
     my $s = start_server('reload-watchdog-cycle', workers => 1, strict => 1,
                          throttle => '60s');
     warm($s);
     my $marker = running_marker_path($s);
+    my $state = generation_state_path($s);
 
     reload_server($s, 1);
     is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
        'the reloaded master keeps serving');
 
-    # A mutation accepted after the reload must reach the snapshot the
-    # reloaded watchdog thread commits.
+    # Distinguishable new-cycle state: a mutation accepted only after the
+    # reload, invisible to any stale cycle.
     is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS');
     is(request($s, '/cache/item')->{headers}{'x-cache'}, 'HIT',
        'the sibling is cached after the reload');
     is(request($s, '/cache/item', 'PURGE')->{status}, 200,
        'the post-reload invalidation is accepted');
 
+    # A second reload must not stack another watchdog on the new master.
+    reload_server($s, 1);
+    my @tasks = glob("/proc/$s->{pid}/task/*");
+    is(scalar @tasks, 2,
+       'the reloaded master runs exactly one watchdog thread plus its main thread');
+
+    # Freeze the worker so the master must wait: whatever removes the
+    # marker now cannot be the final exit snapshot.
+    my ($worker) = live_workers($s);
+    ok($worker, 'the reloaded server has a worker to pause');
+    kill 'STOP', $worker or die "cannot pause worker $worker: $!";
+    $s->{stopped} = [$worker];
+
     ok(kill('QUIT', $s->{pid}), 'SIGQUIT reaches the reloaded master');
-    await(sub { !-e $marker },
-          'the reloaded watchdog did not persist early', 10);
-    is(waitpid($s->{pid}, 0), $s->{pid}, 'the reloaded master exits');
+    await(sub { !-e $marker && kill(0, $s->{pid}) },
+          'the early snapshot did not drop the marker while the master lives',
+          10);
+    ok(kill(0, $s->{pid}), 'the master is still alive: this is the early snapshot');
+    ok(!-e $marker, 'the running marker is already gone');
+
+    my ($serial, $rules) = snapshot_exact_rules($state);
+    ok(defined $serial, 'the early snapshot bytes are readable while the master lives');
+    my ($item) = grep { $_->[0] eq '/cache/item' } @$rules;
+    ok(defined $item, 'the early snapshot carries the post-reload purge rule')
+        or diag('exact rules: ' . join(', ', map { $_->[0] } @$rules));
+    is($item->[1], $serial, 'the purge rule was published at the snapshot serial');
+
+    kill 'CONT', $worker;
+    $s->{stopped} = [];
+    is(waitpid($s->{pid}, 0), $s->{pid}, 'the reloaded master exits after the worker');
     delete $s->{pid};
     stop_origin($s);
 
@@ -7720,10 +8088,9 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
        'the pre-reload state restores with it');
     stop_server($again);
 
-    # Regression pin: init_module must reach the lifecycle state only
-    # through the locked decision helper, never through a lock-free cycle
-    # write of its own.  (The daemon-on live-thread branch of the same
-    # helper is exercised natively by the watchdog_real fixture.)
+    # Supplementary pins (the runtime evidence above stands on its own):
+    # init_module reaches the lifecycle state only through the locked
+    # decision helper, never through a lock-free cycle write of its own.
     my $module = read_file(dirname(abs_path(__FILE__))
                            . '/../ngx_cache_purge_module.c');
     $module =~ /ngx_http_cache_purge_init_module\(ngx_cycle_t \*cycle\)\n\{(.*?)\n\}/s

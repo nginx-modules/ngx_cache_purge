@@ -188,7 +188,6 @@ subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under
                . "\n" . $watchdog_thread . "\n"
                . join("\n", map { function($_, $module) }
                       qw(shutdown_watchdog_start_locked
-                         shutdown_watchdog_finish_start
                          shutdown_watchdog_start
                          shutdown_watchdog_start_for_cycle
                          shutdown_watchdog_stop))
@@ -198,7 +197,8 @@ subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under
         # The fixture's no-op ngx_log_error discards the only use of the
         # stop helper's cycle parameter.
         '-Wno-error=unused-parameter',
-        '-Wl,--wrap=pthread_sigmask', '-lpthread');
+        '-Wl,--wrap=pthread_sigmask', '-Wl,--wrap=pthread_create',
+        '-Wl,--wrap=pthread_atfork', '-lpthread');
     # The hard timeout proves the restore-failure paths cannot hang: on the
     # reviewed tip the mutex-held join deadlocked the master here.
     run('timeout', '20', "$tmp/watchdog-real");
