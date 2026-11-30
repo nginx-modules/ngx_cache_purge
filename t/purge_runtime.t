@@ -8053,7 +8053,12 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
     # on the newest cycle, and its bytes must carry the post-reload purge.
     # The probe records which cycle identity the watchdog published and
     # which one the early snapshot actually used: shared generation state
-    # cannot serve as cycle identity, the pointers can.
+    # cannot serve as cycle identity, and one reload is the scope here --
+    # the new cycle is allocated while the old one is still alive, so the
+    # two published pointers are necessarily distinct, whereas a later
+    # generation may legitimately reuse the first cycle's address.  The
+    # consecutive-reload no-duplicate-thread property is covered by its
+    # own scenario below.
     my $probe_dir = "$base/reload-watchdog-cycle/probe";
     make_path($probe_dir);
     local $ENV{NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR} = $probe_dir;
@@ -8076,12 +8081,6 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
     is(request($s, '/cache/item', 'PURGE')->{status}, 200,
        'the post-reload invalidation is accepted');
 
-    # A second reload must not stack another watchdog on the new master.
-    reload_server($s, 1);
-    my @tasks = glob("/proc/$s->{pid}/task/*");
-    is(scalar @tasks, 2,
-       'the reloaded master runs exactly one watchdog thread plus its main thread');
-
     # Freeze the worker so the master must wait: whatever removes the
     # marker now cannot be the final exit snapshot.
     my ($worker) = live_workers($s);
@@ -8103,23 +8102,24 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
         or diag('exact rules: ' . join(', ', map { $_->[0] } @$rules));
     is($item->[1], $serial, 'the purge rule was published at the snapshot serial');
 
-    # Cycle identity: the reload published a distinct new cycle and the
-    # early snapshot used that newest identity, not the stale pre-reload
-    # one.  (The old master may republish its own cycle at the atfork
-    # restart while it drains, so the assertions are membership-based.)
+    # Cycle identity: exactly two generations were published (the new
+    # cycle was allocated while the old one still lived, so their
+    # addresses cannot collide), and the successful early snapshot used
+    # the newest published identity -- not the stale pre-reload one and
+    # not any unpublished value.  A middle-old generation cannot satisfy
+    # the newest-token equality, and a correct later address reuse cannot
+    # false-fail it: the assertion never looks past the latest
+    # generation.  (Publish lines repeat on every start/restart hand-off,
+    # so compare the deduplicated identities in order.)
     my @published = split /\n/, read_file("$probe_dir/published.log");
     my @used = split /\n/, read_file("$probe_dir/used.log");
-    # Each generation publishes on every start/restart hand-off, so
-    # compare the distinct identities in order, not the raw lines.
     my %seen;
     my @distinct = grep { !$seen{$_}++ } @published;
-    cmp_ok(scalar @distinct, '>=', 2,
-           'the watchdog cycle was published at boot and again for the reload');
-    isnt($distinct[1], $distinct[0],
-         'the reload published a distinct cycle identity');
+    cmp_ok(scalar @distinct, '==', 2,
+           'exactly two cycle identities were published (boot and reload)');
     ok(scalar @used, 'the early snapshot recorded the cycle it used');
-    ok((grep { $_ eq $used[-1] } @distinct),
-       'the early snapshot used a published cycle identity');
+    is($used[-1], $published[-1],
+       'the early snapshot used the newest published cycle identity');
     isnt($used[-1], $distinct[0],
          'the early snapshot did not use the stale pre-reload cycle');
 
@@ -8149,6 +8149,64 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
        'init_module no longer publishes the watchdog cycle without the mutex');
     ok(index($body, 'ngx_http_cache_purge_shutdown_watchdog_start_for_cycle') >= 0,
        'init_module delegates the decision to the locked helper');
+};
+
+# The no-duplicate-watchdog property across generations needs no cycle
+# identity at all: thread count after consecutive reloads is the
+# observable, and it stays in its own scenario so the identity evidence
+# above never depends on address-reuse-prone third generations.
+subtest 'consecutive reloads keep exactly one watchdog thread on the serving master' => sub {
+    my $s = start_server('reload-watchdog-count', workers => 1, strict => 1,
+                         throttle => '60s');
+    warm($s);
+
+    reload_server($s, 1);
+    reload_server($s, 1);
+    my @tasks = glob("/proc/$s->{pid}/task/*");
+    is(scalar @tasks, 2,
+       'after consecutive reloads the master still runs exactly one watchdog thread');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT',
+       'the twice-reloaded master keeps serving');
+    stop_server($s);
+};
+
+# Direct discrimination evidence for the cycle-identity assertions: the
+# predicate from the previous round false-fails a correct A/B/A run
+# (address reuse across the third generation) and false-passes a
+# middle-old cycle, while the current predicate accepts the reuse and
+# rejects both stale-generation directions.
+subtest 'cycle identity assertions discriminate address reuse and stale generations' => sub {
+    my $old_predicate = sub {
+        my ($published, $used) = @_;
+        my %seen;
+        my @distinct = grep { !$seen{$_}++ } @$published;
+        return @$used > 0
+               && (grep { $_ eq $used->[-1] } @distinct) > 0
+               && $used->[-1] ne $distinct[0];
+    };
+    # The current design asserts identity over a single reload: the used
+    # token must equal the newest published token.  Comparing against the
+    # newest publication (not against the first address, and not over a
+    # chain of generations) cannot false-fail a correct run whose newest
+    # generation legitimately reused an older address, and a stale token
+    # from any older generation still differs from the newest one.
+    my $new_predicate = sub {
+        my ($published, $used) = @_;
+        return @$used > 0 && $used->[-1] eq $published->[-1];
+    };
+
+    ok($new_predicate->([qw(A A B B A A)], [qw(A)]),
+       'a correct run whose newest generation reused an address (A/B/A) is accepted');
+    ok(!$old_predicate->([qw(A A B B A A)], [qw(A)]),
+       'the previous predicate false-failed exactly that correct reuse');
+    ok(!$new_predicate->([qw(A A B B C C)], [qw(B)]),
+       'using the middle-old generation cannot pass the newest-token assertion');
+    ok($old_predicate->([qw(A A B B C C)], [qw(B)]),
+       'the previous predicate let the middle-old generation pass');
+    ok(!$new_predicate->([qw(A A B B)], [qw(A)]),
+       'using the first generation cannot pass the newest-token assertion');
+    ok($new_predicate->([qw(A A B B)], [qw(B)]),
+       'the correct newest-generation use still passes');
 };
 
 done_testing();
