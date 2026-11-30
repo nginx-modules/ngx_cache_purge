@@ -175,14 +175,21 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
 subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under the mutex' => sub {
     my $module = read_file("$root/ngx_cache_purge_module.c");
     my ($watchdog_types) = $module
-        =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?\nstatic void ngx_http_cache_purge_shutdown_watchdog_stop\(ngx_cycle_t \*cycle\);\n)/s
+        =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS\s+\d+\n)/s
         or die 'missing watchdog lifecycle state';
+    my ($watchdog_protos) = $module
+        =~ /(static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start\(\n    ngx_cycle_t \*cycle\);\nstatic ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start_for_cycle\(\n    ngx_cycle_t \*cycle, ngx_flag_t daemon\);\nstatic void ngx_http_cache_purge_shutdown_watchdog_stop\(ngx_cycle_t \*cycle\);\n)/
+        or die 'missing watchdog prototypes';
     my ($watchdog_thread) = $module
         =~ /(static void \*\nngx_http_cache_purge_shutdown_watchdog\(void \*arg\)\n\{.*?\n\}\n)/s
         or die 'missing watchdog thread function';
     write_file("$tmp/watchdog-real.c",
                fixture('watchdog_real_shim')
-               . $watchdog_types . "\n"
+               . $watchdog_types . "\n"               . "#if !(NGX_WIN32)\n"
+               . "static void ngx_http_cache_purge_watchdog_probe(const char *which, const void *ptr);\n"
+               . "#endif\n"
+               . $watchdog_protos . "\n"
+
                . join("\n", map { function($_, $module) }
                       qw(atfork_prepare atfork_parent atfork_child))
                . "\n" . $watchdog_thread . "\n"

@@ -1398,22 +1398,37 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
             break;
         }
         ngx_http_cache_purge_generation_view(namespaces[i], &view);
-        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE
-            && !view.mutation_in_progress && !view.poisoned
-            && view.committed_serial == view.serial)
-        {
-            /* Healthy and fully committed: the historic compact shape.
-             * The evidence counters appear as soon as they carry
-             * information -- a mutation in flight, an observed
-             * interruption, or a degraded run. */
-            p = ngx_snprintf(p, last - p,
-                             "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
-                             "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
-                             "\"full\":%uL,\"rules\":%s}",
-                             (u_char *) (i ? "," : ""), &namespaces[i]->name,
-                             (size_t) 10, view.epoch, view.baseline, view.serial,
-                             view.full,
-                             (u_char *) (view.rules ? "true" : "false"));
+        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+            /* Active namespaces never fake a degraded state: loud mutation
+             * evidence changes which fields appear, never the mode.  Only
+             * a fully committed run keeps the historic compact shape. */
+            if (!view.mutation_in_progress && !view.poisoned
+                && view.committed_serial == view.serial)
+            {
+                p = ngx_snprintf(p, last - p,
+                                 "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                                 "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                                 "\"full\":%uL,\"rules\":%s}",
+                                 (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                                 (size_t) 10, view.epoch, view.baseline, view.serial,
+                                 view.full,
+                                 (u_char *) (view.rules ? "true" : "false"));
+            } else {
+                p = ngx_snprintf(p, last - p,
+                                 "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                                 "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                                 "\"full\":%uL,\"rules\":%s,"
+                                 "\"committed_serial\":\"%016xL\","
+                                 "\"mutation_in_progress\":%s,\"poisoned\":%s}",
+                                 (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                                 (size_t) 10, view.epoch, view.baseline, view.serial,
+                                 view.full,
+                                 (u_char *) (view.rules ? "true" : "false"),
+                                 view.committed_serial,
+                                 (u_char *) (view.mutation_in_progress
+                                             ? "true" : "false"),
+                                 (u_char *) (view.poisoned ? "true" : "false"));
+            }
         } else {
             static const ngx_str_t  degraded_reasons[] = {
                 ngx_string("none"),

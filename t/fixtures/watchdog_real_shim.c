@@ -29,6 +29,7 @@ typedef struct ngx_cycle_s {
 
 #define NGX_OK 0
 #define NGX_ERROR -1
+#define NGX_MAX_PATH 4096
 #define NGX_LOG_ALERT 0
 #define NGX_LOG_WARN 0
 #define NGX_LOG_EMERG 0
@@ -74,6 +75,16 @@ int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     void *(*start_routine) (void *), void *arg);
 int __real_pthread_atfork(void (*prepare)(void), void (*parent)(void),
     void (*child)(void));
+
+/* The extracted start_locked records cycle identity through this test
+ * seam; the lifecycle fixture has no probe directory, so it stays a
+ * no-op here (the real recording is exercised by the runtime suite). */
+static void
+ngx_http_cache_purge_watchdog_probe(const char *which, const void *ptr)
+{
+    (void) which;
+    (void) ptr;
+}
 
 int
 __wrap_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)

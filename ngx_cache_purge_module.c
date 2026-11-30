@@ -274,10 +274,13 @@ static pthread_t        ngx_cache_purge_shutdown_thread;
  *     the mutex in its loop and cannot observe the stop request, let alone
  *     exit, while the caller holds it.  A join under the mutex is the one
  *     operation that must never happen (it self-deadlocks).
- *   - start resets stop/done under the mutex before creating; a thread
- *     that was created but could not be armed (a failed mask restore) is
- *     accounted as started and returned as NGX_ABORT, and the caller
- *     finishes it through the same unified stop.
+ *   - start resets stop/done under the mutex before creating; a
+ *     successful pthread_create is accounted as started immediately.  The
+ *     signal mask the block saved is always restored before returning --
+ *     once through a bounded retry when the first restore fails -- and a
+ *     restore that keeps failing is unrecoverable process-control state:
+ *     the process exits explicitly instead of staying alive with
+ *     termination signals blocked.
  */
 static ngx_cycle_t     *ngx_cache_purge_shutdown_cycle;
 static ngx_flag_t       ngx_cache_purge_shutdown_stop;
@@ -295,6 +298,72 @@ static pthread_mutex_t  ngx_cache_purge_fork_mutex = PTHREAD_MUTEX_INITIALIZER;
  * final exit_master snapshot act as the single backstop.
  */
 #define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS  50
+
+
+/*
+ * Test-only observability for the watchdog cycle identity.  When the
+ * environment names a directory through NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR
+ * (read once per process; only masters ever run this code, so the worker
+ * environment scrub never hides it), every publication of the newest
+ * cycle and every cycle the early snapshot actually uses is appended to
+ * <dir>/published.log and <dir>/used.log.  It never changes what the
+ * watchdog does -- pure recording -- and it is never set in a supported
+ * deployment.
+ */
+#if !(NGX_WIN32)
+static ngx_uint_t  ngx_http_cache_purge_watchdog_probe_state;
+static u_char      ngx_http_cache_purge_watchdog_probe_dir[NGX_MAX_PATH + 1];
+
+static void
+ngx_http_cache_purge_watchdog_probe(const char *which, const void *ptr)
+{
+    u_char     path[NGX_MAX_PATH + 32];
+    u_char    *p, *value;
+    ngx_fd_t   fd;
+    size_t     len;
+
+    if (ngx_http_cache_purge_watchdog_probe_state == 0) {
+        ngx_http_cache_purge_watchdog_probe_state = 2;
+        value = (u_char *) getenv("NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR");
+        if (value != NULL && value[0] != 0 && ngx_strlen(value) <= NGX_MAX_PATH) {
+            ngx_memcpy(ngx_http_cache_purge_watchdog_probe_dir, value,
+                       ngx_strlen(value) + 1);
+            ngx_http_cache_purge_watchdog_probe_state = 1;
+        }
+    }
+
+    if (ngx_http_cache_purge_watchdog_probe_state != 1) {
+        return;
+    }
+
+    len = ngx_strlen(ngx_http_cache_purge_watchdog_probe_dir);
+    if (len + 1 + ngx_strlen(which) + 5 > sizeof(path)) {
+        return;
+    }
+
+    p = ngx_cpymem(path, ngx_http_cache_purge_watchdog_probe_dir, len);
+    *p++ = '/';
+    p = ngx_cpymem(p, (const u_char *) which, ngx_strlen(which));
+    ngx_memcpy(p, ".log", 5);
+
+    fd = open((const char *) path,
+              O_WRONLY|O_APPEND|O_CREAT|NGX_CACHE_PURGE_OPEN_CLOEXEC,
+              0600);
+    if (fd == NGX_INVALID_FILE) {
+        return;
+    }
+
+    {
+        u_char  line[64];
+        p = ngx_snprintf(line, sizeof(line), "%p\n", ptr);
+        (void) ngx_write_fd(fd, line, (size_t) (p - line));
+    }
+
+    (void) ngx_close_file(fd);
+}
+#else
+#define ngx_http_cache_purge_watchdog_probe(which, ptr) ((void) 0)
+#endif
 
 
 static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(
@@ -437,6 +506,9 @@ ngx_http_cache_purge_shutdown_watchdog(void *arg)
              * The mutex also excludes a concurrent fork: no child can be
              * copied while a publication is in flight.
              */
+#if !(NGX_WIN32)
+            ngx_http_cache_purge_watchdog_probe("used", cycle);
+#endif
             rc = ngx_http_cache_purge_generation_persist_early(cycle);
             attempts++;
 
@@ -486,6 +558,10 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
 
     /* The newest cycle wins, also for an already running thread. */
     ngx_cache_purge_shutdown_cycle = cycle;
+
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_watchdog_probe("published", cycle);
+#endif
 
     if (ngx_cache_purge_shutdown_started) {
         return NGX_OK;

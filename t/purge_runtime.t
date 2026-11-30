@@ -2985,6 +2985,8 @@ subtest 'a state directory writable by others runs non-persistent' => sub {
     my $view = namespace_view($s, 'objects');
     is($view->{persistence}, 'degraded', 'the namespace runs degraded');
     is($view->{degraded_reason}, 'state-directory', 'the directory is the reason');
+    ok(defined $view->{mutation_in_progress} && !$view->{mutation_in_progress},
+       'a truly degraded namespace still carries the evidence counters');
     ok(-f lineage_path($s),
        'the degraded boot poisons the trusted lineage record');
     ok(!-e running_marker_path($s),
@@ -3387,6 +3389,8 @@ C
     my $view = namespace_view($s, 'objects');
     is($view->{persistence}, 'disabled', 'status exposes the disabled persistence');
     is($view->{degraded_reason}, 'no-entropy', 'status names the entropy reason');
+    ok(defined $view->{mutation_in_progress} && !$view->{mutation_in_progress},
+       'a disabled namespace still carries the evidence counters');
 
     for my $round (1, 2) {
         my $r = request($s, '/cache/warm');
@@ -7588,11 +7592,28 @@ sub expect_interrupted_mutation {
     close $pending;
 
     # The master respawns its workers; the shared evidence of the
-    # interrupted mutation survives in the namespace zone.  A cache read
-    # is the only safe probe: the wedged admission mutex forbids the
-    # status endpoint until the restart.
+    # interrupted mutation survives in the namespace zone.  The status
+    # snapshot itself is lock-free, so it keeps working even though the
+    # wedged admission mutex blocks new purges; only the connection
+    # routing needs a retry while the respawned worker starts.
     await(sub { (live_workers($s))[0] },
           'the master did not respawn a worker', 10);
+    my $loud;
+    for my $try (1 .. 10) {
+        $loud = eval { namespace_view($s, 'objects') };
+        last if $loud && $loud->{mutation_in_progress};
+        undef $loud;
+        sleep 0.2;
+    }
+    ok($loud && $loud->{mutation_in_progress},
+       'the interrupted mutation evidence survives the worker death');
+    isnt($loud ? $loud->{committed_serial} : undef,
+         $loud ? $loud->{serial} : undef,
+         'the commit record lags the serial after the kill');
+    ok($loud && !defined $loud->{persistence},
+       'loud evidence on an active namespace never fakes a degraded status');
+    ok($loud && !defined $loud->{degraded_reason},
+       'no degraded_reason is invented for loud evidence');
 
     if ($opt{before_shutdown}) {
         is(request($s, $opt{before_shutdown}{uri})->{headers}{'x-cache'},
@@ -7653,6 +7674,7 @@ subtest 'the status view exposes the mutation commit evidence' => sub {
        'a committed mutation leaves no in-flight evidence');
     stop_server($s);
 };
+
 
 subtest 'SIGKILL after the serial increment fails closed' => sub {
     my $hooks = "$base/kill-serial/mutation-hooks";
@@ -8029,6 +8051,13 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
     # snapshot: while the master is still alive and the running marker is
     # already gone, the only possible commit is the early watchdog snapshot
     # on the newest cycle, and its bytes must carry the post-reload purge.
+    # The probe records which cycle identity the watchdog published and
+    # which one the early snapshot actually used: shared generation state
+    # cannot serve as cycle identity, the pointers can.
+    my $probe_dir = "$base/reload-watchdog-cycle/probe";
+    make_path($probe_dir);
+    local $ENV{NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR} = $probe_dir;
+
     my $s = start_server('reload-watchdog-cycle', workers => 1, strict => 1,
                          throttle => '60s');
     warm($s);
@@ -8073,6 +8102,26 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
     ok(defined $item, 'the early snapshot carries the post-reload purge rule')
         or diag('exact rules: ' . join(', ', map { $_->[0] } @$rules));
     is($item->[1], $serial, 'the purge rule was published at the snapshot serial');
+
+    # Cycle identity: the reload published a distinct new cycle and the
+    # early snapshot used that newest identity, not the stale pre-reload
+    # one.  (The old master may republish its own cycle at the atfork
+    # restart while it drains, so the assertions are membership-based.)
+    my @published = split /\n/, read_file("$probe_dir/published.log");
+    my @used = split /\n/, read_file("$probe_dir/used.log");
+    # Each generation publishes on every start/restart hand-off, so
+    # compare the distinct identities in order, not the raw lines.
+    my %seen;
+    my @distinct = grep { !$seen{$_}++ } @published;
+    cmp_ok(scalar @distinct, '>=', 2,
+           'the watchdog cycle was published at boot and again for the reload');
+    isnt($distinct[1], $distinct[0],
+         'the reload published a distinct cycle identity');
+    ok(scalar @used, 'the early snapshot recorded the cycle it used');
+    ok((grep { $_ eq $used[-1] } @distinct),
+       'the early snapshot used a published cycle identity');
+    isnt($used[-1], $distinct[0],
+         'the early snapshot did not use the stale pre-reload cycle');
 
     kill 'CONT', $worker;
     $s->{stopped} = [];

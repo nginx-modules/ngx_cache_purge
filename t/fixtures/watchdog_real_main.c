@@ -211,6 +211,22 @@ main(void)
            == NGX_OK);
     assert(ngx_cache_purge_shutdown_started == 1);
     assert(create_calls == 7);
+
+    /* Two distinct cycle identities: the newest publication wins, which
+     * is exactly the hand-off a reload must perform. */
+    {
+        ngx_cycle_t  older;
+
+        memset(&older, 0, sizeof(older));
+        assert(ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(&older, 0)
+               == NGX_OK);
+        assert(ngx_http_cache_purge_watchdog_cycle_is(&older));
+        assert(!ngx_http_cache_purge_watchdog_cycle_is(&cycle));
+        assert(ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(&cycle, 1)
+               == NGX_OK);
+        assert(ngx_http_cache_purge_watchdog_cycle_is(&cycle));
+        assert(!ngx_http_cache_purge_watchdog_cycle_is(&older));
+    }
     ngx_http_cache_purge_shutdown_watchdog_stop(&cycle);
     ngx_http_cache_purge_shutdown_watchdog_stop(&cycle);
     assert(ngx_cache_purge_shutdown_started == 0);
