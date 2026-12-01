@@ -10,6 +10,13 @@ Generation invalidation returns `200 invalidated`: publication has made the old 
 
 The status endpoint reports aggregate queue and cleanup counters. It is not a per-request job monitor: v4 does not issue task IDs or a task `Location`. Inspect cleanup errors and exhausted retries; an accepted request is not proof that every file was deleted.
 
+## Namespace shutdown and disabled modes
+
+With `cache_purge_key`, two situations change what a PURGE or REFRESH client receives:
+
+- A namespace whose cache is disabled (no safe epoch, a second live master, an untrusted parent or control directory, no OS randomness) answers `500 cache_unavailable` for PURGE and REFRESH, and ordinary requests pass through to the origin. The mode is visible in the status reply as `persistence: "disabled"` with a `degraded_reason`; it stays until nginx is restarted. See [degraded and disabled modes](DIRECTIVES.md#namespace-degraded-and-disabled-modes).
+- Once a shutdown snapshot has started (SIGTERM/SIGQUIT in a foreground master or single-process mode), the namespace is draining and the workers are exiting: PURGE and REFRESH invalidations are rejected without a response body — the connection is closed — and a warning names the rejection in the error log. A REFRESH page that is already running stops dispatching and reports `refresh_incomplete`. Retry after the restart; nothing was applied. See [shutdown snapshots](OPERATIONS.md#shutdown-early-and-final-snapshots).
+
 ## Result catalog
 
 | HTTP | `Cache-Purge-Code` / JSON `code` | Meaning |
@@ -25,7 +32,7 @@ The status endpoint reports aggregate queue and cleanup counters. It is not a pe
 | 400 | `invalid_cursor` | REFRESH cursor is not a single 32-digit hexadecimal value |
 | 403 | `access_denied` | Module access list rejected the client |
 | 405 | `method_not_allowed` | Wrong method for a dedicated endpoint; `Allow` lists accepted methods |
-| 500 | `cache_unavailable` | Cache configuration is unusable for this operation |
+| 500 | `cache_unavailable` | Cache configuration is unusable for this operation, or the namespace runs with its cache disabled (no safe epoch; see `persistence: "disabled"` in the status reply) |
 | 500 | `key_mismatch` | Native cache key violates the configured namespace contract |
 | 500 | `delete_failed` | A synchronous deletion failed; partial deletion is possible |
 | 500 | `scan_failed` | A synchronous PURGE or REFRESH scan failed; partial effects are possible |

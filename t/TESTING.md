@@ -51,8 +51,8 @@ services concurrently against the same mounted work directory.
 | `test-config` | `config.t` | Directive contexts, parsing, defaults and validation |
 | `test-memory` | `memory.t` | Repeated purge submission and allocation workload smoke tests |
 | `test-performance` | `performance.t` | Directory-walk and request-load smoke tests, not a latency benchmark |
-| `test-native` | `native_helpers.t` | C helper boundaries, scheduler state, cleanup, diagnostics, access matching and structure layouts |
-| `test-runtime` | `purge_runtime.t` | Real cache files, HTTP/status, traversal, batching, admission, metrics, reload and shutdown |
+| `test-native` | `native_helpers.t` | C helper boundaries, scheduler state, cleanup, diagnostics, access matching, structure layouts, the persistence registry, the shutdown watchdog lifecycle and snapshot validation/publication |
+| `test-runtime` | `purge_runtime.t` | Real cache files, HTTP/status, traversal, batching, admission, metrics, reload, shutdown, namespace persistence and the shutdown snapshot outcomes |
 
 `nginx-test` runs `sh t/run_tests.sh`, which invokes `prove -v t/` and
 therefore discovers every top-level `.t` file. Individual services pass
@@ -153,6 +153,23 @@ Native fixtures compile extracted production helper bodies. Checks cover:
 - File-error diagnostics, initialized read metadata and descriptor closing.
 - IPv4-mapped IPv6 access matching with high-bit addresses.
 - Private protocol layout offsets and native cache-rbtree key representation.
+- The master-owned persistence registry: identity across reloads, every legal
+  phase transition and terminal sink, close-only descriptor abandonment by a
+  forked child (which never unlocks or unlinks), and a staged rollback that
+  removes only the artifacts a boot created.
+- A daemonized master starting no shutdown watchdog, and a real-thread
+  watchdog lifecycle: a failed signal-mask restore never joins under the
+  mutex, one bounded retry keeps the thread, a persistent failure ends in the
+  observed `exit(2)`, and `-t`/`-T` never create a thread or register atfork
+  handlers. A hard `timeout 20` proves the paths cannot hang.
+- The snapshot evidence gate (`poisoned`, in-progress or lagging
+  `committed_serial`) and the staged generation mutation with its commit
+  completion under the lock.
+- Snapshot validation through a private temporary model (every
+  committed-format contract) and publication windows under syscall fault
+  injection: exclusive create, complete and zero-progress writes, file fsync,
+  close, rename and directory fsync; snapshot load under fstat and read
+  faults with descriptor cleanup.
 
 The real-server suite covers status types and scopes, cache-path validation,
 matching and filename guards, configured temporary paths, symlinks, queue
@@ -163,13 +180,24 @@ also checks default JSON, bodyless mode, binary-key Base64, problem details,
 header/body code agreement, method Allow headers and ignored legacy flags.
 
 Generation tests cover logical completion before deferred unlink, reload,
-persistent restart epochs and a controlled late writer. REFRESH tests cover
-304/200/404/410, origin and transport failures, escaped URI/query identity,
-profile isolation, deadline results, a late probe racing with PURGE,
+persistent restart epochs and a controlled late writer. Persistence tests run
+only where the design is implemented, Linux with OFD locks, using the image's
+root master and `nobody` workers: graceful restore and unclean-shutdown
+rotation, the same-UID and worker-user trust decisions, state-directory owner
+and mode, links and FIFOs at the state names, a second live master excluded
+until the final close in both daemon modes, workers and helpers abandoning
+inherited descriptors, aliased directories, missing entropy, an untrusted
+lineage parent or control directory, the operator reset boundary, malformed
+and contradictory snapshots, the four early/final snapshot outcomes, SIGKILL at
+each mutation step, late invalidations rejected after the freeze, the watchdog
+handed to the newest cycle across reloads, and the `-t`/`-T` purity. REFRESH
+tests cover 304/200/404/410, origin and transport failures, escaped URI/query
+identity, profile isolation, deadline results, a late probe racing with PURGE,
 Vary rejection and continuation beyond a 32-entry page. A forked local origin
 uses explicit handshake files to order races. Linux runs it only in Docker;
 native macOS runs it in its dedicated platform job. Windows HTTP tests also
-cover generation invalidation, REFRESH and namespace reuse on reload.
+cover generation invalidation, REFRESH and namespace reuse on reload; namespace
+persistence is not part of the Windows job's coverage.
 
 Profile tests use a confirmed cache HIT before testing a probe. A separate
 blocked-refill scenario checks that a completed empty scan does not stand in
@@ -235,6 +263,14 @@ two format arguments, not a different verbosity level.
 | File deletion failure | crit | Actual operation, path and errno |
 | Three cleanup retries exhausted | error | Cache path; task retired, operator can retry PURGE |
 | REFRESH profile rejected | error | Profile URI and specific rejected setting or header name; header values are not logged |
+| Same-UID master and workers | alert | Namespace name and UID; the run continues non-persistent |
+| Untrusted state directory, lock or parent | warn | Operation, path and the master-owned mode the operator must restore; the run continues non-persistent or with the cache disabled |
+| Second live master | warn | Namespace name; the cache is disabled and requests pass through |
+| No safe epoch (no entropy, unprovable marker) | alert | Namespace name and the cause; the cache is disabled |
+| Refused restore or clean snapshot | warn, error | The lease, lineage or format contract that failed, or the unfinished mutation; the start is cold or the dirty marker is kept |
+| Late invalidation during shutdown | warn | Draining or shutting down; the request is rejected |
+| Unrestorable signal mask | emerg | The process exits with status 2 instead of staying alive with TERM/HUP blocked |
+| Purge against a disabled namespace | warn | Namespace name; `500 cache_unavailable` |
 | File already absent | none | No module diagnostic for an expected race |
 
 Runtime tests check request-level messages. Native fixtures inject file errors
@@ -310,7 +346,9 @@ Linux jobs use the same Docker images and test entry point as local runs. Native
 macOS and Windows jobs exercise their own filesystem and process APIs; Windows
 builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX
 process/signal fixtures run on Linux and macOS. Windows does not run those
-fixtures or the optional NGINX thread-pool path.
+fixtures or the optional NGINX thread-pool path. Namespace persistence needs
+Linux OFD locks and the descriptor-relative backend; only the Linux container
+suites exercise it, and the macOS and Windows jobs do not verify it.
 
 Thread support is optional. Builds without `--with-threads` use incremental
 traversal; epoll builds before 1.7.12 also use that fallback to avoid a core

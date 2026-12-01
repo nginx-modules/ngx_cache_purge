@@ -31,6 +31,8 @@ The administrative response uses `200` for a processed page, including a page wi
 | Page deadline expires | Stop new work; `refresh_incomplete` | An active HEAD still obeys core proxy timeouts; this is not a hard response deadline |
 | Client disconnects | Stop dispatching; retire active resources through NGINX callbacks | Previous invalidations remain; cancellation is not a rollback |
 | Allocation or generation invalidation fails | `invalidation_error`; entry retained | Check shared-memory pressure and the module error log |
+| Namespace is draining for a shutdown snapshot | `invalidation_error` for the decision; the page reports `refresh_incomplete` | Nothing is mutated after the snapshot; retry after the restart |
+| Namespace cache is disabled (`persistence: "disabled"`) | `500 cache_unavailable` | Requests pass through to the origin; fix the `degraded_reason` and restart |
 | Namespace rule table is full | `507 refresh_namespace_full`; namespace reset, scan stopped | All entries are stale; increase `cache_purge_namespace` and restart nginx |
 | Selected work remains undispatched | Counted in `undispatched` | Continuation cannot skip the unfinished work |
 | Storage scan fails | `500 scan_failed` problem response | Inspect the error log; do not expect continuation JSON for this failure |
@@ -39,6 +41,17 @@ The administrative response uses `200` for a processed page, including a page wi
 
 A cursor is not a durable job ID, a snapshot token, or proof of authorization. Each page rescans the directory, with at most `cache_purge_refresh_batch`
 candidates (32 by default); concurrent file changes can affect enumeration. There is one page/probe per worker and a shared 16-probe limit. Identical REFRESH calls are not deduplicated. Retrying after a lost response can repeat origin checks and invalidations; no exactly-once execution or stable result set is promised.
+
+## REFRESH and namespace persistence
+
+A REFRESH decision is a generation mutation like a PURGE: `invalidated` advances the namespace serial, is subject to the same commit evidence, and is published only while the cached key still carries the generation the probe examined (`raced_replaced` otherwise). Across restarts that means:
+
+- A decision published before a clean shutdown is part of the committed snapshot. After a warm restore the entry stays invalidated, exactly as after a PURGE. A cold start (a rotated epoch) discards every entry anyway, so no decision can be undone by a restart.
+- A decision that cannot be committed reports `invalidation_error` and the entry is retained. This includes a decision that arrives while the namespace is draining for a shutdown snapshot or while the workers are exiting: the page stops dispatching and reports `refresh_incomplete`, and nothing is mutated after the snapshot.
+- In a degraded namespace (`persistence: "degraded"`) REFRESH keeps working in memory, but the decisions are not persisted. The next restart is a cold start that invalidates every entry, so a `kept` decision never outlives a restart in degraded mode.
+- In a disabled namespace (`persistence: "disabled"`) the REFRESH endpoint answers `500 cache_unavailable`, like PURGE: requests pass through to the origin and there is nothing to check.
+
+See [the clean-restart contract](OPERATIONS.md#the-clean-restart-contract) and [degraded and disabled modes](DIRECTIVES.md#namespace-degraded-and-disabled-modes).
 
 ## Configuration assumptions
 
