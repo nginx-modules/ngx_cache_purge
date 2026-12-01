@@ -245,8 +245,8 @@ location = /cache_purge_queue_status {
 | `baseline` | String / 16 digit heksadesimal huruf kecil | Generasi kunci yang tidak dinaikkan oleh aturan; invalidasi seluruh namespace menetapkannya ke `serial` |
 | `serial` | String / 16 digit heksadesimal huruf kecil | Nomor urut mulai dari 1, bertambah pada setiap invalidasi yang dipublikasikan dalam epoch ini |
 | `committed_serial` | String / 16 digit heksadesimal huruf kecil | Pada namespace aktif hanya muncul selama bukti "berisik", pada entri degraded atau disabled selalu muncul (lihat bawah): nomor urut invalidasi terakhir yang di-commit penuh; snapshot menolak terbit bersih selama nilai ini tertinggal dari `serial` atau ada mutasi yang sedang berjalan, sehingga mutasi yang terputus tidak pernah berada di balik lease bersih |
-| `mutation_in_progress` | Boolean | Hanya muncul selama bukti berisik: `true` selama satu invalidasi berada di antara langkah-langkah mutasi awetnya; namespace tetap melayani, tetapi tidak ada snapshot yang boleh terbit bersih sampai mutasi di-commit |
-| `poisoned` | Boolean | Hanya muncul selama bukti berisik: `true` begitu snapshot shutdown akhir mengamati mutasi yang belum selesai (pemutasi yang mati): setiap snapshot pada run ini menolak terbit bersih dan start berikutnya merotasi alih-alih memulihkan |
+| `mutation_in_progress` | Boolean | Pada namespace aktif hanya muncul selama bukti "berisik", pada entri degraded atau disabled selalu muncul (lihat bawah): `true` selama satu invalidasi berada di antara langkah-langkah mutasi awetnya; namespace tetap melayani, tetapi tidak ada snapshot yang boleh terbit bersih sampai mutasi di-commit |
+| `poisoned` | Boolean | Pada namespace aktif hanya muncul selama bukti "berisik", pada entri degraded atau disabled selalu muncul (lihat bawah): `true` begitu snapshot shutdown akhir mengamati mutasi yang belum selesai (pemutasi yang mati): setiap snapshot pada run ini menolak terbit bersih dan start berikutnya merotasi alih-alih memulihkan |
 | `full` | Bilangan bulat / kejadian | Kegagalan alokasi aturan yang mereset namespace ini; bukan nol berarti `cache_purge_namespace` habis |
 | `rules` | Boolean | `true` selama ada invalidasi exact atau prefiks yang aktif, sampai invalidasi seluruh namespace berikutnya (tekanan memori bersama juga dapat memperluas invalidasi ke seluruh namespace) |
 | `persistence` | String | Hanya muncul bila run tidak sepenuhnya persisten: `degraded` berjalan tanpa persistensi (epoch di memori), `disabled` berjalan dengan cache dimatikan dan meneruskan setiap permintaan ke origin |
@@ -360,7 +360,7 @@ Kode menolak jalur yang saat ini tidak tepercaya dan tetap melayani secara degra
 
 ### Mode degraded dan disabled
 
-Masalah persistensi tidak pernah menghentikan NGINX, dengan satu pengecualian sempit yang bukan masalah persistensi: bila masker sinyal master tidak dapat dipulihkan setelah thread watchdog dibuat, proses mencatat `[emerg]` dan keluar dengan status 2 (lihat [operasi](OPERATIONS.id.md#shutdown-early-and-final-snapshots)). Setiap namespace melaporkan modenya di [respons status](#cache_purge_queue_status): namespace yang sehat tidak menampilkan keduanya; jika tidak, `persistence` bernilai `degraded` atau `disabled` dan `degraded_reason` menyebut penyebabnya.
+Masalah persistensi tidak pernah menghentikan NGINX, dengan satu pengecualian sempit yang bukan masalah persistensi: bila masker sinyal master tidak dapat dipulihkan setelah sinyal diblokir untuk watchdog, proses mencatat `[emerg]` dan keluar dengan status 2 (lihat [operasi](OPERATIONS.id.md#shutdown-early-and-final-snapshots)). Setiap namespace melaporkan modenya di [respons status](#cache_purge_queue_status): namespace yang sehat tidak menampilkan keduanya; jika tidak, `persistence` bernilai `degraded` atau `disabled` dan `degraded_reason` menyebut penyebabnya.
 
 | `degraded_reason` | Pemicu | Efek |
 |---|---|---|

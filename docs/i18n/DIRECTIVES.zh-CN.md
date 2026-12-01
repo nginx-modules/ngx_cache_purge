@@ -245,8 +245,8 @@ location = /cache_purge_queue_status {
 | `baseline` | 字符串／16 位小写十六进制数 | 未被规则提升的键的 generation；整个命名空间失效时将其设为 `serial` |
 | `serial` | 字符串／16 位小写十六进制数 | 从 1 开始的序列号，在本 epoch 内每次发布失效时递增 |
 | `committed_serial` | 字符串／16 位小写十六进制数 | 在 active 命名空间中仅在证据"响亮"时出现，在 `degraded` 或 `disabled` 条目中始终出现（见下文）：最后一次完全提交的失效的序列号；该值落后于 `serial` 或有变更在进行时，快照拒绝发布干净状态，因此被中断的变更绝不会藏在一个干净租约之后 |
-| `mutation_in_progress` | 布尔值 | 仅在证据响亮时出现：某次失效处于其持久变更步骤之间时为 `true`；命名空间继续服务，但在变更提交之前任何快照都不能发布干净状态 |
-| `poisoned` | 布尔值 | 仅在证据响亮时出现：最终关闭快照发现未完成的变更（变更者已死）后为 `true`：本次运行的所有快照都拒绝发布干净状态，下次启动改为轮换 |
+| `mutation_in_progress` | 布尔值 | 在 active 命名空间中仅在证据"响亮"时出现，在 `degraded` 或 `disabled` 条目中始终出现（见下文）：某次失效处于其持久变更步骤之间时为 `true`；命名空间继续服务，但在变更提交之前任何快照都不能发布干净状态 |
+| `poisoned` | 布尔值 | 在 active 命名空间中仅在证据"响亮"时出现，在 `degraded` 或 `disabled` 条目中始终出现（见下文）：最终关闭快照发现未完成的变更（变更者已死）后为 `true`：本次运行的所有快照都拒绝发布干净状态，下次启动改为轮换 |
 | `full` | 整数／事件 | 导致命名空间重置的规则分配失败次数；非零表示 `cache_purge_namespace` 已耗尽 |
 | `rules` | 布尔值 | 存在精确匹配或前缀规则时为 `true`；整个命名空间失效会清除这些规则，包括共享内存不足导致失效范围扩大时 |
 | `persistence` | 字符串 | 仅在运行并非完全持久化时出现：`degraded` 表示非持久运行（内存 epoch），`disabled` 表示关闭缓存并把每个请求直通源站 |
@@ -360,7 +360,7 @@ Context: http
 
 ### 降级和禁用模式
 
-持久化问题绝不会让 NGINX 停止，只有一个狭窄的例外，而它并非持久化问题：创建看门狗线程之后若无法恢复 master 信号掩码，进程会记录 `[emerg]` 并以状态 2 退出（参见[运维指南](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)）。每个命名空间在[状态响应](#cache_purge_queue_status)中报告自己的模式：健康的命名空间两个字段都不显示；否则 `persistence` 为 `degraded` 或 `disabled`，`degraded_reason` 指出原因。
+持久化问题绝不会让 NGINX 停止，只有一个狭窄的例外，而它并非持久化问题：为看门狗阻塞信号之后若无法恢复 master 信号掩码，进程会记录 `[emerg]` 并以状态 2 退出（参见[运维指南](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)）。每个命名空间在[状态响应](#cache_purge_queue_status)中报告自己的模式：健康的命名空间两个字段都不显示；否则 `persistence` 为 `degraded` 或 `disabled`，`degraded_reason` 指出原因。
 
 | `degraded_reason` | 触发条件 | 效果 |
 |---|---|---|

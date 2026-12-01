@@ -142,8 +142,8 @@ The contract is:
   established, the namespace cache is disabled and every request passes
   through to the origin until nginx is restarted. The one exception is not
   a persistence problem: when the master signal mask cannot be restored
-  after the watchdog thread was created, the process exits with status 2
-  (see the [operations guide](docs/OPERATIONS.md#shutdown-early-and-final-snapshots)).
+  after signals were blocked for the watchdog, the process exits with
+  status 2 (see the [operations guide](docs/OPERATIONS.md#shutdown-early-and-final-snapshots)).
 - **Trust is decided by actual privileges, on Linux.** Persistence requires
   the master and its workers to run as different users, a master-owned
   state directory whose parent is not writable by others, and Linux

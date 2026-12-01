@@ -223,8 +223,8 @@ location = /cache_purge_queue_status {
 | `baseline` | String / 16 lowercase hex digits | Live generation of every key that no rule has raised; a namespace-wide invalidation sets it to `serial` |
 | `serial` | String / 16 lowercase hex digits | Sequence number starting at 1, advanced by every published invalidation in this epoch |
 | `committed_serial` | String / 16 lowercase hex digits | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): sequence number of the last fully committed invalidation; a snapshot refuses to publish clean while this lags `serial` or a mutation is in flight, so an interrupted mutation can never sit behind a clean lease |
-| `mutation_in_progress` | Boolean | Present only while the evidence is loud: `true` while one invalidation is between its durable mutation steps; the namespace keeps serving, but no snapshot may publish clean until the mutation commits |
-| `poisoned` | Boolean | Present only while the evidence is loud: `true` once the final shutdown snapshot observed an unfinished mutation (a dead mutator): every snapshot of this run refuses to publish clean and the next start rotates instead of restoring |
+| `mutation_in_progress` | Boolean | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): `true` while one invalidation is between its durable mutation steps; the namespace keeps serving, but no snapshot may publish clean until the mutation commits |
+| `poisoned` | Boolean | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): `true` once the final shutdown snapshot observed an unfinished mutation (a dead mutator): every snapshot of this run refuses to publish clean and the next start rotates instead of restoring |
 | `full` | Integer / events | Rule-allocation failures that reset this namespace; nonzero means `cache_purge_namespace` was exhausted |
 | `rules` | Boolean | `true` while an exact or prefix invalidation is active, until the next namespace-wide invalidation (shared-memory pressure can broaden an invalidation to the whole namespace as well) |
 | `persistence` | String | Present only when the run is not fully persistent: `degraded` runs non-persistent (in-memory epoch), `disabled` runs with the cache turned off and passes every request through to the origin |
@@ -345,7 +345,7 @@ The code rejects currently untrusted paths and serves degraded or disabled. It d
 
 ### Degraded and disabled modes
 
-Persistence problems never stop NGINX, with one narrow exception that is not a persistence problem: when the master signal mask cannot be restored after the watchdog thread was created, the process logs `[emerg]` and exits with status 2 (see [operations](OPERATIONS.md#shutdown-early-and-final-snapshots)). Each namespace reports its mode in the [status reply](#cache_purge_queue_status): a healthy namespace shows neither field; otherwise `persistence` is `degraded` or `disabled` and `degraded_reason` names the cause.
+Persistence problems never stop NGINX, with one narrow exception that is not a persistence problem: when the master signal mask cannot be restored after signals were blocked for the watchdog, the process logs `[emerg]` and exits with status 2 (see [operations](OPERATIONS.md#shutdown-early-and-final-snapshots)). Each namespace reports its mode in the [status reply](#cache_purge_queue_status): a healthy namespace shows neither field; otherwise `persistence` is `degraded` or `disabled` and `degraded_reason` names the cause.
 
 | `degraded_reason` | Trigger | Effect |
 |---|---|---|

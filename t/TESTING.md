@@ -266,7 +266,7 @@ two format arguments, not a different verbosity level.
 | Same-UID master and workers | alert | Namespace name and UID; the run continues non-persistent |
 | Untrusted state directory, lock or parent | warn | Operation, path and the master-owned mode the operator must restore; the run continues non-persistent or with the cache disabled |
 | Second live master | warn | Namespace name; the cache is disabled and requests pass through |
-| No safe epoch (no entropy, unprovable marker) | alert, with `emerg` first for an unprovable marker | Namespace name and the cause; the cache is disabled. No entropy logs only the `no safe cache epoch can be established` alert; a marker that could not be made durable logs the specific failure as `emerg` first (`cannot sync the running marker`), then that alert |
+| No safe epoch (no entropy, unprovable marker) | alert, with `emerg` first for an unprovable dirty marker | Namespace name and the cause; the cache is disabled. No entropy logs the `cannot obtain random bytes from the operating system` alert first, then the `no safe cache epoch can be established` alert; a dirty marker that could not be made durable logs the specific failure as `emerg` first (`cannot sync the running marker`), an epoch marker that could not be made durable as `alert` (`cannot sync the new epoch`), then that alert |
 | Epoch marker cannot be created | emerg | `cannot create a new epoch` with the namespace name and state directory; the run continues degraded with the lineage record revoked |
 | Two namespaces resolve to the same state directory | emerg | The two names, device and inode; the startup aborts with a rollback |
 | Reload with a changed namespace zone identity | emerg | `cache purge namespace zone identity changed; full restart required`; the reload is refused |
@@ -349,9 +349,11 @@ Linux jobs use the same Docker images and test entry point as local runs. Native
 macOS and Windows jobs exercise their own filesystem and process APIs; Windows
 builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX
 process/signal fixtures run on Linux and macOS. Windows does not run those
-fixtures or the optional NGINX thread-pool path. Namespace persistence needs
-Linux OFD locks and the descriptor-relative backend; only the Linux container
-suites exercise it, and the macOS and Windows jobs do not verify it.
+fixtures or the optional NGINX thread-pool path. The real-process persistence
+path needs Linux OFD locks and the descriptor-relative backend; only the Linux
+container suites exercise it. The macOS job also runs the persistence native
+fixtures, and neither macOS nor Windows is part of the verification record for
+this design.
 
 Thread support is optional. Builds without `--with-threads` use incremental
 traversal; epoll builds before 1.7.12 also use that fallback to avoid a core

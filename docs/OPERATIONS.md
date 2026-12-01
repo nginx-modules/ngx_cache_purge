@@ -156,8 +156,8 @@ Use the [status endpoint](DIRECTIVES.md#cache_purge_queue_status) to observe pen
 | `warn` | Excessive key length, removed task pool, clamped setting or traffic classes without a status location |
 | `error` | Access denied, cache lookup or REFRESH profile failure, exhausted cleanup retries; core pool or Windows read failure |
 | `crit` | File open/stat/deletion or directory operation failure; POSIX core read failure |
-| `alert` | File close failure; same-UID master and workers (`same-uid`); no safe epoch (cache disabled); a snapshot that does not fit the shared zone; watchdog unavailable |
-| `emerg` | Invalid configuration, incompatible SHM, resizing or reload metadata allocation failure; an unrestorable signal mask, followed by `exit(2)`. Namespace persistence: a dirty marker or epoch marker that cannot be created, synced or replaced; a rollback step that fails while an aborted boot is undone; two namespaces that resolve to the same state directory or use the same lock inode; a reload that finds no usable shared state or a changed namespace identity |
+| `alert` | File close failure; same-UID master and workers (`same-uid`); an epoch marker that cannot be made durable; no safe epoch (cache disabled); a snapshot that does not fit the shared zone; watchdog unavailable |
+| `emerg` | Invalid configuration, incompatible SHM, resizing or reload metadata allocation failure; an unrestorable signal mask, followed by `exit(2)`. Namespace persistence: a dirty marker that cannot be created, synced or replaced, or an epoch marker that cannot be created; a rollback step that fails while an aborted boot is undone; two namespaces that resolve to the same state directory or use the same lock inode; a reload that finds no usable shared state or a changed namespace identity |
 | `debug` | Additional request and traversal context |
 
 Namespace persistence diagnostics (all with the `ngx_cache_purge: ` prefix; namespace-level messages also name the namespace):

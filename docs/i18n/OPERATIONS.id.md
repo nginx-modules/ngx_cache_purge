@@ -241,8 +241,8 @@ Konfigurasikan `cache_purge_traffic_class` dalam konteks `http`. Variabel diperb
 | `warn` | Kunci terlalu panjang, pool dihapus, pengaturan dibatasi |
 | `error` | Akses ditolak, lookup/profil REFRESH gagal, percobaan habis; pool inti atau baca Windows gagal |
 | `crit` | Buka/stat/hapus atau operasi direktori gagal; baca POSIX inti gagal |
-| `alert` | Gagal menutup file; master dan worker UID sama (`same-uid`); tidak ada epoch aman (cache dimatikan); snapshot yang tidak muat di zona bersama; watchdog tidak tersedia |
-| `emerg` | Konfigurasi salah, SHM tidak kompatibel, perubahan ukuran atau alokasi metadata reload gagal; mask sinyal yang tidak dapat dipulihkan, diikuti `exit(2)`. Persistensi namespace: penanda dirty atau epoch yang tidak dapat dibuat, disinkronkan, atau diganti; langkah rollback yang gagal saat membatalkan boot yang dibatalkan; dua namespace yang mengarah ke direktori status yang sama atau memakai inode kunci yang sama; reload yang tidak menemukan status bersama yang dapat dipakai atau menemukan identitas namespace yang berubah |
+| `alert` | Gagal menutup file; master dan worker UID sama (`same-uid`); penanda epoch yang tidak dapat dibuat awet; tidak ada epoch aman (cache dimatikan); snapshot yang tidak muat di zona bersama; watchdog tidak tersedia |
+| `emerg` | Konfigurasi salah, SHM tidak kompatibel, perubahan ukuran atau alokasi metadata reload gagal; mask sinyal yang tidak dapat dipulihkan, diikuti `exit(2)`. Persistensi namespace: penanda dirty yang tidak dapat dibuat, disinkronkan, atau diganti, atau penanda epoch yang tidak dapat dibuat; langkah rollback yang gagal saat membatalkan boot yang dibatalkan; dua namespace yang mengarah ke direktori status yang sama atau memakai inode kunci yang sama; reload yang tidak menemukan status bersama yang dapat dipakai atau menemukan identitas namespace yang berubah |
 | `debug` | Konteks tambahan permintaan/penelusuran |
 
 Diagnostik persistensi namespace (semuanya dengan prefiks `ngx_cache_purge: `; pesan tingkat namespace juga menyebut nama namespace):
