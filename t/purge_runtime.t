@@ -58,13 +58,28 @@ sub write_file {
 }
 
 sub await {
-    my ($test, $why, $seconds) = @_;
+    my ($test, $why, $seconds, $state) = @_;
     my $deadline = time + ($seconds || 10);
     while (time < $deadline) {
         return if $test->();
         sleep 0.01;
     }
+    $state->() if $state;
     die "timed out: $why\n";
+}
+
+# Queue state and the end of the error log, for a failure that has no other
+# trace. Never dies: the server may be the thing that failed.
+sub dump_state {
+    my ($s) = @_;
+    return sub {
+        my $v = eval { status($s) };
+        my $log = eval { read_file("$s->{root}/error.log") };
+        diag('status: ' . (defined $v ? JSON::PP::encode_json($v->{cache})
+                                      : "unavailable: $@"));
+        diag('error.log tail: ' . join('', (split /^/, $log // '')[-30 .. -1]))
+            if defined $log;
+    };
 }
 
 sub config {
@@ -381,7 +396,7 @@ sub classify_generation_file {
 sub drain {
     my ($s) = @_;
     await(sub { my $v = status($s); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
-          'pending work did not drain', 30);
+          'pending work did not drain', 30, dump_state($s));
 }
 
 # A controllable origin gives deterministic late-writer/probe races. It runs
@@ -2221,8 +2236,10 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
     my ($old) = read_file("$s->{root}/error.log") =~ /start worker process (\d+)/;
     reload_server($s);
     drain($s);
-    ok(!grep({ -e $_ } @targets), 'active walk completed across reload');
-    is(status($s)->{cache}{files}{deleted}, $files, 'active walk counted exactly once');
+    ok(!grep({ -e $_ } @targets), 'active walk completed across reload')
+        or dump_state($s)->();
+    is(status($s)->{cache}{files}{deleted}, $files, 'active walk counted exactly once')
+        or dump_state($s)->();
     await(sub { read_file("$s->{root}/error.log") =~ /worker process $old exited with code 0/ },
           'old worker did not finish graceful exit');
     like(read_file("$s->{root}/error.log"), qr/interpreting it as milliseconds/,
@@ -2245,7 +2262,7 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
         die $error;
     };
     await(sub { my $v = status($s); !$v->{cache}{active} && $v->{cache}{files}{deleted} == 2 * $files },
-          'exit cleanup did not record completed work');
+          'exit cleanup did not record completed work', 10, dump_state($s));
     ok(!grep({ -e $_ } @targets), 'worker exit records completed traversal once');
     @targets = map { fixture($s, "/cache/exit/$_", $prefix, $s->{cache}) } 1 .. $files;
     is(request($s, '/cache/exit*', 'PURGE')->{status}, 202, 'shutdown work accepted');
