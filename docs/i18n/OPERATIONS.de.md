@@ -10,7 +10,7 @@ Ein **Auftrag** ist eine Platzhalter- oder `purge_all`-Operation. Eine **Gruppe*
 
 Mit Generationsschlüsseln fasst ein physischer Durchlauf je Cache-Pfad und Namespace alle angenommenen Invalidierungen zusammen. REFRESH-Seiten sind eigene HTTP-Operationen, keine PURGE-Aufgaben.
 
-Der Namespace-Zustand wird beim geordneten Herunterfahren gespeichert; ein geplanter Neustart verwendet daher dieselbe Epoche und dieselben Regeln, und ein Lauf ohne Shutdown-Hook hinterlässt eine Markierung, die beim nächsten Start die Epoche rotiert.
+Ein Namensraum fasst Schlüssel mit gemeinsamen Invalidierungsregeln zusammen. Seine Epoche, die Generationszähler und die Regeln liegen im Shared Memory. Ein vollständiger Neustart würde jeden Schlüssel auf Generation 1 zurücksetzen und jede vorhandene Cache-Datei unerreichbar machen, daher kann das Modul sie in einem Zustandsverzeichnis persistieren und beim nächsten Start wiederherstellen — aber nur, wenn der persistierte Zustand nachweislich vertrauenswürdig ist. Ein Namensraum, der über mehrere Cache-Pfade geteilt wird, teilt die Invalidierung, während die Bereinigung nur den angesprochenen Pfad betrifft. Siehe [Leistungsabstimmung](#performance-tuning) vor der Bereitstellung.
 
 | Anfrage und Konfiguration | Dateidurchlauf | HTTP-Abschluss |
 |---|---|---|
@@ -51,6 +51,72 @@ Das interne Warteschlangenlayout ist keine Upgrade-ABI. Beim Wechsel auf einen B
 Löschen erfolgt nach bestem Bemühen. `202` bestätigt die Annahme, nicht die abgeschlossene Löschung. Ein beendeter Durchlauf ist kein atomarer Cache-Snapshot. Gleichzeitige Anfragen können während oder nach dem Durchlauf neue Einträge erzeugen; Dateifehler werden protokolliert. Platzhalter- und Gesamtdurchläufe entfernen Dateien, ohne jeden nativen Cache-Knoten synchron zu aktualisieren. Exakte und Vary-Operationen invalidieren passende Knoten.
 
 Fehlgeschlagene Hintergrunddurchläufe werden nach 100 ms, 1 s und 10 s höchstens dreimal wiederholt. Wartende Wiederholungen behalten ihren Deduplizierungs-/Aufnahmeplatz, lassen aber andere Aufgaben passieren. Ein neuer PURGE setzt das Wiederholungsfenster zurück. Danach wird die Aufgabe mit Fehlermeldung beendet; `cleanup.exhausted` prüfen und nach Behebung des Speicherfehlers erneut purgen. Eine Generationsinvalidierung bleibt auch bei fehlgeschlagener physischer Bereinigung wirksam. Fehlende Dateien gelten als erwartete Rennen; ungültige Dateien werden übersprungen.
+
+<a id="the-clean-restart-contract"></a>
+
+### Der Neustart-Vertrag
+
+Der Vertrag lautet: nur wiederherstellen, was vertrauenswürdig ist, sonst kalt starten, nie wieder aufleben lassen.
+
+- **Kaltstart.** Ein Start, der keinen vertrauenswürdigen Snapshot findet, beginnt mit einer frischen zehnstelligen Epoche aus dem CSPRNG des Betriebssystems. Jede vorhandene Cache-Datei des Namensraums bleibt unerreichbar, bis sie wieder angefragt wird, sodass der Origin für den gesamten Namensraum MISS sieht, bis der Cache warm ist. Invalidierte Einträge kommen nie zurück: Ihre Dateien tragen die alte Epoche oder eine Generation unter der wiederhergestellten Baseline.
+- **Warme Wiederherstellung.** Der Master stellt `<hex(name)>.state` nur wieder her, wenn all dies gilt: kein `<hex(name)>.running`-Dirty-Marker; ein CLEAN-Restore-Lease in `/var/lib/ngx-cache-purge`, das genau diesen Zustandspfad, diese Epoche, diese Serial und diese Baseline nennt; ein übergeordnetes Verzeichnis des Zustandsverzeichnisses, das dem Master gehört und weder für Gruppe noch andere schreibbar ist; ein Snapshot und ein Lineage-Datensatz, die reguläre, dem Master gehörende Dateien mit genau einem Link und ohne Rechte für Gruppe oder andere sind; ein Lineage-Datensatz, dessen SHA-1-Digest über die vollständigen Snapshot-Bytes und die Kopfdaten stimmt; und ein Snapshot, der die vollständige Formatvalidierung in einem privaten temporären Modell besteht, bevor ein gemeinsamer Zustand berührt wird. Jeder Fehler wird mit seiner Ursache protokolliert und der Namensraum startet kalt; nichts wird teilweise wiederhergestellt.
+- **Nicht vertrauenswürdiger Zustand lebt nie wieder auf.** Ein degradierter Lauf widerruft die automatische Wiederherstellung, bevor er bedient, indem er den Lineage-Datensatz vergiftet; ein Lauf, der vor seiner ersten Mutation kein RUNNING-Lease veröffentlichen kann, cached gar nicht. Das Modul löscht weder den Snapshot noch den Lineage-Datensatz.
+- **Keine sichere Epoche, kein Caching.** Wenn keine sichere Epoche festgelegt werden kann — keine Zufälligkeit des Betriebssystems, ein Zustandsverzeichnis, das nicht dauerhaft genutzt werden kann, ein zweiter lebender Master, der das Lock hält, ein nicht vertrauenswürdiger Lineage-Elternordner oder Kontrollordner — ist der Cache des Namensraums abgeschaltet und jede Anfrage wird an den Origin durchgereicht, bis nginx neu gestartet wird. Es gibt keinen Fallback auf einen vorhersagbaren Zähler.
+- **Persistenz stoppt nginx nie.** Jeder der obigen Fälle wird protokolliert und in der [Statusantwort](DIRECTIVES.de.md#cache_purge_queue_status) als `persistence: degraded` oder `disabled` mit einem `degraded_reason` angezeigt; siehe die [Ursachentabelle](DIRECTIVES.de.md#namespace-degraded-and-disabled-modes).
+
+<a id="shutdown-early-and-final-snapshots"></a>
+
+### Herunterfahren: frühe und endgültige Snapshots
+
+| Bereitstellung | Was bei SIGTERM/SIGQUIT passiert | Nach einem erzwungenen Kill |
+|---|---|---|
+| Master im Vordergrund (`daemon off`, zum Beispiel ein Container, der nginx im Vordergrund ausführt) und Ein-Prozess-Modus | Ein dem Master gehörender Watchdog-Thread beobachtet das Herunterfahren und nimmt einen begrenzten, best-effort-frühen Snapshot auf, während die Worker noch beendet werden; der endgültige Master-Exit committet erneut | Das frühe CLEAN überlebt, wenn es abgeschlossen wurde; sonst bleibt der Dirty-Marker und der nächste Start ist kalt |
+| Standard `daemon on` | Der Daemon-Fork erfolgt vor dem `init_module` des Moduls, daher wird kein Watchdog behalten; nur der endgültige Master-Exit committet | Der nächste Start ist kalt |
+
+Der frühe Snapshot ist begrenzt: höchstens 50 Versuche etwa 100 ms auseinander (ungefähr fünf Sekunden), keine unbegrenzte Wiederholung und keine Datei-I/O im Signal-Handler. Der erste Versuch markiert den Namensraum als draining: jede spätere PURGE- oder REFRESH-Invalidierung wird abgelehnt und protokolliert, und der Client erhält keine Erfolgsantwort, sodass keine Mutation dem Snapshot folgen kann, der den Dirty-Marker entfernt.
+
+Beide Snapshots verwenden eine Veröffentlichungsreihenfolge: Snapshot → vertrauenswürdiger Lineage-Datensatz → CLEAN-Lease → Entfernen des Running-Markers mit seinem Verzeichnis-fsync. Jedes Fenster — Schreiben, fsync, close, rename, Verzeichnis-fsync, Veröffentlichen von Lineage oder Lease, Entfernen des Markers — verhält sich fail-closed: Der Dirty-Marker bleibt oder wird wiederhergestellt, und eine fehlgeschlagene Veröffentlichung meldet nie einen sauberen committeten Zustand.
+
+| Früher Snapshot | Endgültiger Snapshot | Ergebnis für den nächsten Start |
+|---|---|---|
+| ok | ok | normaler CLEAN-Neustart |
+| ok | fail | das frühe CLEAN bleibt; der Dirty-Marker wird nicht neu angelegt |
+| fail | ok | der endgültige Snapshot deckt es ab |
+| fail | fail | kein vertrauenswürdiges CLEAN; der nächste Start rotiert die Epoche |
+
+Eine veraltete `<hex(name)>.*.tmp`, die ein Absturz hinterlässt, wird beim nächsten Boot unter dem Zustands-Lock aufgeräumt. Ein beliebiger SIGKILL ist von keinem Versprechen abgedeckt: Ein Kill während eines Snapshots hinterlässt höchstens eine temporäre Datei und den Dirty-Marker, und der nächste Start ist kalt. Nur die getesteten Commit-Punkte und Fehlerzeitpunkte verhalten sich fail-closed.
+
+`nginx -t` und `nginx -T` erzeugen nie einen Watchdog, registrieren keine atfork-Handler und schreiben keinen persistierten Zustand. Ein Reload behält den Namensraumzustand im Shared Memory, der Master behält seine Deskriptoren, neue Worker und Cache-Helfer schließen ihre geerbten Deskriptoren wieder, und der Watchdog wird an den neuesten Zyklus übergeben. Eine Laufzeit-Degradierung, zum Beispiel ein Watchdog, der nach einem Fork nicht neu gestartet werden kann, degradiert den Namensraum für den Rest des Laufs und widerruft die Wiederherstellung.
+
+Eine enge Ausnahme von „Persistenz stoppt nginx nie": Der Master blockiert alle Signale nur um die Erzeugung des Watchdog-Threads und stellt die vorherige Maske immer wieder her. Kann die Maske nach einem begrenzten Wiederholungsversuch immer noch nicht wiederhergestellt werden, protokolliert der Prozess `[emerg]` und beendet sich mit Status 2, weil ein Ein-Prozess-nginx, der mit blockiertem TERM/HUP weiterliefe, nie wieder gestoppt oder neu geladen werden könnte. Das ist nicht wiederherstellbarer Prozesskontrollzustand, keine Richtlinie für Persistenzfehler; gewöhnliche Watchdog-Unverfügbarkeit degradiert weiterhin und bedient weiter.
+
+<a id="mutation-commits-and-snapshots"></a>
+
+### Mutations-Commits und Snapshots
+
+Eine Generationsinvalidierung ist eine dauerhafte Sequenz, kein einzelner Speichervorgang: Sie beginnt unter dem Namensraum-Lock, erhöht die Serial, wendet die Regeländerung an (eine exakte oder Präfixregel oder den Reset des gesamten Namensraums), veröffentlicht die Generation, die die Regel für Lookups sichtbar macht, und committet. Der gemeinsame Zustand führt die Commit-Evidenz — `committed_serial`, `mutation_in_progress`, `poisoned`, sichtbar in der [Statusantwort](DIRECTIVES.de.md#cache_purge_queue_status) — und jeder Snapshot konsultiert sie vor der Veröffentlichung: Solange eine Mutation unvollendet ist, darf kein Snapshot sauber veröffentlichen. Der frühe Versuch lehnt nur ab; der endgültige Versuch lehnt ab und verriegelt `poisoned`, weil die Worker weg sind und unvollendete Evidenz einen toten Mutator bedeutet. Ein Worker, der zwischen den dauerhaften Schritten getötet wird, hinterlässt daher Evidenz, die den Dirty-Marker an Ort und Stelle hält, und der nächste Start rotiert die Epoche, statt je einen invalidierten Eintrag zu widerrufen.
+
+Die Schritte holen sich das Namensraum-Lock zwischen ihnen erneut, sodass ein mitten in der Mutation getöteter Worker das Lock freigibt, statt den Namensraum festzufahren. Ein Festschieben liegt absichtlich außerhalb des Bereichs: nginx-Mutexe für gemeinsame Zonen sind nicht robust, sodass ein Prozess, der getötet wird, während er das Aufnahme- oder Namensraum-Mutex hält, dieses Mutex bis zu einem vollständigen Neustart gesperrt lässt. Dieser Zustand wird nicht wiederhergestellt, und es wird nicht behauptet, dass er es würde; der Dirty-Marker lässt den nächsten Boot trotzdem fail-closed scheitern.
+
+<a id="trust-model"></a>
+
+### Vertrauensmodell
+
+- **Tatsächliche Privilegien, keine Etiketten.** Vertrauen wird aus der effektiven UID des Masters und dem Worker-Benutzer der Core-Konfiguration entschieden. Ein Master ohne root kann den Benutzer nicht wechseln, sodass seine Worker immer seine UID teilen; ein root-Master mit `user root` ebenso. Ein Same-UID-Master und seine Worker haben keine getrennte Vertrauensdomäne: Der Namensraum läuft nicht persistent (nichts wird wiederhergestellt oder geschrieben, frische Epoche im Arbeitsspeicher), und es gibt kein Opt-in. Ein vollständig kompromittierter gewöhnlicher Worker erhält keinen Kanal zu einem root-Master: Er hält nach `init_process` keinen Deskriptor in das Zustandsverzeichnis, kann nicht entsperren, was er nicht mehr hält, und kann das Lock nach dem Master-Exit nicht am Leben halten.
+- **Geschützte Pfade.** Das Zustandsverzeichnis, sein übergeordnetes Verzeichnis (das den Lineage-Datensatz enthält), das Kontrollverzeichnis `/var/lib/ngx-cache-purge` und sein übergeordnetes Verzeichnis sowie jeder relevante Vorfahre müssen während der gesamten Lebensdauer des Caches nicht durch einen Angreifer beschreibbar bleiben. Der Code lehnt aktuell nicht vertrauenswürdige Pfade ab; er erkennt einen vollständigen Rollback, der außerhalb der angenommenen Grenze durchgeführt wurde, nicht und kann es auch nicht. Nach jeder solchen Verletzung muss der Operator den Zustand zurücksetzen oder einen neuen Pfad verwenden (siehe [Migrationsanleitung](../MIGRATION.md#resetting-and-recovering-namespace-state) (Englisch)); eine Berechtigungsreparatur allein ist kein Wiederherstellungsverfahren, und ein nicht zurückrollbarer Vertrauensanker liegt außerhalb des Umfangs.
+- **Lineage-Integrität, keine Authentifizierung.** Der Lineage-Datensatz bindet den vollständigen Snapshot mit einer SHA-1-Kette über einen einzigen Puffer. Er erkennt einen ersetzten oder zurückgerollten Rumpf, der von innerhalb des Zustandsverzeichnisses geschrieben wurde; er ist keine Authentifizierung gegen einen bösartigen Same-UID-Schreiber, der von vornherein nie einen wiederherstellbaren Namensraum erhält.
+- **Linux-OFD-Locks.** Der Master nimmt ein exklusives Open-File-Description-Lock auf `<state-directory>/.lock` und behält die Zustandsverzeichnis- und Lock-Deskriptoren für den gesamten Lauf; Worker, Cache-Manager und Cache-Loader schließen nur geerbte Deskriptoren. OFD deckt nur das Sperren und die Lebensdauer der Open-File-Description ab und gibt keine weitergehende Plattformgarantie. Es gibt keinen Fallback auf ein Legacy-Prozesslock und keinen separaten Sperrprozess: Ohne das verankerte Deskriptor-Backend oder das OFD-Backend läuft der Namensraum nicht persistent. Ein zweiter lebender Master (Binär-Upgrade, zweiter Container) schaltet den Cache des Namensraums für diesen Lauf ab, statt zwei Schreiber zu riskieren; ein Nachfolge-Master stellt normal wieder her, sobald der letzte close des ersten Masters das Lock freigibt.
+- **Plattformbereich.** Persistenz ist für Linux mit dem deskriptorrelativen Backend und OFD-Locks implementiert. Auf anderen POSIX-Plattformen läuft ein Namensraum nicht persistent. Unter Windows werden die Vertrauensvorprüfung, das Lock, die Lineage- und Lease-Prüfungen und die Wiederherstellung auskompiliert und kein Snapshot wird wiederhergestellt; Windows liegt außerhalb des unterstützten Persistenzvertrags.
+- **Ausschlüsse.** Gemeinsamer Zustand zwischen verschiedenen Modulversionen und Netzwerkdateisysteme liegen außerhalb der vertrauenswürdigen Garantie; ein Reload, der auf ein anderes Shared-State-Layout oder einen Snapshot einer anderen Formatversion trifft, wird abgelehnt, statt interpretiert zu werden.
+
+<a id="origin-load"></a>
+
+### Origin-Last
+
+- Ein Kaltstart, aus welchem Grund auch immer (erster Start, unsauberer Shutdown, fehlgeschlagener oder nicht vertrauenswürdiger Snapshot, degradierter Lauf), ändert die Epoche: Jede vorhandene Cache-Datei des Namensraums wird unerreichbar und jede Anfrage ist am Origin ein MISS, bis der Cache wieder warm ist. Planen Sie Neustarts entsprechend und rechnen Sie mit Origin-Datenverkehr proportional zur Namensraumgröße.
+- Ein abgeschalteter Namensraum leitet jede Anfrage an den Origin durch, bis nginx neu gestartet wird; das Modul schaltet zur Laufzeit nie zurück, sodass eine flatternde Umgebung den Cache nicht ein- und ausschalten kann.
+- Eine warme Wiederherstellung behält Epoche und Regeln, aber der native Cache-Loader muss seinen eigenen Shared-Memory-Index noch von der Platte neu aufbauen, bevor HITs fortgesetzt werden. Das Modul verändert oder misst diesen Durchlauf nicht; für diese Implementierung gibt es keine Messung der HIT/MISS-Quote oder der Origin-Verstärkung nach einem Neustart.
+- Ein Persistenzfehler beim Herunterfahren kann den frühen Snapshot um bis zu etwa fünf Sekunden verzögern, bevor der endgültige Snapshot läuft. Geben Sie dem Stop-Timeout dafür Spielraum; ein Kill, der eintrifft, bevor ein Snapshot abgeschlossen ist, lässt den nächsten Start kalt sein.
 
 <a id="reading-cache-files"></a>
 
@@ -175,9 +241,29 @@ Der [Status-Endpunkt](DIRECTIVES.de.md#cache_purge_queue_status) zeigt wartende 
 | `warn` | Zu langer Schlüssel, entfernter Auftrags-Pool oder begrenzter Konfigurationswert |
 | `error` | Zugriff verweigert, Cache-Suche oder REFRESH-Profil fehlgeschlagen, Wiederholungen erschöpft; Core-Pool- oder Windows-Lesefehler |
 | `crit` | Öffnen, Metadatenabfrage, Löschen oder Verzeichnisoperation fehlgeschlagen; POSIX-Core-Lesefehler |
-| `alert` | Datei konnte nicht geschlossen werden |
-| `emerg` | Ungültige Konfiguration, inkompatibles SHM, Größenänderung oder Metadatenallokation bei Reload fehlgeschlagen |
+| `alert` | Datei konnte nicht geschlossen werden; Master und Worker mit gleicher UID (`same-uid`); keine sichere Epoche (Cache abgeschaltet); ein Snapshot, der nicht in die Shared-Memory-Zone passt; Watchdog nicht verfügbar |
+| `emerg` | Ungültige Konfiguration, inkompatibles SHM, Größenänderung oder Metadatenallokation bei Reload fehlgeschlagen; eine nicht wiederherstellbare Signalmaske, gefolgt von `exit(2)` |
 | `debug` | Zusätzlicher Anfrage- und Durchlaufkontext |
+
+Diagnosen der Namensraum-Persistenz (alle mit dem Präfix `ngx_cache_purge: ` und dem Namensraumnamen):
+
+| Meldungsthema | Stufe | Bedeutung |
+|---|---|---|
+| `master and worker processes run as the same user` | `alert` | Lauf nicht persistent, `same-uid` |
+| `cannot create state directory`, `cannot open state path`, `must be owned by the user running the nginx master`, `cannot restrict the state directory` | `warn` | Lauf nicht persistent, `state-directory`; Eigentümer und Modus korrigieren und neu starten |
+| `no fork-safe open-file-description lock backend`, `cannot open namespace lock`, `namespace lock file is not a regular file` | `warn` | Lauf nicht persistent, `state-lock` |
+| `is locked by another live nginx master` | `warn` | Cache abgeschaltet, `lock-contention`; ein zweiter Master wird nicht unterstützt |
+| `the parent directory of the state path must be owned by the user running the nginx master` | `warn` | Cache abgeschaltet, `parent-directory` |
+| `cannot precommit a running restore lease` | `alert` | Cache abgeschaltet, `control-directory` |
+| `no safe cache epoch can be established` | `alert` | Cache abgeschaltet (`no-entropy` oder unbrauchbarer Zustand); nach Behebung der Ursache neu starten |
+| `refusing to restore the persisted state` | `warn` | Kaltstart mit neuer Epoche; die Meldung nennt das Lease, den Lineage-Datensatz oder den Formatvertrag, der fehlgeschlagen ist, und das Zurücksetzen durch den Operator |
+| `was not shut down cleanly; rotating its epoch` | `warn` | Dirty-Marker gefunden; Kaltstart |
+| `running non-persistent for this run` | `warn` | Degradierter Modus mit der Ursache; die Invalidierung funktioniert im Arbeitsspeicher weiter |
+| `is draining for a shutdown snapshot; the invalidation is rejected`, `nginx is shutting down; the purge request is rejected` | `warn` | Ein spätes PURGE/REFRESH während des Herunterfahrens wurde abgelehnt |
+| `refusing to publish a clean snapshot because a generation mutation is unfinished` | `error` | Der Dirty-Marker bleibt; der nächste Start rotiert |
+| `the early shutdown snapshot attempt budget is exhausted` | `warn` | Der endgültige Snapshot versucht es einmal erneut |
+| `cannot restore the master signal mask ... exits now` | `emerg` | Der Prozess wird mit Status 2 beendet; beheben Sie die Umgebung, die `pthread_sigmask` fehlschlagen ließ |
+| `runs with its cache disabled; the purge request is refused` | `warn` | PURGE/REFRESH beantwortet mit `500 cache_unavailable` |
 
 Moduldiagnosen verwenden die nativen NGINX-Logging-Funktionen und beginnen mit `ngx_cache_purge: `. NGINX ergänzt Schweregrad, Zeitstempel, Prozess-/Thread-IDs, errno-Text und Anfrage- oder Konfigurationskontext für die konfigurierte Ausgabe. Dateisystemmeldungen nennen die tatsächlich fehlgeschlagene Operation und den Pfad in Anführungszeichen; Namespace- und REFRESH-Fehler nennen das betroffene Objekt und den Ablehnungsgrund. Für die Erfassung einen standardmäßigen NGINX-Error-Log-Parser verwenden und nach dem Meldungspräfix filtern.
 
@@ -206,6 +292,16 @@ Geprüfte Diagnosen stehen unter [Logging-Prüfungen](../../t/TESTING.md#logging
 | Client erwartet die bisherigen `412`/`404` | `cache_purge_legacy_status` entfernen; `200` mit `Cache-Purge-Code: no_match` auswerten. |
 | Vary-Varianten bleiben bestehen | `cache_purge_vary_aware` aktivieren; Primär-Purge und 511-Byte-Grenze prüfen. |
 | Angenommene Arbeit erscheint unvollständig | Aktive Aufträge, Wiederherstellung und Dateifehler prüfen. `202` ist kein Abschlussbeleg; vermutete SHM-Beschädigung erfordert Neustart. |
+| Status zeigt `persistence: "degraded"`, `degraded_reason: "same-uid"` | Master und seine Worker teilen eine UID. Lassen Sie die Worker als anderen Benutzer laufen (`user ...;` unter einem root-Master) und starten Sie neu; ein Reload bewertet nicht neu. Bis dahin funktioniert die Invalidierung im Arbeitsspeicher und jeder Neustart ist kalt. |
+| `degraded_reason: "state-directory"` | Prüfen Sie, dass das Zustandsverzeichnis existiert, ein Verzeichnis ist, dem Master-Benutzer gehört und weder für Gruppe noch andere schreibbar ist (`chown`, `chmod 0700`), und starten Sie dann neu. |
+| `degraded_reason: "state-lock"` | Die Plattform hat kein OFD-Lock-Backend, oder `.lock` ist keine reguläre, dem Master gehörende Datei mit genau einem Link und Modus `0600`. Persistenz benötigt Linux. |
+| `degraded_reason: "watchdog"` | Der Shutdown-Watchdog konnte nicht angelegt oder neu gestartet werden. Frühe Snapshots sind nicht verfügbar; der endgültige Snapshot läuft weiterhin. Prüfen Sie den vorangehenden `alert` auf `pthread_create`-, `pthread_atfork`- oder Signalmaskenfehler. |
+| `persistence: "disabled"`, jede Anfrage ist am Origin ein MISS | Lesen Sie `degraded_reason`: `no-entropy` (Zufälligkeit des Betriebssystems), `lock-contention` (ein zweiter lebender Master), `parent-directory` (übergeordnetes Verzeichnis des Zustandsverzeichnisses korrigieren), `control-directory` (`/var/lib/ngx-cache-purge` und sein übergeordnetes Verzeichnis korrigieren) oder `state-directory` (ein Marker konnte nicht dauerhaft gemacht werden). Beheben Sie die Ursache und starten Sie neu; nichts schaltet das Caching zur Laufzeit wieder ein. |
+| Alles ist nach einem Neustart ein MISS | Nach einem Kaltstart zu erwarten: Ein unsauberer Shutdown, ein fehlgeschlagener oder nicht vertrauenswürdiger Snapshot oder ein vorheriger degradierter Lauf rotiert die Epoche. Prüfen Sie das Protokoll auf `was not shut down cleanly` oder `refusing to restore` und die Statusantwort auf einen degradierten Modus. |
+| `committed_serial` hinter `serial` oder `mutation_in_progress: true` in der Statusantwort | Eine Mutation ist in Arbeit; die Felder verschwinden, sobald sie committet. Bleiben sie, ist ein Worker zwischen den Mutationsschritten gestorben: Jeder Snapshot verweigert die saubere Veröffentlichung und der nächste Start rotiert die Epoche. |
+| `poisoned: true` in der Statusantwort | Der endgültige Shutdown-Snapshot hat eine unvollendete Mutation gefunden (ein toter Mutator). Der nächste Start rotiert die Epoche; außer der Origin-Last eines Kaltstarts ist nichts zu tun. |
+| PURGE oder REFRESH bekommt während eines Herunterfahrens keine Antwort | Erwartet: Sobald der frühe Snapshot begonnen hat, werden Invalidierungen abgelehnt und protokolliert. Nach dem Neustart erneut versuchen. |
+| PURGE oder REFRESH liefert `500 cache_unavailable` | Der Cache des Namensraums ist abgeschaltet; siehe die Zeile `persistence: "disabled"`. |
 
 ---
 
@@ -262,6 +358,6 @@ Strenge Builds, Sanitizer, Valgrind, Plattformjobs und Berichte beschreibt [`t/T
 - PURGE-Endpunkte mit `allow`- / `deny`-Direktiven oder einer Authentifizierung auf dem Upstream beschränken. Niemals öffentlich zugänglich machen.
 - `cache_purge_queue_size` passend zum Datenverkehr festlegen, um den Shared-Memory-Verbrauch bei Anfragestürmen zu begrenzen.
 - Purge-Locations gegebenenfalls mit `limit_req` kombinieren, um PURGE-Anfragen unabhängig vom normalen Datenverkehr zu begrenzen.
-- Generationsmodus: Das Zustandsverzeichnis muss dem Benutzer gehören, unter dem der nginx-Master läuft, und darf weder für dessen Gruppe noch für andere beschreibbar sein. Der Master legt es mit Modus `0700` an, nginx übergibt es nicht an den Worker-Benutzer, und bei falschem Eigentümer oder Modus schlägt der Start mit `[emerg]` fehl. Ein Verzeichnis, das eine ältere Version dem Worker-Benutzer zugeordnet hat, muss einmalig wieder dem Master-Benutzer zugewiesen werden. Der Snapshot enthält eine CRC32-Prüfsumme, die Beschädigungen, nicht aber Fälschungen erkennt; Schreibzugriff auf das Verzeichnis bedeutet daher Kontrolle darüber, welche Cache-Einträge erreichbar bleiben. Die Dateien darin werden mit Modus `0600` erstellt. Die Prüfungen von Eigentümer und Modus trennen den Master nur von Workern, die unter einem anderen Benutzer laufen. Haben Master und Worker dieselbe UID (rootless nginx oder `user root`), lässt sich nicht feststellen, wer eine Zustandsdatei geschrieben hat: Ein Worker kann Epoche, Regeln und CRC32 fälschen und dadurch bereits invalidierte Einträge wieder erreichbar machen. Verlassen Sie sich in dieser Bereitstellung nicht auf den persistenten Zustand; sie wird nicht unterstützt. Eine neue Epoche wird vor ihrer Verwendung zusammen mit dem Verzeichnis per `fsync` synchronisiert; schlägt dies fehl, wird der Start abgebrochen, statt eine wiederverwendete Epoche zu riskieren.
+- Generationsmodus: Das Zustandsverzeichnis muss dem Benutzer gehören, unter dem der nginx-Master läuft, und darf weder für dessen Gruppe noch für andere beschreibbar sein, und Persistenz erfordert unter Linux verschiedene Master- und Worker-Benutzer. Ein Verstoß, eine Same-UID-Bereitstellung, ein zweiter lebender Master oder ein fehlender OS-CSPRNG degradiert oder schaltet den Namensraum mit einem sichtbaren Status und Protokoll ab, statt nginx zu stoppen; siehe das [Vertrauensmodell](#trust-model) und die [Ursachentabelle](DIRECTIVES.de.md#namespace-degraded-and-disabled-modes). Halten Sie den Kontrollpfad, den Zustandspfad und jeden Vorfahren während der Lebensdauer des Caches nicht durch einen Angreifer beschreibbar, und [setzen Sie den Zustand](../MIGRATION.md#resetting-and-recovering-namespace-state) (Englisch) nach jeder Verletzung zurück: Das Modul lehnt aktuell nicht vertrauenswürdige Pfade ab, kann aber keinen historischen Rollback erkennen.
 - Generationsmodus: Jeder unterschiedliche PURGE-Selektor kann Regeln hinzufügen, und ein Selektor darf bis zu 8096 Bytes lang sein. Wird `cache_purge_namespace` ausgeschöpft, wird der Namespace zurückgesetzt, alle seine Einträge werden invalidiert und `507` zurückgegeben. Beschränken Sie, wer PURGE und REFRESH senden darf, und alarmieren Sie bei einem steigenden `full`-Zähler in der Statusantwort.
 

@@ -10,7 +10,7 @@ Una **tarea** es una operación con comodín o `purge_all`. Un **lote** es el n�
 
 Con generaciones, un barrido físico por ruta y espacio de nombres agrupa todas las invalidaciones aceptadas. Las páginas REFRESH son operaciones HTTP separadas, no tareas de la cola de purga.
 
-El estado del espacio de nombres se guarda al apagar ordenadamente, de modo que un reinicio planificado reutiliza la época y las reglas; una ejecución sin hook de apagado deja un marcador y el siguiente arranque rota la época.
+Un espacio de nombres agrupa claves que comparten reglas de invalidación. Su época, sus contadores de generación y sus reglas viven en la memoria compartida. Un reinicio completo restablecería cada clave a la generación 1 y haría inalcanzable cada archivo de caché existente, así que el módulo puede persistirlas en un directorio de estado y restaurarlas en el siguiente arranque, pero solo cuando el estado persistido es de confianza de forma demostrable. Compartir un espacio de nombres entre rutas de caché comparte la invalidación, mientras que la limpieza solo afecta a la ruta señalada. Véase [ajuste del rendimiento](#performance-tuning) antes del despliegue.
 
 | Petición y configuración | Recorrido de archivos | Finalización HTTP |
 |---|---|---|
@@ -51,6 +51,72 @@ Los diseños internos de la cola no son una ABI de actualización. Cambiar a una
 El borrado es best effort. `202` confirma aceptación, no borrado; una pasada completa no es una instantánea atómica. Peticiones concurrentes pueden crear entradas durante o después; los errores se registran. Comodines y purgas completas eliminan archivos sin actualizar síncronamente todos los nodos nativos. Las operaciones exactas y Vary invalidan los nodos coincidentes.
 
 Las pasadas fallidas se repiten a los 100 ms, 1 s y 10 s, como máximo tres veces. Las tareas diferidas conservan su plaza de admisión/deduplicación y permiten otras tareas. Un PURGE nuevo reinicia la ventana. Tras agotar intentos se retira la tarea y se registra un error; consulte `cleanup.exhausted` y repita tras reparar el almacenamiento. La invalidación por generaciones sigue siendo efectiva aunque falle el borrado. Archivos ausentes son carreras esperadas; los malformados se omiten sin reintentos infinitos.
+
+<a id="the-clean-restart-contract"></a>
+
+### El contrato de reinicio limpio
+
+El contrato es: restaurar solo lo de confianza; en caso contrario, arrancar en frío; nunca resucitar.
+
+- **Arranque en frío.** Un arranque que no encuentra una instantánea de confianza comienza con una época nueva de diez dígitos del CSPRNG del sistema operativo. Cada archivo de caché existente del espacio de nombres sigue inalcanzable hasta que se vuelve a solicitar, de modo que el origen ve fallos de caché para todo el espacio de nombres hasta que la caché esté caliente. Las entradas invalidadas nunca vuelven: sus archivos llevan la época antigua o una generación por debajo de la línea base restaurada.
+- **Restauración en caliente.** El master restaura `<hex(name)>.state` solo cuando se cumplen todas estas condiciones: no hay marcador dirty `<hex(name)>.running`; un lease de restauración CLEAN en `/var/lib/ngx-cache-purge` que nombra exactamente esta ruta de estado, esta época, este serial y esta línea base; un directorio padre del directorio de estado que pertenezca al master y no sea escribible por grupo ni por otros; una instantánea y un registro de linaje que sean archivos normales propiedad del master con un único enlace y sin permisos para grupo ni otros; un registro de linaje cuyo digest SHA-1 de los bytes completos de la instantánea y de sus campos de cabecera coincida; y una instantánea que pase la validación completa de formato en un modelo temporal privado antes de tocar ningún estado compartido. Cualquier fallo se registra con su motivo y el espacio de nombres arranca en frío; nada se restaura parcialmente.
+- **El estado no fiable nunca resucita.** Una ejecución degradada revoca la restauración automática antes de servir envenenando el registro de linaje; una ejecución que no puede publicar un lease RUNNING antes de su primera mutación no cachea en absoluto. El módulo nunca borra la instantánea ni el registro de linaje.
+- **Sin época segura, no hay caché.** Cuando no puede establecerse una época segura —sin aleatoriedad del sistema operativo, con un directorio de estado que no puede usarse de forma duradera, con un segundo master vivo reteniendo el bloqueo, o con un padre de linaje o un directorio de control no fiables—, la caché del espacio de nombres se desactiva y cada petición pasa al origen hasta que nginx se reinicia. No hay repuesta a un contador predecible.
+- **La persistencia nunca detiene nginx.** Cada caso anterior se registra y se muestra en la [respuesta de estado](DIRECTIVES.es.md#cache_purge_queue_status) como `persistence: degraded` o `disabled` con un `degraded_reason`; véase la [tabla de motivos](DIRECTIVES.es.md#namespace-degraded-and-disabled-modes).
+
+<a id="shutdown-early-and-final-snapshots"></a>
+
+### Apagado: instantáneas tempranas y finales
+
+| Despliegue | Qué ocurre con SIGTERM/SIGQUIT | Tras un kill forzado |
+|---|---|---|
+| Master en primer plano (`daemon off`, por ejemplo un contenedor que ejecuta nginx en primer plano) y modo de proceso único | Un hilo watchdog propiedad del master observa el apagado y toma una instantánea temprana acotada y de mejor esfuerzo mientras los workers aún están saliendo; la salida final del master vuelve a confirmar | El CLEAN temprano sobrevive si se completó; si no, el marcador dirty permanece y el siguiente arranque es en frío |
+| `daemon on` por defecto | El fork del demonio ocurre antes del `init_module` del módulo, así que no se retiene ningún watchdog; solo confirma la salida final del master | El siguiente arranque es en frío |
+
+La instantánea temprana está acotada: como máximo 50 intentos separados por unos 100 ms (aproximadamente cinco segundos), sin reintento sin límite y sin E/S de archivo en el manejador de señales. El primer intento marca el espacio de nombres como draining: toda invalidación PURGE o REFRESH posterior se rechaza y se registra, y el cliente no recibe respuesta de éxito, de modo que ninguna mutación puede seguir a la instantánea que retira el marcador dirty.
+
+Ambas instantáneas usan un único orden de publicación: instantánea → registro de linaje de confianza → lease CLEAN → retirada del marcador running con el fsync de su directorio. Cada ventana —escritura, fsync, close, rename, fsync de directorio, publicación de linaje o lease, retirada del marcador— falla de forma cerrada (fail-closed): el marcador dirty permanece o se restaura, y una publicación fallida nunca declara un estado limpio confirmado.
+
+| Instantánea temprana | Instantánea final | Resultado para el siguiente arranque |
+|---|---|---|
+| ok | ok | reinicio CLEAN normal |
+| ok | fallo | el CLEAN temprano se conserva; el marcador dirty no se recrea |
+| fallo | ok | la instantánea final lo cubre |
+| fallo | fallo | ningún CLEAN de confianza; el siguiente arranque rota la época |
+
+Un `<hex(name)>.*.tmp` obsoleto dejado por un fallo se barre en el siguiente arranque bajo el bloqueo de estado. Un SIGKILL arbitrario no está cubierto por ninguna promesa: un kill durante una instantánea deja como máximo un archivo temporal y el marcador dirty, y el siguiente arranque es en frío. Solo los puntos de confirmación y los instantes de fallo probados son fail-closed.
+
+`nginx -t` y `nginx -T` nunca crean un watchdog, registran manejadores atfork ni escriben estado persistido. Un reload conserva el estado del espacio de nombres en la memoria compartida, el master conserva sus descriptores, los workers y ayudantes de caché nuevos vuelven a cerrar sus descriptores heredados, y el watchdog se entrega al ciclo más reciente. Una degradación en tiempo de ejecución, por ejemplo un watchdog que no puede reiniciarse tras un fork, degrada el espacio de nombres durante el resto de la ejecución y revoca la restauración.
+
+Una excepción estrecha a «la persistencia nunca detiene nginx»: el master bloquea todas las señales solo en torno a la creación del hilo watchdog y siempre restaura la máscara anterior. Si la máscara sigue sin poder restaurarse tras un reintento acotado, el proceso registra `[emerg]` y sale con estado 2, porque un nginx de proceso único que siguiera ejecutándose con TERM/HUP bloqueados nunca podría detenerse ni recargarse de nuevo. Esto es estado de control de proceso no recuperable, no una política de fallo de persistencia; la indisponibilidad ordinaria del watchdog sigue degradando y sirviendo.
+
+<a id="mutation-commits-and-snapshots"></a>
+
+### Confirmaciones de mutación e instantáneas
+
+Una invalidación de generación es una secuencia duradera, no un único almacenamiento: comienza bajo el bloqueo del espacio de nombres, avanza el serial, aplica el cambio de regla (una regla exacta o de prefijo o el reinicio de todo el espacio), publica la generación que hace visible la regla para las búsquedas y confirma. El estado compartido registra la evidencia de confirmación —`committed_serial`, `mutation_in_progress`, `poisoned`, visibles en la [respuesta de estado](DIRECTIVES.es.md#cache_purge_queue_status)— y cada instantánea la consulta antes de publicarse: mientras una mutación esté sin terminar, ninguna instantánea puede publicarse limpia. El intento temprano solo se rechaza; el intento final se rechaza y fija `poisoned`, porque los workers ya no están y la evidencia sin terminar significa un mutador muerto. Un worker matado entre los pasos duraderos deja por tanto evidencia que mantiene el marcador dirty en su sitio, y el siguiente arranque rota la época en lugar de revocar jamás una entrada invalidada.
+
+Los pasos vuelven a adquirir el bloqueo del espacio de nombres entre sí, de modo que un worker matado a mitad de una mutación libera el bloqueo en lugar de bloquear el espacio de nombres. Un bloqueo permanente queda fuera de alcance por diseño: los mutex de zona compartida de nginx no son robustos, así que un proceso matado mientras retiene el mutex de admisión o el del espacio de nombres deja ese mutex bloqueado hasta un reinicio completo. Ese estado no se recupera ni se afirma que se recupere; el marcador dirty sigue haciendo que el siguiente arranque falle de forma cerrada.
+
+<a id="trust-model"></a>
+
+### Modelo de confianza
+
+- **Privilegios reales, no etiquetas.** La confianza se decide a partir del UID efectivo del master y del usuario worker de la configuración core. Un master que no es root no puede cambiar de usuario, así que sus workers comparten siempre su UID; un master root con `user root` también lo comparte. Un master y unos workers con el mismo UID no tienen dominio de confianza separado: el espacio de nombres se ejecuta sin persistencia (no se restaura ni se escribe nada, época nueva en memoria) y no existe opt-in. Un worker ordinario totalmente comprometido no obtiene ningún canal hacia un master root: no retiene ningún descriptor hacia el directorio de estado tras `init_process`, no puede desbloquear lo que ya no retiene y no puede mantener vivo el bloqueo tras la salida del master.
+- **Rutas protegidas.** El directorio de estado, su directorio padre (que contiene el registro de linaje), el directorio de control `/var/lib/ngx-cache-purge` y su padre, y cada antecesor relevante deben seguir sin ser escribibles por un atacante durante toda la vida de la caché. El código rechaza las rutas que actualmente no son de confianza; no detecta, y no puede detectar, una reversión completa realizada fuera del límite asumido. Tras cualquier violación de este tipo el operador debe restablecer el estado o usar una ruta nueva (véase la [guía de migración](../MIGRATION.md#resetting-and-recovering-namespace-state) (en inglés)); reparar permisos por sí solo no es un procedimiento de recuperación, y un ancla de confianza no reversible queda fuera del alcance.
+- **Integridad de linaje, no autenticación.** El registro de linaje vincula la instantánea completa con una cadena SHA-1 de un solo búfer. Detecta un cuerpo reemplazado o revertido escrito desde dentro del directorio de estado; no es autenticación frente a un escritor malicioso con el mismo UID, que de entrada nunca obtiene un espacio de nombres restaurable.
+- **Bloqueos OFD de Linux.** El master toma un bloqueo exclusivo open-file-description sobre `<state-directory>/.lock` y conserva los descriptores del directorio de estado y del bloqueo durante toda la ejecución; los workers, el gestor de caché y el cargador de caché solo cierran descriptores heredados. OFD cubre únicamente el bloqueo y la vida útil de la descripción de archivo abierta, y no da ninguna garantía de plataforma más amplia. No hay repuesta a un bloqueo de proceso heredado ni un proceso de bloqueo separado: sin el backend de descriptor anclado o el backend OFD el espacio de nombres se ejecuta sin persistencia. Un segundo master vivo (actualización binaria, segundo contenedor) desactiva la caché del espacio de nombres para esa ejecución en lugar de arriesgar dos escritores; un master sucesor restaura con normalidad en cuanto el último close del primer master libera el bloqueo.
+- **Ámbito de plataforma.** La persistencia está implementada para Linux con el backend relativo al descriptor y bloqueos OFD. En otras plataformas POSIX un espacio de nombres se ejecuta sin persistencia. En Windows la comprobación previa de confianza, el bloqueo, las comprobaciones de linaje y lease y la restauración se excluyen en compilación y no se restaura ninguna instantánea; Windows queda fuera del contrato de persistencia soportado.
+- **Exclusiones.** El estado compartido entre versiones distintas del módulo y los sistemas de archivos de red quedan fuera de la garantía de confianza; un reload que encuentra otra disposición de estado compartido o una instantánea de otra versión de formato se rechaza en lugar de interpretarse.
+
+<a id="origin-load"></a>
+
+### Carga del origen
+
+- Un arranque en frío, por cualquier motivo (primer arranque, apagado sucio, instantánea fallida o no fiable, ejecución degradada), cambia la época: cada archivo de caché existente del espacio de nombres pasa a ser inalcanzable y cada petición es un fallo de caché en el origen hasta que la caché vuelve a estar caliente. Programe los reinicios en consecuencia y espere tráfico al origen proporcional al tamaño del espacio de nombres.
+- Un espacio de nombres desactivado pasa cada petición al origen hasta que nginx se reinicia; el módulo nunca vuelve atrás en tiempo de ejecución, de modo que un entorno oscilante no puede encender y apagar la caché.
+- Una restauración en caliente conserva la época y las reglas, pero el cargador de caché nativo sigue teniendo que reconstruir su propio índice en memoria compartida desde disco antes de que se reanuden los aciertos. El módulo no altera ni mide ese paso; no existe ninguna medición de aciertos/fallos ni de amplificación del origen tras un reinicio para esta implementación.
+- Un fallo de persistencia durante el apagado puede retrasar la instantánea temprana hasta unos cinco segundos antes de que se ejecute la instantánea final. Deje margen al tiempo de espera de parada; un kill que llega antes de que se complete cualquier instantánea deja el siguiente arranque en frío.
 
 <a id="reading-cache-files"></a>
 
@@ -175,9 +241,29 @@ Configure `cache_purge_traffic_class` en el contexto `http`. La variable se actu
 | `warn` | Clave demasiado larga, pool retirado o ajuste limitado |
 | `error` | Acceso denegado, fallo de búsqueda/perfil REFRESH, reintentos agotados; fallo de pool nativo o lectura Windows |
 | `crit` | Fallo de apertura/stat/borrado o directorio; lectura POSIX nativa |
-| `alert` | Fallo de cierre de archivo |
-| `emerg` | Configuración inválida, SHM incompatible, redimensionamiento o fallo de reserva de metadatos en reload |
+| `alert` | Fallo de cierre de archivo; master y workers con el mismo UID (`same-uid`); ninguna época segura (caché desactivada); una instantánea que no cabe en la zona compartida; watchdog no disponible |
+| `emerg` | Configuración inválida, SHM incompatible, redimensionamiento o fallo de reserva de metadatos en el reload; una máscara de señal no restaurable, seguida de `exit(2)` |
 | `debug` | Contexto adicional de petición y recorrido |
+
+Diagnósticos de persistencia del espacio de nombres (todos con el prefijo `ngx_cache_purge: ` y el nombre del espacio de nombres):
+
+| Tema del mensaje | Nivel | Significado |
+|---|---|---|
+| `master and worker processes run as the same user` | `alert` | Ejecución sin persistencia, `same-uid` |
+| `cannot create state directory`, `cannot open state path`, `must be owned by the user running the nginx master`, `cannot restrict the state directory` | `warn` | Ejecución sin persistencia, `state-directory`; corrija propietario y modo y reinicie |
+| `no fork-safe open-file-description lock backend`, `cannot open namespace lock`, `namespace lock file is not a regular file` | `warn` | Ejecución sin persistencia, `state-lock` |
+| `is locked by another live nginx master` | `warn` | Caché desactivada, `lock-contention`; no se admite un segundo master |
+| `the parent directory of the state path must be owned by the user running the nginx master` | `warn` | Caché desactivada, `parent-directory` |
+| `cannot precommit a running restore lease` | `alert` | Caché desactivada, `control-directory` |
+| `no safe cache epoch can be established` | `alert` | Caché desactivada (`no-entropy` o estado no utilizable); reinicie tras corregir la causa |
+| `refusing to restore the persisted state` | `warn` | Arranque en frío con una época nueva; el mensaje nombra el lease, el linaje o el contrato de formato que falló y el restablecimiento por el operador |
+| `was not shut down cleanly; rotating its epoch` | `warn` | Marcador dirty encontrado; arranque en frío |
+| `running non-persistent for this run` | `warn` | Modo degradado con el motivo; la invalidación sigue funcionando en memoria |
+| `is draining for a shutdown snapshot; the invalidation is rejected`, `nginx is shutting down; the purge request is rejected` | `warn` | Un PURGE/REFRESH tardío durante el apagado fue rechazado |
+| `refusing to publish a clean snapshot because a generation mutation is unfinished` | `error` | El marcador dirty se conserva; el siguiente arranque rota |
+| `the early shutdown snapshot attempt budget is exhausted` | `warn` | La instantánea final reintenta una vez |
+| `cannot restore the master signal mask ... exits now` | `emerg` | El proceso sale con estado 2; corrija el entorno que hizo fallar a `pthread_sigmask` |
+| `runs with its cache disabled; the purge request is refused` | `warn` | PURGE/REFRESH respondió `500 cache_unavailable` |
 
 Los diagnósticos usan funciones nativas NGINX y empiezan por `ngx_cache_purge: `. NGINX aporta nivel, tiempo, IDs de proceso/hilo, errno y contexto de petición/configuración. Los errores de archivos indican operación real y ruta entre comillas; namespace y REFRESH identifican objeto y motivo del rechazo. Use un analizador estándar de error log y filtre el prefijo.
 
@@ -206,6 +292,16 @@ Consulte [pruebas de log](../../t/TESTING.md#logging-contracts) para los diagnó
 | El cliente espera los antiguos `412`/`404` | Elimine `cache_purge_legacy_status`; procese `200` con `Cache-Purge-Code: no_match`. |
 | Quedan variantes Vary | Active `cache_purge_vary_aware`; revise resultado principal y límite de 511 bytes. |
 | Trabajo aceptado parece incompleto | Revise activos, recuperación y errores. `202` no confirma finalización; posible corrupción SHM exige reinicio. |
+| El estado muestra `persistence: "degraded"`, `degraded_reason: "same-uid"` | El master y sus workers comparten un UID. Ejecute los workers como otro usuario (`user ...;` bajo un master root) y reinicie; un reload no reevalúa. Hasta entonces la invalidación funciona en memoria y cada reinicio es en frío. |
+| `degraded_reason: "state-directory"` | Compruebe que el directorio de estado existe, es un directorio, pertenece al usuario del master y no es escribible por grupo ni por otros (`chown`, `chmod 0700`), y luego reinicie. |
+| `degraded_reason: "state-lock"` | La plataforma no tiene backend de bloqueo OFD, o `.lock` no es un archivo normal propiedad del master con un único enlace y modo `0600`. La persistencia necesita Linux. |
+| `degraded_reason: "watchdog"` | El watchdog de apagado no pudo crearse o reiniciarse. Las instantáneas tempranas no están disponibles; la instantánea final sigue ejecutándose. Compruebe el `alert` anterior por errores de `pthread_create`, `pthread_atfork` o de máscara de señal. |
+| `persistence: "disabled"`, cada petición es un fallo de caché en el origen | Lea `degraded_reason`: `no-entropy` (aleatoriedad del sistema operativo), `lock-contention` (un segundo master vivo), `parent-directory` (corrija el padre del directorio de estado), `control-directory` (corrija `/var/lib/ngx-cache-purge` y su padre) o `state-directory` (un marcador no pudo hacerse duradero). Corrija la causa y reinicie; nada reactiva la caché en tiempo de ejecución. |
+| Todo es un fallo de caché tras un reinicio | Esperado tras un arranque en frío: un apagado sucio, una instantánea fallida o no fiable, o una ejecución degradada previa rota la época. Compruebe en el registro `was not shut down cleanly` o `refusing to restore`, y en la respuesta de estado un modo degradado. |
+| `committed_serial` va por detrás de `serial` o `mutation_in_progress: true` en la respuesta de estado | Hay una mutación en curso; los campos desaparecen en cuanto se confirma. Si persisten, un worker murió entre los pasos de la mutación: cada instantánea se niega a publicarse limpia y el siguiente arranque rota la época. |
+| `poisoned: true` en la respuesta de estado | La instantánea final de apagado encontró una mutación sin terminar (un mutador muerto). El siguiente arranque rota la época; no hace falta ninguna acción más allá de la carga del origen de un arranque en frío. |
+| PURGE o REFRESH no obtiene respuesta durante un apagado | Esperado: una vez iniciada la instantánea temprana, las invalidaciones se rechazan y se registran. Reintente tras el reinicio. |
+| PURGE o REFRESH devuelve `500 cache_unavailable` | La caché del espacio de nombres está desactivada; véase la fila `persistence: "disabled"`. |
 
 ---
 
@@ -262,6 +358,6 @@ Consulte [`t/TESTING.md`](../../t/TESTING.md) para compilaciones estrictas, sani
 - Restrinja los endpoints PURGE con directivas `allow` / `deny` o una capa de autenticación en el upstream. Nunca los exponga públicamente.
 - Configure `cache_purge_queue_size` según el tráfico para limitar el consumo de memoria compartida durante ráfagas de solicitudes.
 - Considere combinar las locations de purge con `limit_req` para limitar las solicitudes PURGE independientemente del tráfico normal.
-- Modo de generación: el directorio de estado debe pertenecer al usuario que ejecuta el master de nginx y no debe ser escribible por su grupo ni por otros usuarios. El master lo crea con modo `0700`, nginx no lo entrega al usuario de los workers y el arranque falla con `[emerg]` si el propietario o los permisos son incorrectos. Devuelva una sola vez al usuario del master cualquier directorio que una versión anterior dejara a nombre del usuario de los workers. El snapshot contiene un CRC32 que detecta corrupción, pero no falsificaciones; por tanto, quien pueda escribir en el directorio controla qué entradas de la caché siguen siendo accesibles. Los archivos que contiene se crean con modo `0600`. Las comprobaciones de propietario y modo solo distinguen el master de los workers cuando se ejecutan con usuarios diferentes. Si el master y sus workers comparten el mismo UID (nginx rootless o `user root`), no se puede saber quién escribió un archivo de estado: un worker puede falsificar la época, las reglas y el CRC32 y volver a hacer accesibles entradas invalidadas. No confíe en el estado persistente en ese despliegue; no es una configuración admitida. La nueva época se sincroniza con `fsync`, junto con el directorio, antes de usarla; si falla, el arranque falla en lugar de arriesgarse a reutilizar una época.
+- Modo de generación: el directorio de estado debe pertenecer al usuario que ejecuta el master de nginx y no debe ser escribible por su grupo ni por otros, y la persistencia requiere usuarios distintos para master y workers en Linux. Una violación, un despliegue con el mismo UID, un segundo master vivo o un CSPRNG del sistema operativo ausente degrada o desactiva el espacio de nombres con un estado y un registro visibles en lugar de detener nginx; véase el [modelo de confianza](#trust-model) y la [tabla de motivos](DIRECTIVES.es.md#namespace-degraded-and-disabled-modes). Mantenga la ruta de control, la ruta de estado y cada antecesor sin ser escribibles por un atacante durante la vida de la caché, y [restablezca el estado](../MIGRATION.md#resetting-and-recovering-namespace-state) (en inglés) tras cualquier violación: el módulo rechaza las rutas que actualmente no son de confianza pero no puede detectar una reversión histórica.
 - Modo de generación: cada selector PURGE distinto puede añadir reglas y un selector puede medir hasta 8096 bytes. Agotar `cache_purge_namespace` reinicia el espacio de nombres, invalida todas sus entradas y devuelve `507`. Restrinja quién puede enviar PURGE y REFRESH, y genere una alerta si aumenta el contador `full` de la respuesta de estado.
 

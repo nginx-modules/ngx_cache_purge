@@ -241,12 +241,18 @@ location = /cache_purge_queue_status {
 | Campo | Tipo / unidade | Significado |
 |---|---|---|
 | `name` | String | Nome do namespace no prefixo da chave de cache `p4:<name>:` |
-| `epoch` | String / 10 dígitos | Época atual do namespace; uma reinicialização completa cria outra |
+| `epoch` | String / 10 dígitos | Época do estado atual do namespace; mantida após um reinício limpo e confiável e rotacionada caso contrário |
 | `baseline` | String / 16 dígitos hexadecimais em minúsculas | Geração das chaves que nenhuma regra elevou; uma invalidação de todo o namespace a define como `serial` |
 | `serial` | String / 16 dígitos hexadecimais em minúsculas | Número de sequência que começa em 1 e avança a cada invalidação publicada nesta época |
-| `rules` | Booleano | `true` quando existem regras exatas ou de prefixo; uma invalidação de todo o namespace as remove, inclusive quando a falta de memória compartilhada amplia a invalidação |
+| `committed_serial` | String / 16 dígitos hexadecimais em minúsculas | Presente apenas enquanto a evidência está "alta" (veja abaixo): número de sequência da última invalidação totalmente confirmada; um snapshot se recusa a ser publicado limpo enquanto este valor estiver atrás de `serial` ou houver uma mutação em andamento, de modo que uma mutação interrompida nunca fica atrás de um lease limpo |
+| `mutation_in_progress` | Booleano | Presente apenas enquanto a evidência está alta: `true` enquanto uma invalidação está entre seus passos de mutação duráveis; o namespace continua servindo, mas nenhum snapshot pode ser publicado limpo até a mutação ser confirmada |
+| `poisoned` | Booleano | Presente apenas enquanto a evidência está alta: `true` assim que o snapshot final de desligamento observou uma mutação inacabada (um mutador morto): todo snapshot desta execução se recusa a ser publicado limpo e o próximo início rotaciona em vez de restaurar |
+| `full` | Inteiro / eventos | Falhas de alocação de regras que redefiniram este namespace; diferente de zero significa que `cache_purge_namespace` foi esgotado |
+| `rules` | Booleano | `true` enquanto uma invalidação exata ou por prefixo está ativa, até a próxima invalidação de todo o namespace (a pressão de memória compartilhada também pode ampliar uma invalidação para todo o namespace) |
+| `persistence` | String | Presente apenas quando a execução não é totalmente persistente: `degraded` executa sem persistência (época em memória), `disabled` executa com o cache desligado e encaminha cada requisição à origem |
+| `degraded_reason` | String | Presente com `persistence`: `same-uid` (master e workers compartilham um UID), `state-directory` (o diretório de estado, um marcador dirty ou um marcador de época não puderam ser criados, verificados ou comprovados duráveis), `state-lock` (sem backend de bloqueio OFD, ou o arquivo de bloqueio não é um arquivo regular confiável), `lock-contention` (outro master vivo mantém o bloqueio; o cache está desligado), `snapshot-io` (o snapshot persistido não pôde ser carregado), `no-entropy` (o CSPRNG do sistema operacional estava indisponível; o cache está desligado), `watchdog` (snapshots antecipados de desligamento indisponíveis), `parent-directory` (o diretório pai do registro de linhagem não é privado do master; o cache está desligado), `control-directory` (um lease de restauração em execução não pôde ser publicado no diretório de controle; o cache está desligado). Veja [modos degradado e desativado](#namespace-degraded-and-disabled-modes) |
 
-`baseline` e `serial` têm a mesma largura fixa da geração na chave de cache e podem ser comparados como strings. `namespaces_complete` é `false` quando a lista é truncada para caber na resposta. As entradas retornadas continuam utilizáveis; um namespace ausente é desconhecido. Veja [leitura de arquivos de cache no modo de gerações](OPERATIONS.pt-BR.md#reading-cache-files).
+Os três campos de evidência de mutação são omitidos sempre que apenas repetiriam o padrão saudável (um namespace totalmente confirmado), exatamente como os campos degradados; aparecem assim que um deles é `true`, há uma mutação em andamento ou `committed_serial` está atrás de `serial`. `baseline` e `serial` têm a mesma largura fixa da geração na chave de cache e podem ser comparados como strings. `namespaces_complete` é `false` quando a lista é truncada para caber na resposta. As entradas retornadas continuam utilizáveis; um namespace ausente é desconhecido. Veja [leitura de arquivos de cache no modo de gerações](OPERATIONS.pt-BR.md#reading-cache-files).
 
 `pending.full` conta operações de cache inteiro; um curinga cuja chave é `*` constitui outro tipo. `active` inclui espera por pool, excluída de `queue.size` e `pending.total`, mas que ocupa capacidade de admissão.
 
@@ -311,9 +317,78 @@ Default: none
 Context: http
 ```
 
-Declara um namespace de gerações antes das vinculações em locations. Nomes contêm 1–32 letras ASCII, dígitos, `_` ou `-`; SHM exige pelo menos oito páginas nativas. Use um diretório de estado persistente exclusivo, fora das raízes de cache e temporários. O núcleo cria um marcador persistente exclusivo para reservar uma época de reinício. Preserve esses pequenos arquivos enquanto o cache correspondente puder existir: apagar o estado e manter o cache permite reutilizar épocas obsoletas. Não há garantia de durabilidade contra perda de energia/fsync. Reload normal preserva época e regras; mudar tamanho/caminho ou remover namespace exige reinício completo. Namespace e fila têm tamanhos SHM independentes.
+Agrupa chaves lógicas que compartilham regras de invalidação. Declare o namespace antes de usá-lo em `cache_purge_key`. Seu nome deve conter 1–32 letras ASCII, dígitos, `_` ou `-`. O tamanho da memória compartilhada deve ser de pelo menos oito páginas de memória; esta alocação é separada da fila de limpeza, e declarar um namespace também cria a fila de tarefas. Cada namespace deve usar um diretório de estado distinto: uma grafia duplicada é rejeitada em tempo de configuração, e dois namespaces que resolvem para o mesmo diretório (por um link simbólico ou um bind mount) abortam a inicialização com um rollback. Mudar o tamanho, o caminho ou o nome, ou adicionar ou remover um namespace, exige um reinício completo; um reload que tenta isso é recusado e a configuração antiga continua servindo.
 
-O diretório de estado deve pertencer ao usuário que executa o master do nginx e não pode permitir gravação pelo grupo nem por outros usuários. O master o cria com modo `0700`, o nginx não o entrega ao usuário dos workers e a inicialização falha com `[emerg]` se o proprietário ou o modo estiver incorreto. Devolva uma vez ao usuário do master qualquer diretório que uma versão anterior tenha deixado pertencendo ao usuário dos workers. O snapshot contém um CRC32 que detecta corrupção, mas não falsificação; portanto, quem pode gravar no diretório controla quais entradas do cache continuam acessíveis. Os arquivos dentro dele são criados com modo `0600`. As verificações de proprietário e modo só distinguem o master dos workers quando eles executam com usuários diferentes. Quando o master e seus workers compartilham o mesmo UID (nginx rootless ou `user root`), não é possível saber quem gravou um arquivo de estado: um worker pode falsificar a época, as regras e o CRC32 e tornar novamente acessíveis entradas invalidadas. Não confie no estado persistido nessa implantação; essa configuração não é compatível. Uma nova época é sincronizada com `fsync`, junto com o diretório, antes de ser usada; se isso falhar, a inicialização falha em vez de arriscar reutilizar uma época. Devolva o diretório ao usuário do master uma única vez com `chown <master-user> <state-directory> && chmod 0700 <state-directory>`; volumes montados e sistemas de arquivos de rede que remapeiam proprietários precisam apresentar ao master o mesmo proprietário. Links simbólicos nos nomes do snapshot ou do bloqueio não são seguidos. Mantenha o diretório fora das raízes de cache e dos diretórios temporários e preserve-o enquanto o cache puder existir. Remover arquivos de estado ou de época mantendo os arquivos de cache pode tornar versões antigas acessíveis novamente. `nginx -t` e `nginx -T` apenas validam a configuração; não bloqueiam, restauram, rotacionam, criam nem removem o estado ativo. Dois masters ativos (um segundo contêiner ou uma atualização do binário) não podem compartilhar um diretório de estado; a segunda inicialização falha com um diagnóstico de bloqueio `[emerg]`.
+O diretório de estado preserva a época e as regras do namespace entre reinícios. Só é usado enquanto o master pode confiar nele; veja [requisitos de confiança](#namespace-trust-requirements) e [modos degradado e desativado](#namespace-degraded-and-disabled-modes). O contrato de reinício em si está descrito em [operações](OPERATIONS.pt-BR.md#the-clean-restart-contract).
+
+<a id="namespace-state-directory-layout"></a>
+
+### Disposição do diretório de estado
+
+O caminho é normalizado em tempo de configuração: separadores repetidos são unidos, o separador final é removido e componentes `.` ou `..` são rejeitados, de modo que o registro de linhagem é sempre um irmão verdadeiro do diretório. No POSIX o master cria o diretório com modo `0700` quando falta e nunca o registra nos caminhos que o NGINX entrega ao usuário worker. No Windows ele é criado pelos caminhos do NGINX.
+
+| Arquivo | Dono e modo | Finalidade |
+|---|---|---|
+| `<state-directory>/` | master, `0700` | Diretório; cada operação de estado é ancorada ao descritor que o master verificou na inicialização |
+| `<state-directory>/<hex(name)>.state` | master, `0600` | Snapshot da época, dos contadores e das regras; o nome é o nome do namespace codificado em hexadecimal |
+| `<state-directory>/<hex(name)>.running` | master, `0600` | Marcador dirty: presente enquanto uma execução está ativa ou não terminou de forma limpa |
+| `<state-directory>/<10 dígitos decimais>` | master, `0600` | Marcador de época; criado com `O_EXCL` e sincronizado com fsync antes de uma nova época ser usada |
+| `<state-directory>/.lock` | master, `0600` | Bloqueio de escrita Linux open-file-description mantido pelo master vivo |
+| `<state-directory>.p4-lineage` | master, `0600` | Registro de linhagem do lado confiável no diretório pai |
+| `/var/lib/ngx-cache-purge/<sha1-hex do caminho de estado>.lease` | master, `0600` | Lease de restauração pré-confirmado no diretório de controle do módulo |
+
+O diretório de controle `/var/lib/ngx-cache-purge` é criado com modo `0700` no primeiro uso, é independente do diretório de estado e deve ficar no host local do master. Mantenha o diretório de estado fora dos diretórios de cache e temporários e preserve-o enquanto o cache puder existir. Preserve em particular os marcadores de época: são eles que impedem que um cold start posterior sorteie uma época que arquivos antigos de cache ainda carregam.
+
+<a id="namespace-trust-requirements"></a>
+
+### Requisitos de confiança
+
+A confiança é decidida pelos privilégios reais na inicialização, nunca por um rótulo como "rootless":
+
+- **Usuários diferentes.** O master e seus workers devem executar como usuários diferentes. Um master que não é root não pode trocar de usuário, então seus workers sempre compartilham seu UID; um master root com `user root` também compartilha. Em uma implantação com o mesmo UID um worker pode forjar o snapshot, os marcadores de época e suas somas de verificação, então o namespace executa sem persistência: nada é restaurado ou gravado, a época é um novo valor aleatório em memória e a invalidação continua funcionando em memória (`persistence: degraded`, `degraded_reason: same-uid`). Não existe opt-in.
+- **Diretório de estado.** Pertence ao usuário que executa o master e não pode ser gravado pelo grupo nem por outros. O master o abre sem seguir um link simbólico, registra dispositivo e inode e ancora a esse descritor cada operação posterior; os demais bits de permissão são restringidos a `0700`. Uma violação degrada o namespace (`state-directory`); corrija dono e modo e reinicie. Devolva uma única vez ao usuário do master qualquer diretório que uma versão anterior tenha deixado pertencendo ao usuário worker, por exemplo `chown <master-user> <state-directory> && chmod 0700 <state-directory>`. Volumes montados que remapeiam donos precisam da mesma propriedade como vista pelo master.
+- **Diretório pai.** O diretório pai do diretório de estado contém o registro de linhagem e deve pertencer ao master e não pode ser gravado pelo grupo nem por outros. Caso contrário a restauração automática nunca pode ser revogada, e o cache do namespace é desativado (`parent-directory`) em vez de servir um estado em que não se pode confiar.
+- **Diretório de controle.** `/var/lib/ngx-cache-purge` e seu diretório pai devem pertencer ao master e não podem ser gravados pelo grupo nem por outros. A execução deve publicar ali um lease RUNNING antes de aceitar sua primeira mutação; se não puder, o cache é desativado (`control-directory`).
+- **Arquivo de bloqueio.** `.lock` deve ser um arquivo regular pertencente ao master, sem hard links e sem permissões para grupo ou outros; qualquer outra coisa degrada o namespace (`state-lock`).
+- **Antecessores.** O caminho de controle, o caminho de estado, seus pais e cada ancestral relevante devem permanecer não graváveis por um atacante durante toda a vida do cache. Um worker comum totalmente comprometido não deve obter nenhum caminho para gravá-los.
+
+O código rejeita caminhos atualmente não confiáveis e serve degradado ou desativado. Não detecta um rollback histórico: um par snapshot-registro reescrito por um atacante equivalente ao master, ou um estado completo revertido fora do limite assumido, não é percebido, e a restauração automática volta a confiar em um caminho assim que suas permissões parecem corretas. Reparar permissões, portanto, não é um procedimento de recuperação; após qualquer violação desse tipo, redefina o estado ou configure um caminho de estado realmente novo (veja o [guia de migração](../MIGRATION.md#resetting-and-recovering-namespace-state) (em inglês)). Uma âncora de confiança não reversível está fora do escopo deste módulo.
+
+<a id="namespace-degraded-and-disabled-modes"></a>
+
+### Modos degradado e desativado
+
+Problemas de persistência nunca param o NGINX. Cada namespace informa seu modo na [resposta de status](#cache_purge_queue_status): um namespace saudável não mostra nenhum dos campos; caso contrário `persistence` é `degraded` ou `disabled` e `degraded_reason` nomeia a causa.
+
+| `degraded_reason` | Gatilho | Efeito |
+|---|---|---|
+| `same-uid` | Master e workers compartilham um UID | Sem persistência; época nova em memória; nada é restaurado ou gravado |
+| `state-directory` | O diretório de estado não pode ser criado ou aberto, não é um diretório, ou dono ou modo estão errados; ou um marcador dirty ou de época não pôde ser criado ou comprovado durável | Sem persistência; cache desativado quando um marcador não pôde ser comprovado durável |
+| `state-lock` | Sem backend de bloqueio OFD nesta plataforma, ou o arquivo de bloqueio não é um arquivo regular confiável de link único do master | Sem persistência |
+| `lock-contention` | Outro master vivo mantém o bloqueio de estado (atualização binária, segundo contêiner) | Cache desativado; requisições passam direto |
+| `no-entropy` | O CSPRNG do sistema operacional não forneceu aleatoriedade | Cache desativado; requisições passam direto |
+| `parent-directory` | O diretório pai do diretório de estado não é privado do master | Cache desativado; requisições passam direto; um marcador dirty é deixado para que um conserto posterior de permissões não restaure o snapshot antigo |
+| `control-directory` | Um lease RUNNING não pôde ser publicado no diretório de controle | Cache desativado; requisições passam direto |
+| `snapshot-io` | Um snapshot persistido existe, mas não pôde ser carregado | Sem persistência |
+| `watchdog` | O watchdog de desligamento não pôde ser criado ou reiniciado | Sem persistência; snapshots antecipados indisponíveis |
+
+No modo `degraded` o namespace serve e invalida a partir da memória: PURGE e REFRESH continuam funcionando, nada é persistido e o próximo início é um cold start. No modo `disabled` o cache do namespace é desligado: o módulo adiciona `$cache_purge_namespace_bypass` a `proxy_cache_bypass` e `proxy_cache_no_cache` (e aos equivalentes FastCGI, SCGI e uWSGI) de cada location que vincula um namespace a um cache; o valor é `1` apenas enquanto o namespace está desativado, e cada requisição passa então direto para a origem sem ler nem gravar entradas de cache. PURGE e REFRESH respondem `500 cache_unavailable`. A origem vê cada requisição até o nginx ser reiniciado. Um modo decidido na inicialização permanece por toda a execução, inclusive entre reloads: um reload nunca reavalia o ambiente, então um namespace com o mesmo UID, com diretório não confiável ou sem entropia mantém seu modo, sua causa e sua época em memória e não retoma gravações de snapshot nem o cache até que um reinício completo decida de novo.
+
+<a id="namespace-restore-rotation-and-reset"></a>
+
+### Restauração, rotação e redefinição
+
+Na inicialização o master restaura `<hex(name)>.state` apenas se todas estas condições valerem: não existe marcador dirty; um lease CLEAN do diretório de controle nomeia exatamente este caminho de estado, esta época, este serial e esta baseline; o diretório pai é privado do master; o snapshot e o registro de linhagem são arquivos regulares de link único pertencentes ao master, sem permissões para grupo ou outros; o digest SHA-1 do registro sobre o snapshot completo e seus campos de cabeçalho corresponde; e o snapshot passa pela validação completa de formato em um modelo temporário privado antes que qualquer estado compartilhado seja tocado. Qualquer violação — mesmo com a CRC32 recalculada — é recusada em voz alta com o contrato nomeado, inicia a frio com uma época nova e nunca restaura parcialmente. Caso contrário o namespace inicia a frio, continua servindo e registra um `[warn]` que nomeia a recuperação pelo operador. Um marcador dirty significa que a execução anterior não confirmou: a época rotaciona para que cada entrada de cache existente fique inalcançável, e entradas invalidadas permanecem inalcançáveis. Quando ambos os candidatos de época exclusivos colidem com marcadores pré-existentes, o cache é desativado em vez de armazenar em cache sob uma época em conflito.
+
+O snapshot detecta corrupção com uma CRC32, mas não detecta falsificação; o SHA-1 do registro de linhagem vincula o snapshot completo, de modo que um corpo substituído não passa enquanto o registro permanece confiável. Nenhum dos dois é autenticação contra um escritor com o mesmo UID: essa implantação nunca persiste, e um atacante equivalente ao master está fora do limite. Uma execução degradada revoga a restauração automática antes de servir envenenando o registro de linhagem (um registro que nunca autoriza restauração); se não puder, o cache é desativado. O módulo nunca exclui o snapshot nem o registro de linhagem.
+
+O limite de redefinição é uniforme: excluir apenas os arquivos de estado ou apenas o lease nunca restaura o snapshot antigo (a execução recusada inicia a frio e os reinícios a quente retomam após sua própria confirmação limpa); excluir os arquivos de estado e o registro de lease, ou configurar um caminho de estado realmente novo, redefine tudo imediatamente. O procedimento está no [guia de migração](../MIGRATION.md#resetting-and-recovering-namespace-state) (em inglês).
+
+### Desligamento
+
+O contrato de reinício está documentado em [operações](OPERATIONS.pt-BR.md#the-clean-restart-contract): um snapshot antecipado limitado e de melhor esforço em um master em primeiro plano ou em modo de processo único, um snapshot final na saída do master e nenhuma promessa para um SIGKILL arbitrário. `nginx -t` e `nginx -T` apenas validam a configuração: não bloqueiam, restauram, rotacionam, criam nem removem nenhum estado e não iniciam o watchdog.
+
+Um snapshot cujas regras não cabem na zona compartilhada configurada mantém o namespace persistente, rotaciona a época para invalidar cada entrada de cache existente e registra um `[alert]`; aumente `cache_purge_namespace` e reinicie o nginx. Uma falha de alocação de regras em tempo de execução redefine o namespace e retorna `507 namespace_full` (`refresh_namespace_full` para REFRESH).
 
 <a id="cache_purge_key"></a>
 
