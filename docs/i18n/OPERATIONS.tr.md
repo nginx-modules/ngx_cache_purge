@@ -10,7 +10,7 @@
 
 Nesil anahtarlarında her önbellek yolu/ad alanı için tek fiziksel tarama kabul edilen geçersizleştirmeleri birleştirir. REFRESH sayfaları kuyruk görevi değil, ayrı HTTP işlemleridir.
 
-Ad alanı durumu düzgün kapanışta kaydedilir; planlı yeniden başlatma aynı epoch ve kuralları kullanır, kapanış kancasına ulaşmayan çalıştırma işaret bırakır ve sonraki başlatma epoch'u değiştirir.
+Ad alanı durumu, kalıcı durum güvenilir olduğunda ancak sonraki başlatmada geri yüklenir; aksi halde ad alanı yeni bir epoch ile soğuk başlar (tam sözleşme: [İngilizce sürüm](../OPERATIONS.md#generation-invalidation)). Kapanış kancasına ulaşmayan çalıştırma işaret bırakır ve sonraki başlatma epoch'u değiştirir.
 
 | İstek ve yapılandırma | Dosya taraması | HTTP tamamlanması |
 |---|---|---|

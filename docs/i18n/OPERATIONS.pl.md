@@ -10,7 +10,7 @@
 
 Przy generacjach jedno fizyczne przejście na ścieżkę i przestrzeń nazw scala zaakceptowane invalidacje. Strony REFRESH są osobnymi operacjami HTTP, nie zadaniami kolejki PURGE.
 
-Stan przestrzeni nazw jest zapisywany przy prawidłowym zamknięciu, więc planowany restart używa tej samej epoki i reguł; uruchomienie bez hooka zamknięcia pozostawia znacznik, a następny start zmienia epokę.
+Stan przestrzeni nazw jest przywracany przy następnym starcie tylko wtedy, gdy utrwalony stan jest zaufany; w przeciwnym razie przestrzeń nazw startuje na zimno z nową epoką (pełna umowa: [wersja angielska](../OPERATIONS.md#generation-invalidation)). Uruchomienie bez hooka zamknięcia pozostawia znacznik, a następny start zmienia epokę.
 
 | Żądanie i konfiguracja | Przejście plików | Zakończenie HTTP |
 |---|---|---|
