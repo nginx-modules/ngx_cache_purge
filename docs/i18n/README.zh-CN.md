@@ -41,7 +41,7 @@
 
 ## 兼容性
 
-生产环境请使用仍受维护的 NGINX 版本。主要面向 POSIX/UNIX；Windows 支持为实验性。线程可选。命名空间持久化需要 Linux open-file-description 锁和描述符相对的文件系统后端；在其他平台上命名空间仍会在内存中服务和失效，但不会恢复任何快照。参见[已测试的版本与平台](../../t/TESTING.md#compatibility-matrix)。
+生产环境请使用仍受维护的 NGINX 版本。主要面向 POSIX/UNIX；Windows 支持为实验性。线程可选。命名空间持久化需要 Linux open-file-description 锁和描述符相对的文件系统后端；在其他平台上命名空间仍会在内存中服务和失效，但不会恢复任何快照。在 Windows 上，命名空间显示为 active，尽管信任检查、锁和恢复都没有编译进去，而关闭时仍会写出快照。参见[已测试的版本与平台](../../t/TESTING.md#compatibility-matrix)。
 
 <a id="distribution-packages"></a>
 
@@ -101,8 +101,8 @@ generation 键阻止新请求触达已失效的条目，包括旧的在途请求
 
 - **只恢复可信的状态，否则冷启动，绝不复活。** 找不到可信快照的启动以新的随机 epoch 开始。既有缓存文件在被再次请求之前保持不可达，因此在缓存变暖之前源站会看到 miss；已失效条目绝不会回来。
 - **干净关闭会持久化；强杀不承诺任何事。** 在前台 master（`daemon off`）和单进程模式下，SIGTERM 或 SIGQUIT 会在 worker 仍在退出时启动有界、尽力的提前快照（最多约 5 秒）；最终关闭会再次提交。默认的 `daemon on` 下只运行最终关闭快照。被中断或失败的快照会留下脏标记，下次启动为冷启动。不承诺从任意 SIGKILL 恢复。
-- **持久化绝不会让 nginx 停止。** 状态目录不可用或不可信、锁缺失、第二个存活 master 或操作系统 CSPRNG 不可用，都会记录日志并暴露在状态 JSON 中。多数情况会让命名空间降级：失效继续在内存中生效，不恢复也不写入任何内容，下次启动为冷启动。无法建立安全 epoch 时，命名空间缓存被禁用，每个请求都直通源站，直到 nginx 重启。
-- **信任由实际权限决定，仅限 Linux。** 持久化要求 master 与 worker 以不同用户运行、状态目录归 master 所有且其父目录不可被他人写入，以及 Linux open-file-description 锁。与 worker 共享 UID 的 master（rootless nginx、`user root` 或任何非 root master）以非持久方式运行；没有可以选择加入的开关。锁和状态目录不扩大平台保证；网络文件系统和不同模块版本之间共享的状态不在覆盖范围内。
+- **持久化绝不会让 nginx 停止。** 状态目录不可用或不可信、锁缺失、第二个存活 master 或操作系统 CSPRNG 不可用，都会记录日志并暴露在状态 JSON 中。多数情况会让命名空间降级：失效继续在内存中生效，不写入任何可恢复的状态，下次启动为冷启动。无法建立安全 epoch 时，命名空间缓存被禁用，每个请求都直通源站，直到 nginx 重启。唯一的例外并非持久化问题：创建看门狗线程之后若无法恢复 master 信号掩码，进程以状态 2 退出（参见[运维指南](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)）。
+- **信任由实际权限决定，仅限 Linux。** 持久化要求 master 与 worker 以不同用户运行、状态目录归 master 所有且其父目录不可被他人写入，以及 Linux open-file-description 锁。与 worker 共享 UID 的 master（rootless nginx、`user root` 或任何非 root master）从不恢复也不发布快照；没有可以选择加入的开关。只有在 lineage 记录能够被撤销时——即状态目录的父目录为 master 私有时——它才以非持久方式运行；否则缓存被禁用、请求直通，两种情况下原因都是 `same-uid`。锁和状态目录不扩大平台保证；网络文件系统和不同模块版本之间共享的状态不在覆盖范围内。
 - `nginx -t` 和 `nginx -T` 不会触碰这些状态。
 
 运维必须在缓存的整个生命周期内保持状态目录、其父目录和模块控制目录（`/var/lib/ngx-cache-purge`）不可被攻击者写入，并在任何违规之后重置状态。目录要求和降级原因见[指令参考](DIRECTIVES.zh-CN.md#cache_purge_namespace)，安装和重置步骤见[迁移](MIGRATION.zh-CN.md#enabling-namespace-persistence)。

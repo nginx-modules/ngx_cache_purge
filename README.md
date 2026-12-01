@@ -54,7 +54,7 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 
 ## Compatibility
 
-Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
+Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. On Windows the namespace is reported as active although the trust checks, the lock and the restore are not compiled in, and snapshots are still written at shutdown. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -137,16 +137,23 @@ The contract is:
 - **Persistence never stops nginx.** An unavailable or untrusted state
   directory, a missing lock, a second live master or an unavailable OS
   CSPRNG is logged and exposed in the status JSON. Most cases degrade the
-  namespace: invalidation keeps working in memory, nothing is restored or
+  namespace: invalidation keeps working in memory, no restorable state is
   written, and the next start is cold. When no safe epoch can be
   established, the namespace cache is disabled and every request passes
-  through to the origin until nginx is restarted.
+  through to the origin until nginx is restarted. The one exception is not
+  a persistence problem: when the master signal mask cannot be restored
+  after the watchdog thread was created, the process exits with status 2
+  (see the [operations guide](docs/OPERATIONS.md#shutdown-early-and-final-snapshots)).
 - **Trust is decided by actual privileges, on Linux.** Persistence requires
   the master and its workers to run as different users, a master-owned
   state directory whose parent is not writable by others, and Linux
   open-file-description locks. A master that shares its UID with its
-  workers (rootless nginx, `user root`, or any non-root master) runs
-  non-persistent; there is no opt-in. The lock and the state directory give
+  workers (rootless nginx, `user root`, or any non-root master) never
+  restores or publishes a snapshot; there is no opt-in. It runs
+  non-persistent only while the lineage record can be revoked, i.e. while
+  the parent of the state directory is master-private; otherwise the cache
+  is disabled and requests pass through, with the reason `same-uid` in both
+  cases. The lock and the state directory give
   no wider platform guarantee; network filesystems and shared state between
   different module versions are not covered.
 - `nginx -t` and `nginx -T` do not touch this state.

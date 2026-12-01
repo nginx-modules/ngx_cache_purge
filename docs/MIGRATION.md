@@ -14,7 +14,7 @@ Generation invalidation and REFRESH are explicit opt-ins in v4.0. Bind `cache_pu
 
 Generation keys are opt-in (see above). Persisting a namespace's epoch and rules across graceful restarts is a further opt-in with prerequisites. The contract is in [generation-key operation](OPERATIONS.md#generation-invalidation); the reference is in [directives](DIRECTIVES.md#cache_purge_namespace).
 
-1. Run the master and its workers as different users. A root master with `user nobody;` (or any other worker user) qualifies. A non-root master, `user root` and rootless nginx do not: they run non-persistent (`degraded_reason: same-uid`) with no opt-in. Only Linux provides the required lock and descriptor backends.
+1. Run the master and its workers as different users. A root master with `user nobody;` (or any other worker user) qualifies. A non-root master, `user root` and rootless nginx do not: such a run never restores or publishes a snapshot, and there is no opt-in. It runs non-persistent (`degraded_reason: same-uid`) only while the lineage record can be revoked, i.e. while the parent of the state directory is owned by the master and not writable by group or others; otherwise its cache is disabled and requests pass through with the same reason. Only Linux provides the required lock and descriptor backends.
 2. Prepare the parent of the state directory. It must be owned by the master user and not writable by group or others, because the lineage record is written next to the directory. For a root master and the state directory `/var/lib/nginx/cache-purge`:
    ```sh
    install -d -o root -g root -m 0755 /var/lib/nginx

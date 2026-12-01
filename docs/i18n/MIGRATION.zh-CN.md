@@ -22,7 +22,7 @@ v4.0 的 generation 失效与 REFRESH 均需显式启用。在所有参与的 lo
 
 generation 键需要显式启用（见上文）。让命名空间的 epoch 和规则跨优雅重启保留，是另一项有前提条件的显式选择。契约见[generation 键失效](OPERATIONS.zh-CN.md#generation-invalidation)，参考见[指令](DIRECTIVES.zh-CN.md#cache_purge_namespace)。
 
-1. 让 master 与 worker 以不同用户运行。配置了 `user nobody;`（或任何其他 worker 用户）的 root master 满足条件；非 root 的 master、`user root` 和 rootless nginx 不满足：它们以非持久方式运行（`degraded_reason: same-uid`），没有可以选择加入的开关。只有 Linux 提供所需的锁和描述符后端。
+1. 让 master 与 worker 以不同用户运行。配置了 `user nobody;`（或任何其他 worker 用户）的 root master 满足条件；非 root 的 master、`user root` 和 rootless nginx 不满足：这样的运行从不恢复也不发布快照，也没有可以选择加入的开关。只有在 lineage 记录能够被撤销时——即状态目录的父目录归 master 所有且组和其他用户不可写时——它才以非持久方式运行（`degraded_reason: same-uid`）；否则其缓存被禁用、请求直通，原因相同。只有 Linux 提供所需的锁和描述符后端。
 2. 准备状态目录的父目录。它必须归 master 用户所有，且组和其他用户不可写，因为 lineage 记录写在状态目录旁边。以 root master 和状态目录 `/var/lib/nginx/cache-purge` 为例：
    ```sh
    install -d -o root -g root -m 0755 /var/lib/nginx

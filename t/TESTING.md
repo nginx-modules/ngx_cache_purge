@@ -266,7 +266,10 @@ two format arguments, not a different verbosity level.
 | Same-UID master and workers | alert | Namespace name and UID; the run continues non-persistent |
 | Untrusted state directory, lock or parent | warn | Operation, path and the master-owned mode the operator must restore; the run continues non-persistent or with the cache disabled |
 | Second live master | warn | Namespace name; the cache is disabled and requests pass through |
-| No safe epoch (no entropy, unprovable marker) | alert | Namespace name and the cause; the cache is disabled |
+| No safe epoch (no entropy, unprovable marker) | alert, with `emerg` first for an unprovable marker | Namespace name and the cause; the cache is disabled. No entropy logs only the `no safe cache epoch can be established` alert; a marker that could not be made durable logs the specific failure as `emerg` first (`cannot sync the running marker`), then that alert |
+| Epoch marker cannot be created | emerg | `cannot create a new epoch` with the namespace name and state directory; the run continues degraded with the lineage record revoked |
+| Two namespaces resolve to the same state directory | emerg | The two names, device and inode; the startup aborts with a rollback |
+| Reload with a changed namespace zone identity | emerg | `cache purge namespace zone identity changed; full restart required`; the reload is refused |
 | Refused restore or clean snapshot | warn, error | The lease, lineage or format contract that failed, or the unfinished mutation; the start is cold or the dirty marker is kept |
 | Late invalidation during shutdown | warn | Draining or shutting down; the request is rejected |
 | Unrestorable signal mask | emerg | The process exits with status 2 instead of staying alive with TERM/HUP blocked |
