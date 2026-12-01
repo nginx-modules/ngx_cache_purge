@@ -41,7 +41,7 @@
 
 ## Compatibilidade
 
-Em produção, use uma versão do NGINX que ainda receba manutenção. POSIX/UNIX é o alvo principal; o suporte ao Windows é experimental. Threads são opcionais. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Em produção, use uma versão do NGINX que ainda receba manutenção. POSIX/UNIX é o alvo principal; o suporte ao Windows é experimental. Threads são opcionais. A persistência do namespace precisa de bloqueios Linux open-file-description e de um backend de sistema de arquivos relativo ao descritor; em outras plataformas um namespace continua servindo e invalidando em memória, mas nenhum snapshot nunca é restaurado. No Windows o namespace é informado como ativo embora as verificações de confiança, o bloqueio e a restauração não estejam compilados, e um snapshot ainda é gravado no desligamento. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -95,9 +95,17 @@ O asterisco deve ser o último byte da chave avaliada, não apenas do caminho UR
 
 ### Invalidação por gerações
 
-Use gerações de chaves para impedir que novas requisições obtenham conteúdo antigo após o PURGE, inclusive respostas gravadas com atraso. Os arquivos são removidos separadamente. Um namespace compartilha regras de invalidação; preserve seu diretório de estado entre reinicializações.
+As chaves de geração impedem que novas requisições alcancem entradas invalidadas, incluindo os arquivos obsoletos que requisições antigas ainda em andamento gravam mais tarde. O contrato completo está em [operação com chaves de geração](OPERATIONS.pt-BR.md#the-clean-restart-contract).
 
-O estado do namespace é gravado no desligamento ordenado, então um reinício planejado reutiliza a época e as regras de invalidação em vez de começar com o cache vazio. Se uma execução não chega ao hook de desligamento, um marcador permanece e a próxima inicialização troca de época para que entradas invalidadas continuem inacessíveis.
+A época e as regras de invalidação de um namespace podem sobreviver a uma reinicialização ordenada. O master as confirma em um diretório de estado no desligamento e as restaura na inicialização seguinte, mas somente quando o estado persistido é comprovadamente confiável. O contrato é:
+
+- **Restaurar apenas o que é confiável, caso contrário iniciar a frio, e nunca ressuscitar.** Uma inicialização que não encontra nenhum snapshot confiável começa com uma época nova aleatória. Os arquivos de cache existentes ficam então inalcançáveis até serem solicitados de novo, de modo que a origem vê falhas de cache até o cache estar quente; entradas invalidadas nunca voltam.
+- **Desligamentos limpos persistem; uma interrupção forçada não promete nada.** Em um master em primeiro plano (`daemon off`) e no modo de processo único, SIGTERM ou SIGQUIT inicia um snapshot antecipado limitado e de melhor esforço (cerca de cinco segundos no máximo) enquanto os workers ainda estão saindo; o desligamento final confirma de novo. Com o `daemon on` padrão, somente o snapshot de desligamento final é executado. Um snapshot interrompido ou com falha deixa um marcador dirty e a inicialização seguinte é a frio. A recuperação de um SIGKILL arbitrário não é prometida.
+- **A persistência nunca para o nginx.** Um diretório de estado indisponível ou não confiável, um bloqueio ausente, um segundo master vivo ou um CSPRNG do sistema operacional indisponível é registrado e exposto no JSON de status. Na maioria dos casos o namespace é rebaixado: a invalidação continua funcionando em memória, nenhum estado restaurável é gravado e a inicialização seguinte é a frio. Quando nenhuma época segura pode ser estabelecida, o cache do namespace é desativado e cada requisição passa direto para a origem até o nginx ser reiniciado. A única exceção não é um problema de persistência: quando a máscara de sinais do master não pode ser restaurada depois que a thread watchdog foi criada, o processo sai com status 2 (veja o [guia de operação](OPERATIONS.pt-BR.md#shutdown-early-and-final-snapshots)).
+- **A confiança é decidida pelos privilégios reais, no Linux.** A persistência exige que o master e seus workers executem como usuários diferentes, um diretório de estado pertencente ao master cujo pai não pode ser gravado por outros, e bloqueios Linux open-file-description. Um master que compartilha seu UID com seus workers (nginx rootless, `user root` ou qualquer master que não é root) nunca restaura nem publica um snapshot; não existe opt-in. Ele roda sem persistência somente enquanto o registro de linhagem puder ser revogado, isto é, enquanto o diretório pai do diretório de estado for privado do master; caso contrário o cache é desativado e as requisições passam direto, com a causa `same-uid` nos dois casos. O bloqueio e o diretório de estado não dão nenhuma garantia de plataforma mais ampla; sistemas de arquivos de rede e estado compartilhado entre versões diferentes do módulo não estão cobertos.
+- `nginx -t` e `nginx -T` não tocam este estado.
+
+Os operadores devem manter o diretório de estado, seu pai e o diretório de controle do módulo (`/var/lib/ngx-cache-purge`) não graváveis por atacantes durante toda a vida do cache, e redefinir o estado após qualquer violação. Os requisitos de diretório e as causas de degradação estão na [referência de diretivas](DIRECTIVES.pt-BR.md#cache_purge_namespace), e a configuração e os procedimentos de redefinição, em [migração](MIGRATION.pt-BR.md#enabling-namespace-persistence).
 
 <a id="conditional-refresh"></a>
 
@@ -433,7 +441,7 @@ Após limpar uma chave, todas as variantes gzip e Vary em caminhos diferentes ta
 
 ## Migração
 
-Mudanças na estrutura SHM exigem reinício completo. A sintaxe método/ACL e os manipuladores de protocolo são preservados. v4 usa JSON por padrão, códigos correspondentes no cabeçalho e no corpo e `200 no_match` para entradas ausentes. `cache_purge_legacy_status` apenas gera um aviso. Atualize os clientes conforme o [contrato HTTP](../HTTP_RESPONSES.md). A capacidade inclui tarefas atribuídas; a sobrecarga aguarda admissão. Duplicatas ativas podem agendar outra passagem.
+Mudanças na estrutura SHM exigem reinício completo. A sintaxe método/ACL e os manipuladores de protocolo são preservados. v4 usa JSON por padrão, códigos correspondentes no cabeçalho e no corpo e `200 no_match` para entradas ausentes. `cache_purge_legacy_status` apenas gera um aviso. Atualize os clientes conforme o [contrato HTTP](../HTTP_RESPONSES.md). A capacidade inclui tarefas atribuídas; a sobrecarga aguarda admissão. Duplicatas ativas podem agendar outra passagem. A persistência do namespace é um opt-in adicional que precisa do Linux, de usuários master e worker separados e de um diretório de estado pertencente ao master. Veja os [detalhes de migração](MIGRATION.pt-BR.md).
 
 <a id="documentation"></a>
 

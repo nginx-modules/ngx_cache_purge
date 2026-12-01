@@ -41,7 +41,7 @@
 
 ## Kompatibilität
 
-Verwenden Sie im Produktivbetrieb eine gepflegte NGINX-Version. POSIX/UNIX ist die Hauptplattform; Windows wird experimentell unterstützt. Threads sind optional. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Verwenden Sie im Produktivbetrieb eine gepflegte NGINX-Version. POSIX/UNIX ist die Hauptplattform; Windows wird experimentell unterstützt. Threads sind optional. Namensraum-Persistenz braucht Linux-Open-File-Description-Sperren und ein deskriptorrelatives Dateisystem-Backend; auf anderen Plattformen bedient und invalidiert ein Namensraum zwar weiterhin im Arbeitsspeicher, aber es wird nie ein Snapshot wiederhergestellt. Unter Windows wird der Namensraum als aktiv gemeldet, obwohl Vertrauensprüfungen, Sperre und Wiederherstellung nicht mitkompiliert sind, und beim Shutdown wird dennoch ein Snapshot geschrieben. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -95,9 +95,17 @@ Der Stern muss das letzte Byte des ausgewerteten Schlüssels sein, nicht nur des
 
 ### Generationeninvalidierung
 
-Schlüsselgenerationen verhindern, dass neue Anfragen nach PURGE alte Inhalte treffen, auch bei verspäteten Schreibvorgängen. Dateien werden separat gelöscht. Ein Namensraum teilt Invalidierungsregeln; sein Zustandsverzeichnis muss Neustarts überdauern.
+Schlüsselgenerationen verhindern, dass neue Anfragen invalidierte Einträge erreichen, auch alte Dateien, die ältere laufende Anfragen verspätet schreiben. Der vollständige Vertrag steht unter [Generation-Schlüsselbetrieb](OPERATIONS.de.md#the-clean-restart-contract).
 
-Der Namespace-Zustand wird beim geordneten Herunterfahren gespeichert. Ein geplanter Neustart verwendet daher dieselbe Epoche und dieselben Invalidierungsregeln weiter, statt mit kaltem Cache zu starten. Erreicht ein Lauf den Shutdown-Hook nicht, bleibt eine Markierung zurück; der nächste Start rotiert die Epoche, damit invalidierte Einträge unerreichbar bleiben.
+Epoche und Invalidierungsregeln eines Namensraums können einen geordneten Neustart überdauern. Der Master schreibt sie beim Herunterfahren in ein Zustandsverzeichnis und stellt sie beim nächsten Start wieder her, aber nur, wenn der persistierte Zustand nachweislich vertrauenswürdig ist. Der Vertrag ist:
+
+- **Nur wiederherstellen, was vertrauenswürdig ist, sonst kalt starten, niemals wiederbeleben.** Ein Start, der keinen vertrauenswürdigen Snapshot findet, beginnt mit einer neuen zufälligen Epoche. Vorhandene Cache-Dateien bleiben dann unerreichbar, bis sie wieder angefragt werden, sodass der Ursprung Misses sieht, bis der Cache warm ist; invalidierte Einträge kommen nie zurück.
+- **Geordnete Herunterfahren persistieren; ein erzwungener Abbruch verspricht nichts.** In einem Master im Vordergrund (`daemon off`) und im Einzelprozessmodus startet SIGTERM oder SIGQUIT einen begrenzten, bestenwilligen frühen Snapshot (höchstens etwa fünf Sekunden), während die Worker noch beendet werden; das endgültige Herunterfahren committet erneut. Beim Standard `daemon on` läuft nur der endgültige Shutdown-Snapshot. Ein unterbrochener oder fehlgeschlagener Snapshot hinterlässt einen Dirty-Marker, und der nächste Start ist kalt. Eine Erholung nach beliebigem SIGKILL wird nicht versprochen.
+- **Persistenz hält nginx nie an.** Ein nicht verfügbarer oder nicht vertrauenswürdiger Zustandsordner, eine fehlende Sperre, ein zweiter lebender Master oder ein nicht verfügbarer OS-CSPRNG wird protokolliert und im Status-JSON sichtbar gemacht. In den meisten Fällen wird der Namensraum degradiert: Die Invalidierung arbeitet im Arbeitsspeicher weiter, es wird kein wiederherstellbarer Zustand geschrieben, und der nächste Start ist kalt. Wenn keine sichere Epoche festgelegt werden kann, wird der Namensraum-Cache abgeschaltet und jede Anfrage wird bis zum Neustart von nginx an den Ursprung durchgereicht. Die eine Ausnahme ist kein Persistenzproblem: Kann die Master-Signalmaske nach dem Anlegen des Watchdog-Threads nicht wiederhergestellt werden, beendet sich der Prozess mit Status 2 (siehe [Betriebshandbuch](OPERATIONS.de.md#shutdown-early-and-final-snapshots)).
+- **Vertrauen wird nach tatsächlichen Privilegien entschieden, auf Linux.** Persistenz erfordert, dass Master und seine Worker als verschiedene Benutzer laufen, ein dem Master gehörendes Zustandsverzeichnis, dessen Elternverzeichnis nicht für andere schreibbar ist, sowie Linux-Open-File-Description-Sperren. Ein Master, der seine UID mit seinen Workern teilt (rootless nginx, `user root` oder jeder nicht-root-Master), stellt nie etwas wieder her und veröffentlicht nie einen Snapshot; es gibt kein Opt-in. Er läuft nur dann nicht persistent, während der Lineage-Datensatz widerrufen werden kann, d. h. während das Elternverzeichnis des Zustandsverzeichnisses master-privat ist; sonst wird der Cache abgeschaltet und Anfragen werden durchgereicht, in beiden Fällen mit der Ursache `same-uid`. Die Sperre und das Zustandsverzeichnis geben keine weitergehende Plattformgarantie; Netzwerkdateisysteme und zwischen verschiedenen Modulversionen geteilter Zustand sind nicht abgedeckt.
+- `nginx -t` und `nginx -T` berühren diesen Zustand nicht.
+
+Betreiber müssen das Zustandsverzeichnis, sein Elternverzeichnis und das Modul-Kontrollverzeichnis (`/var/lib/ngx-cache-purge`) für die gesamte Lebensdauer des Caches nicht durch Angreifer beschreibbar halten und den Zustand nach jedem Verstoß zurücksetzen. Die Verzeichnisanforderungen und die degradierten Ursachen stehen in der [Direktivenreferenz](DIRECTIVES.de.md#cache_purge_namespace), Einrichtung und Reset-Verfahren in der [Migration](MIGRATION.de.md#enabling-namespace-persistence).
 
 <a id="conditional-refresh"></a>
 
@@ -433,7 +441,7 @@ Nach dem Purge eines Schlüssels werden auch seine gzip- und Vary-Varianten an a
 
 ## Migration
 
-Änderungen am SHM-Layout erfordern einen vollständigen Neustart. Methoden-/ACL-Syntax und Protokollhandler bleiben erhalten. v4 verwendet standardmäßig JSON, übereinstimmende Ergebniskennungen in Header und Antwortkörper sowie `200 no_match` bei fehlendem Eintrag. `cache_purge_legacy_status` erzeugt nur eine Warnung. Passen Sie Clients an den [HTTP-Vertrag](../HTTP_RESPONSES.md) an. Die Kapazität umfasst zugewiesene Aufgaben; Überlast wartet auf Zulassung. Aktive Duplikate können einen weiteren Durchlauf vormerken.
+Änderungen am SHM-Layout erfordern einen vollständigen Neustart. Methoden-/ACL-Syntax und Protokollhandler bleiben erhalten. v4 verwendet standardmäßig JSON, übereinstimmende Ergebniskennungen in Header und Antwortkörper sowie `200 no_match` bei fehlendem Eintrag. `cache_purge_legacy_status` erzeugt nur eine Warnung. Passen Sie Clients an den [HTTP-Vertrag](../HTTP_RESPONSES.md) an. Die Kapazität umfasst zugewiesene Aufgaben; Überlast wartet auf Zulassung. Aktive Duplikate können einen weiteren Durchlauf vormerken. Namensraum-Persistenz ist ein weiteres Opt-in und braucht Linux, getrennte Master- und Worker-Benutzer sowie ein dem Master gehörendes Zustandsverzeichnis. Siehe [Migrationshinweise](MIGRATION.de.md).
 
 <a id="documentation"></a>
 

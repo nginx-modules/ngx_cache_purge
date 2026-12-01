@@ -41,7 +41,7 @@
 
 ## Compatibilité
 
-En production, utilisez une version de NGINX encore maintenue. POSIX/UNIX est la plateforme principale ; Windows reste expérimental. Les threads sont facultatifs. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+En production, utilisez une version de NGINX encore maintenue. POSIX/UNIX est la plateforme principale ; Windows reste expérimental. Les threads sont facultatifs. La persistance de l’espace de noms a besoin des verrous Linux open-file-description et d’un backend de système de fichiers relatif au descripteur ; sur les autres plateformes, un espace de noms sert et invalide toujours en mémoire, mais aucun instantané n’est jamais restauré. Sous Windows, l’espace de noms est rapporté comme actif bien que les contrôles de confiance, le verrou et la restauration ne soient pas compilés, et un instantané est encore écrit à l’arrêt. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -95,9 +95,17 @@ L’astérisque doit terminer la clé évaluée, pas seulement le chemin URI. Te
 
 ### Invalidation par générations
 
-Les générations de clés empêchent les nouvelles requêtes de retrouver un ancien contenu après PURGE, même si une réponse est écrite plus tard. Les fichiers sont supprimés séparément. Un espace de noms partage les règles d’invalidation ; conservez son répertoire d’état entre les redémarrages.
+Les clés de génération empêchent les nouvelles requêtes d’atteindre des entrées invalidées, y compris les fichiers périmés qu’écrivent plus tard d’anciennes requêtes encore en cours. Le contrat complet se trouve dans [exploitation des clés de génération](OPERATIONS.fr.md#the-clean-restart-contract).
 
-L'état de l'espace de noms est enregistré lors d'un arrêt propre : un redémarrage planifié réutilise donc l'époque et les règles d'invalidation au lieu de repartir à froid. Si une exécution n'atteint pas le hook d'arrêt, un marqueur subsiste et le démarrage suivant change d'époque afin que les entrées invalidées restent inaccessibles.
+L’époque et les règles d’invalidation d’un espace de noms peuvent survivre à un redémarrage ordonné. Le master les valide dans un répertoire d’état à l’arrêt et les restaure au démarrage suivant, mais seulement lorsque l’état persisté est démontrablement fiable. Le contrat est :
+
+- **Ne restaurer que ce qui est fiable, sinon démarrer à froid, et ne jamais ressusciter.** Un démarrage qui ne trouve aucun instantané fiable commence par une époque nouvelle aléatoire. Les fichiers de cache existants restent alors inaccessibles jusqu’à ce qu’ils soient de nouveau demandés, de sorte que l’origine voit des miss jusqu’à ce que le cache soit chaud ; les entrées invalidées ne reviennent jamais.
+- **Les arrêts propres persistent ; un arrêt forcé ne promet rien.** Dans un master au premier plan (`daemon off`) et en mode processus unique, SIGTERM ou SIGQUIT lance un instantané anticipé limité et de meilleur effort (cinq secondes au plus environ) pendant que les workers sont encore en train de sortir ; l’arrêt final valide de nouveau. Avec le `daemon on` par défaut, seul l’instantané final s’exécute. Un instantané interrompu ou échoué laisse un marqueur dirty et le démarrage suivant est à froid. Aucune récupération après un SIGKILL arbitraire n’est promise.
+- **La persistance n’arrête jamais nginx.** Un répertoire d’état indisponible ou non fiable, un verrou manquant, un second master vivant ou un CSPRNG du système d’exploitation indisponible est journalisé et exposé dans le JSON de statut. Dans la plupart des cas, l’espace de noms est dégradé : l’invalidation continue de fonctionner en mémoire, aucun état restaurable n’est écrit et le démarrage suivant est à froid. Lorsqu’aucune époque sûre ne peut être établie, le cache de l’espace de noms est désactivé et chaque requête est transmise à l’origine jusqu’au redémarrage de nginx. La seule exception n’est pas un problème de persistance : lorsque le masque de signaux du master ne peut pas être restauré après la création du thread watchdog, le processus se termine avec le statut 2 (voir le [guide d’exploitation](OPERATIONS.fr.md#shutdown-early-and-final-snapshots)).
+- **La confiance se décide d’après les privilèges réels, sous Linux.** La persistance exige que le master et ses workers s’exécutent sous des utilisateurs distincts, un répertoire d’état appartenant au master dont le parent n’est pas accessible en écriture aux autres, et des verrous Linux open-file-description. Un master qui partage son UID avec ses workers (nginx rootless, `user root` ou tout master non root) ne restaure jamais rien et ne publie jamais d’instantané ; il n’existe aucun opt-in. Il ne s’exécute sans persistance que tant que l’enregistrement de lignée peut être révoqué, c’est-à-dire tant que le répertoire parent du répertoire d’état est privé au master ; sinon le cache est désactivé et les requêtes sont transmises à l’origine, avec la cause `same-uid` dans les deux cas. Le verrou et le répertoire d’état ne donnent aucune garantie de plateforme plus large ; les systèmes de fichiers réseau et l’état partagé entre versions différentes du module ne sont pas couverts.
+- `nginx -t` et `nginx -T` ne touchent pas cet état.
+
+Les opérateurs doivent garder le répertoire d’état, son parent et le répertoire de contrôle du module (`/var/lib/ngx-cache-purge`) non accessibles en écriture à un attaquant pendant toute la durée de vie du cache, et réinitialiser l’état après toute violation. Les exigences de répertoires et les causes de dégradation figurent dans la [référence des directives](DIRECTIVES.fr.md#cache_purge_namespace), la mise en place et les procédures de réinitialisation dans [migration](MIGRATION.fr.md#enabling-namespace-persistence).
 
 <a id="conditional-refresh"></a>
 
@@ -433,7 +441,7 @@ Après purge d’une clé, ses variantes gzip et Vary sur d’autres chemins son
 
 ## Migration
 
-Les changements de structure SHM nécessitent un redémarrage complet. La syntaxe méthode/ACL et les gestionnaires de protocole sont conservés. v4 utilise JSON par défaut, des codes identiques dans l’en-tête et le corps, et `200 no_match` en l’absence d’entrée. `cache_purge_legacy_status` ne produit qu’un avertissement. Adaptez les clients au [contrat HTTP](../HTTP_RESPONSES.md). La capacité inclut les tâches affectées ; la surcharge attend l’admission. Les doublons actifs peuvent programmer un nouveau passage.
+Les changements de structure SHM nécessitent un redémarrage complet. La syntaxe méthode/ACL et les gestionnaires de protocole sont conservés. v4 utilise JSON par défaut, des codes identiques dans l’en-tête et le corps, et `200 no_match` en l’absence d’entrée. `cache_purge_legacy_status` ne produit qu’un avertissement. Adaptez les clients au [contrat HTTP](../HTTP_RESPONSES.md). La capacité inclut les tâches affectées ; la surcharge attend l’admission. Les doublons actifs peuvent programmer un nouveau passage. La persistance de l’espace de noms est un opt-in supplémentaire qui demande Linux, des utilisateurs master et worker distincts et un répertoire d’état appartenant au master. Voir les [détails de migration](MIGRATION.fr.md).
 
 <a id="documentation"></a>
 
