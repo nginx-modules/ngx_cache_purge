@@ -10,6 +10,13 @@ generation 失效返回 `200 invalidated`：发布之后旧 generation 已不可
 
 状态端点报告的是聚合的队列与清理计数器，而不是逐请求的任务监视器：v4 不发放任务 ID，也不提供任务的 `Location`。请检查清理错误和重试耗尽情况；请求被接纳并不能证明每个文件都已删除。
 
+## 命名空间关闭与禁用模式
+
+使用 `cache_purge_key` 时，有两种情况会改变 PURGE 或 REFRESH 客户端收到的响应：
+
+- 缓存被禁用的命名空间（没有安全 epoch、第二个存活 master、父目录或控制目录不可信、操作系统没有随机数）对 PURGE 和 REFRESH 返回 `500 cache_unavailable`，普通请求直通源站。该模式在状态响应中显示为 `persistence: "disabled"` 和 `degraded_reason`，并保持到 nginx 重启。参见[降级和禁用模式](DIRECTIVES.zh-CN.md#namespace-degraded-and-disabled-modes)。
+- 关闭快照开始之后（前台 master 或单进程模式下收到 SIGTERM/SIGQUIT），命名空间处于排空状态，worker 正在退出：PURGE 和 REFRESH 失效会被拒绝，不返回响应正文——连接被关闭——错误日志中会有一条点名该拒绝的警告。正在运行的 REFRESH 页面停止分派并报告 `refresh_incomplete`。重启后重试；没有任何内容被应用。参见[关闭快照](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)。
+
 ## 结果目录
 
 | HTTP | `Cache-Purge-Code` / JSON `code` | 含义 |
@@ -25,7 +32,7 @@ generation 失效返回 `200 invalidated`：发布之后旧 generation 已不可
 | 400 | `invalid_cursor` | REFRESH 游标不是单个 32 位十六进制值 |
 | 403 | `access_denied` | 被模块访问列表拒绝 |
 | 405 | `method_not_allowed` | 专用端点使用了错误的方法；`Allow` 列出可用方法 |
-| 500 | `cache_unavailable` | 缓存配置无法用于本次操作 |
+| 500 | `cache_unavailable` | 缓存配置无法用于本次操作，或命名空间的缓存被禁用（没有安全 epoch；见状态响应中的 `persistence: "disabled"`） |
 | 500 | `key_mismatch` | 原生缓存键违反所配置的命名空间契约 |
 | 500 | `delete_failed` | 同步删除失败，可能已部分删除 |
 | 500 | `scan_failed` | 同步 PURGE 或 REFRESH 扫描失败，可能已有部分效果 |

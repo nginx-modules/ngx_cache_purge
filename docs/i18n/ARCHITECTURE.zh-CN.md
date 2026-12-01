@@ -8,11 +8,13 @@
 | `ngx_cache_purge_handler.c` | HTTP 分派、访问检查、协议／缓存查找与精确清理 |
 | `ngx_cache_purge_queue.c` | SHM 准入与去重、调度、worker 生命周期与状态指标 |
 | `ngx_cache_purge_walk.c` | 有界目录遍历、原生缓存头校验、unlink 与 Vary 清理 |
-| `ngx_cache_purge_invalidation.c` | 命名空间状态、generation 规则、缓存键绑定与失效 |
+| `ngx_cache_purge_invalidation.c` | 命名空间状态、generation 规则、缓存键绑定与失效，以及分阶段的持久化启动、快照、lineage 与租约 |
+| `ngx_cache_purge_persistence.c` | master 自有的持久化注册表：跨 reload 的身份、阶段迁移、只关闭不释放的描述符弃用 |
 | `ngx_cache_purge_refresh.c` | 有界扫描、条件式 HEAD 子请求与续页 |
 | `ngx_cache_purge_response.c` | HTTP 结果目录、响应头、转义与响应体 |
 | `ngx_cache_purge.h` | 私有共享类型／契约与公共路径辅助函数 |
-| `ngx_cache_purge_invalidation.h` | 私有失效接口 |
+| `ngx_cache_purge_invalidation.h` | 私有失效接口、持久化模式与降级原因 |
+| `ngx_cache_purge_persistence.h` | 私有注册表条目、生命周期阶段与 OFD 锁后端守卫 |
 | `ngx_cache_purge_upstream.h` | 协议接口与版本相关的核心布局适配 |
 | `ngx_cache_purge_posix.h`、`ngx_cache_purge_win32.h` | 平台文件系统操作 |
 
@@ -34,9 +36,41 @@ NGINX 1.7.11 引入了线程池，但其 `epoll` 通知在安装回调之前就�
 
 当前设计在冷启动时不需要重建文件系统的标签索引。generation 规则与命名空间 epoch 无需在开始服务前发现每一个缓存文件。因此，复用原生缓存加载器并不会取代本实现中的任何启动引导流程。
 
+持久化不改变这一点。暖恢复保留 epoch 和规则，但原生缓存加载器仍需从磁盘重建自己的共享内存索引，HIT 才会恢复；冷启动会让每个既有文件在被再次请求之前都不可达。模块既不替代也不测量这一过程：本实现没有重启 HIT/MISS 行为或源站请求放大的测量数据（见[覆盖表](../../t/COVERAGE.md)）。
+
 若将来引入持久化的文件到标签索引，可以在原生加载器遍历期间填充它，从而避免第二次目录遍历。这需要定义元数据格式和一个核心集成点：`ngx_http_file_cache_loader` 是内部回调，而不是对外暴露的逐文件模块钩子。仅仅包装该路径的加载器回调无法暴露每个被访问的文件。任何集成都必须保留原生的 manager/loader 数据与生命周期，包括 1.11.5 中 manager 回调单位的变化。该边界的测试夹具只是原型，不是生产可用的加载器后端。
 
 相关核心实现：[`src/http/ngx_http_file_cache.c`](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_file_cache.c)、[`src/event/modules/ngx_epoll_module.c`](https://github.com/nginx/nginx/blob/master/src/event/modules/ngx_epoll_module.c)，以及 [1.7.11](https://nginx.org/download/nginx-1.7.11.tar.gz) / [1.7.12](https://nginx.org/download/nginx-1.7.12.tar.gz) 源码归档。
+
+<a id="namespace-state-persistence"></a>
+
+## 命名空间状态持久化
+
+本节描述[generation 键失效](OPERATIONS.zh-CN.md#generation-invalidation)中持久化契约的实现方式。它适用于具备描述符相对后端（`NGX_CACHE_PURGE_HAVE_AT`，在 `config` 中探测）和 Linux open-file-description 锁（`NGX_CACHE_PURGE_HAVE_OFD_LOCK`，在 `F_OFD_SETLK` 可用时定义）的 Linux 构建。在其他平台上，命名空间继续在内存中服务和失效，但不会恢复任何快照。
+
+**所有权。** `ngx_cache_purge_persistence.c` 为每个命名空间保留一个注册表条目，从进程堆分配，因此跨 reload 存活，不会随 cycle 池释放。master（守护或前台）和单进程 NGINX 拥有状态目录描述符、锁描述符以及脏／污染证据。注册表阶段为 NEW → VERIFIED → LOCKED → ACTIVE → FINALIZING → RELEASED，FAILED 和 POISONED 是终态汇点；`ngx_http_cache_purge_persistence_transition()` 强制约束每一次迁移。worker、缓存管理器和缓存加载器在模块 `init_process` 钩子中对继承的描述符执行只关闭不释放的弃用：它从不解锁、不 unlink、不重写、不发布任何内容，因此被 fork 出来的进程既不能在 master 退出后让其锁继续存活，也不能再通过路径检查已不再约束的描述符触达状态目录。reload 只是附着到已有条目。
+
+**启动。** `ngx_http_cache_purge_generation_boot()` 在 `init_module` 中运行，对 `nginx -t`/`-T` 立即返回。它是分阶段的：
+
+1. 对每个命名空间预检：在触碰目录之前先从操作系统 CSPRNG 抽取两个 epoch 候选；由有效 UID 决定同 UID 结果（非 root master 无法切换用户，root master 从核心配置取 worker 用户）；要求状态目录的父目录为 master 私有；验证状态目录（不跟随符号链接、仅目录打开，检查属主与权限，记录设备号与 inode，把权限收紧为 `0700`）；检测解析到同一目录的两个命名空间。
+2. 为每个仍计划持久化的命名空间在 `.lock` 上取得 OFD 锁；检测别名化的锁 inode。
+3. 在不触碰共享状态的前提下，为每个命名空间决定恢复、轮换或冷启动。
+4. 执行可能失败的持久化预提交：清扫残留临时文件、处理脏标记、按需创建新 epoch、发布 RUNNING 租约。
+5. 单一提交点，只做纯内存工作，发布所有结果。
+
+预提交失败会按逆序回滚每个命名空间：只移除本次启动创建的产物，恢复目录权限，并保留脏证据。只有缺失共享状态会让整个启动失败；环境问题只是为该命名空间选择降级或禁用结果。
+
+**锚定与锁。** 之后每个状态操作都相对已验证的目录描述符解析（`openat`、`renameat`、`unlinkat`、`fstatat`）；配置的路径只是一个标签。锁是 `<state-directory>/.lock` 上的 `F_OFD_SETLK`，该文件必须是归 master 所有、没有硬链接、组和其他用户无权限的普通文件。没有旧的进程锁回退：缺少锚定描述符后端或 OFD 后端时，命名空间走显式的非持久路径（`degraded_reason: state-lock`）。锁竞争意味着第二个存活 master，此时命名空间缓存在该次运行中被禁用，而不是冒两个写入者的风险。
+
+**快照与恢复。** 快照 `<hex(name)>.state` 是单个缓冲区：在命名空间锁内序列化、CRC32 校验、用同一批字节计算 lineage 记录的 SHA-1（不重新打开文件），然后通过不可预测的独占临时文件（`O_EXCL|O_NOFOLLOW`，16 位 CSPRNG 十六进制数字）、完整写入（零进展写入是硬错误）、文件 fsync、检查结果的 close、描述符相对的 rename 和目录 fsync 发布。恢复时，文件只被读取一次到一个有界缓冲区；租约绑定到其头部，可信记录对完整快照的 SHA-1 在同一批字节上重新计算，这些字节被解析到私有临时模型中，在触碰任何共享状态之前检查每一项已提交格式契约（魔数、版本、命名空间身份、保留字段、10 位 epoch、计数器、CRC32、规则数、规则种类、键长度、generation 范围、截断、尾随字节、重复）。被拒绝的模型会被释放；被拒绝的快照绝不部分恢复。
+
+**可信侧证据。** `<state-directory>.p4-lineage` 是状态目录在父目录中的同级文件，用 SHA-1 摘要绑定完整快照。`/var/lib/ngx-cache-purge/<sha1(state path)>.lease` 是预提交的租约：每个持久化运行在接受第一次变更之前必须发布为 RUNNING，只有已提交的快照才能把它变为 CLEAN。启动时只有在没有脏标记、CLEAN 租约精确指向该快照且 lineage 记录匹配时才恢复。模块从不删除快照或 lineage 记录。降级运行在提供服务前污染该记录；做不到时（父目录不是 master 私有）改为禁用缓存。
+
+**变更证据。** `ngx_http_cache_purge_generation_invalidate()` 按"开始与 serial"、"规则变更"、"发布"、"证据提交"运行，每一步各自获取命名空间锁，因此在步骤之间被杀的 worker 会释放锁，而不是把命名空间卡死。共享状态携带 `committed_serial`、`mutation_in_progress` 和 `poisoned`。快照首先查询这道闸门：提前尝试只拒绝、不闩上，因为存活的变更者仍可能完成；最终尝试在 worker 退出之后运行，会拒绝并为本次运行剩余时间闩上 `poisoned`。第一次提前尝试设置 `draining`，之后每个失效都会在每一步被拒绝。
+
+**关闭看门狗。** `ngx_cache_purge_module.c` 中的一个 `pthread_mutex_t` 守护整个看门狗生命周期：cycle 指针、started/stop/done 标志和 atfork 重启标志。`init_module` 在锁内决定本次运行是否需要看门狗（前台 master 总是需要；守护 master 只在上一代线程仍在运行时需要），并在那里发布最新的 cycle，因此线程绝不会观察到与无锁读取者竞争的 cycle 写入。线程每次迭代取锁，观察 `ngx_quit`/`ngx_terminate`，在持锁状态下运行提前持久化（这也排除了并发的 fork），睡眠 100 ms，50 次尝试后带警告放弃。统一的停止流程在锁内设置 stop 标志，释放锁，然后才 join；atfork prepare 处理器以同样方式停止线程，并跨 `fork()` 持有互斥锁。创建线程前后屏蔽信号，使线程继承信号掩码；如果经过一次有界重试仍无法恢复之前的掩码，进程以状态 2 退出，而不是在 TERM/HUP 被屏蔽的状态下继续存活。
+
+**范围限制。** lineage 的 SHA-1 绑定的是针对状态目录内部写入者的完整性；它不是针对同 UID 写入者的身份认证，任何本地记录都无法检测在假设边界之外完成的整体回滚。OFD 只解决锁和描述符生命周期。不同模块版本之间共享的状态（通过共享状态和快照的版本字段拒绝）以及网络文件系统，都不在可信保证之内。NGINX 共享区互斥锁不是健壮锁：持有它的进程被杀会让该命名空间卡死直到重启，不声称能恢复。
 
 <a id="execution-model"></a>
 
