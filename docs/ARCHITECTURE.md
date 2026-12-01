@@ -8,11 +8,13 @@ The build still produces one NGINX module. Its implementation is separated by re
 | `ngx_cache_purge_handler.c` | HTTP dispatch, access checks, protocol/cache lookup and exact purge |
 | `ngx_cache_purge_queue.c` | SHM admission and deduplication, scheduling, worker lifecycle and status metrics |
 | `ngx_cache_purge_walk.c` | Bounded directory traversal, native cache-header validation, unlink and Vary cleanup |
-| `ngx_cache_purge_invalidation.c` | Namespace state, generation rules, cache-key binding and invalidation |
+| `ngx_cache_purge_invalidation.c` | Namespace state, generation rules, cache-key binding, invalidation, and the staged persistence boot, snapshot, lineage and lease |
+| `ngx_cache_purge_persistence.c` | Master-owned persistence registry: identity across reloads, phase transitions, close-only descriptor abandonment |
 | `ngx_cache_purge_refresh.c` | Bounded scans, conditional HEAD subrequests and continuation |
 | `ngx_cache_purge_response.c` | HTTP result catalog, headers, escaping and response bodies |
 | `ngx_cache_purge.h` | Private shared types/contracts and common path helpers |
-| `ngx_cache_purge_invalidation.h` | Private invalidation interface |
+| `ngx_cache_purge_invalidation.h` | Private invalidation interface, persistence modes and degraded reasons |
+| `ngx_cache_purge_persistence.h` | Private registry entry, lifecycle phases and the OFD-lock backend guard |
 | `ngx_cache_purge_upstream.h` | Protocol interfaces and version-specific core layout adapters |
 | `ngx_cache_purge_posix.h`, `ngx_cache_purge_win32.h` | Platform filesystem operations |
 
@@ -30,9 +32,39 @@ NGINX 1.7.11 introduced thread pools, but its `epoll` notification writes the wa
 
 The current design has no filesystem tag index to rebuild at cold start. Generation rules and namespace epochs do not require discovering every cache file before serving requests. Reusing the native cache loader therefore does not replace an existing bootstrap pass in this implementation.
 
+Persistence does not change this. A warm restore keeps the epoch and the rules, but the native cache loader still has to repopulate its own shared-memory index from disk before HITs resume, and a cold start makes every existing file unreachable until it is requested again. The module neither replaces nor measures that pass: no measurement of restart HIT/MISS behavior or origin request amplification exists for this implementation (see the [coverage map](../t/COVERAGE.md)).
+
 For a future persistent file-to-tag index, populating it during the native loader walk could avoid a second directory walk. That needs a defined metadata format and a core integration point: `ngx_http_file_cache_loader` is an internal callback, not a public per-file module hook. Merely wrapping the path's loader callback does not expose every visited file. Any integration must preserve the native manager/loader data and lifecycle, including the manager callback unit change at 1.11.5. The fixture for that boundary is a prototype, not a production loader backend.
 
 Relevant core implementation: [`src/http/ngx_http_file_cache.c`](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_file_cache.c), [`src/event/modules/ngx_epoll_module.c`](https://github.com/nginx/nginx/blob/master/src/event/modules/ngx_epoll_module.c), and the versioned [1.7.11](https://nginx.org/download/nginx-1.7.11.tar.gz) / [1.7.12](https://nginx.org/download/nginx-1.7.12.tar.gz) source archives.
+
+## Namespace state persistence
+
+This section describes how the persistence contract in [generation-key operation](OPERATIONS.md#generation-invalidation) is implemented. It applies to Linux builds with the descriptor-relative backend (`NGX_CACHE_PURGE_HAVE_AT`, probed in `config`) and Linux open-file-description locks (`NGX_CACHE_PURGE_HAVE_OFD_LOCK`, defined when `F_OFD_SETLK` is available). On other platforms a namespace keeps serving and invalidating in memory, and no snapshot is ever restored.
+
+**Ownership.** `ngx_cache_purge_persistence.c` keeps one registry entry per namespace, allocated from the process heap so that it survives reloads and is never freed with a cycle pool. The master (daemon or foreground) and a single-process NGINX own the state directory descriptor, the lock descriptor and the dirty/poisoned evidence. The registry phases are NEW → VERIFIED → LOCKED → ACTIVE → FINALIZING → RELEASED, with FAILED and POISONED as terminal sinks; `ngx_http_cache_purge_persistence_transition()` enforces every transition. Workers, the cache manager and the cache loader run a close-only abandonment of the inherited descriptors in the module `init_process` hook: it never unlocks, unlinks, rewrites or publishes anything, so a forked process cannot keep the master's lock alive after the master exits or reach the state directory through a descriptor that the path checks no longer govern. A reload only attaches to an existing entry.
+
+**Boot.** `ngx_http_cache_purge_generation_boot()` runs in `init_module` and returns immediately for `nginx -t`/`-T`. It is staged:
+
+1. Preflight for every namespace: draw both epoch candidates from the OS CSPRNG before anything touches the directory; decide same-UID from the effective UIDs (a non-root master cannot switch users, a root master takes the worker user from the core configuration); require a master-private parent of the state directory; verify the state directory (no-follow directory-only open, owner and mode checked, device and inode recorded, mode tightened to `0700`); detect two namespaces that resolve to the same directory.
+2. Acquire the OFD lock on `.lock` for every namespace that still plans to persist; detect aliased lock inodes.
+3. Decide restore, rotation or cold start per namespace without touching shared state.
+4. Perform the fallible durable precommits: sweep stale temporaries, handle the dirty marker, create a new epoch when needed and publish the RUNNING lease.
+5. One commit point of pure memory work publishes every outcome.
+
+A precommit failure rolls every namespace back in reverse order: it removes only artifacts the boot created, restores directory modes and preserves dirty evidence. Only missing shared state is fatal for the whole boot; environment problems select the degraded or disabled outcome for that namespace.
+
+**Anchoring and lock.** Every later state operation resolves relative to the verified directory descriptor (`openat`, `renameat`, `unlinkat`, `fstatat`); the configured path is only a label. The lock is `F_OFD_SETLK` on `<state-directory>/.lock`, which must be a regular master-owned single-link file without group/other permissions. There is no legacy process-lock fallback: without the anchored backend or the OFD backend the namespace runs the explicit non-persistent path (`degraded_reason: state-lock`). Contention, meaning a second live master, disables the namespace cache for that run instead of risking two writers.
+
+**Snapshot and restore.** The snapshot `<hex(name)>.state` is one buffer: serialized under the namespace lock, CRC32-checksummed, SHA-1-digested for the lineage record from the same bytes (no reopen), then published through an unpredictable exclusive temporary file (`O_EXCL|O_NOFOLLOW`, 16 CSPRNG hex digits), a complete write (a zero-progress write is a hard error), file fsync, checked close, descriptor-relative rename and directory fsync. On restore the file is read exactly once into one bounded buffer; the lease is bound to its header, the trusted record's full-snapshot SHA-1 is recomputed over the same bytes, and the bytes are parsed into a private temporary model that checks every committed-format contract (magic, version, namespace identity, reserved fields, ten-digit epoch, counters, CRC32, rule count, rule kind, key length, generation range, truncation, trailing bytes, duplicates) before any shared state is touched. A refused model is freed; a refused snapshot never partially restores.
+
+**Trusted-side evidence.** `<state-directory>.p4-lineage`, a sibling of the directory in its parent, binds the complete snapshot with a SHA-1 digest. `/var/lib/ngx-cache-purge/<sha1(state path)>.lease` is a precommitted lease that every persistent run publishes as RUNNING before its first mutation and that only a committed snapshot turns CLEAN. A boot restores only with no dirty marker, a CLEAN lease naming exactly this snapshot and a matching lineage record. The module never deletes the snapshot or the lineage record. A degraded run poisons the record before serving; when it cannot, because the parent is not master-private, the cache is disabled instead.
+
+**Mutation evidence.** `ngx_http_cache_purge_generation_invalidate()` runs as begin and serial, rule change, publication, evidence commit, each step under its own acquisition of the namespace lock, so a worker killed between steps releases the lock instead of wedging the namespace. The shared state carries `committed_serial`, `mutation_in_progress` and `poisoned`. A snapshot consults this gate first: the early attempt refuses without latching, because a live mutator may still finish; the final attempt, run after the workers are gone, refuses and latches `poisoned` for the rest of the run. The first early attempt sets `draining`, and every later invalidation is rejected at each step.
+
+**Shutdown watchdog.** One `pthread_mutex_t` in `ngx_cache_purge_module.c` guards the whole watchdog lifecycle: the cycle pointer, the started/stop/done flags and the atfork restart flag. `init_module` decides under the mutex whether a run needs a watchdog (always in a foreground master; in a daemon master only when a thread from a previous incarnation is still running) and publishes the newest cycle there, so the thread can never observe a cycle write that raced with a lock-free reader. The thread takes the mutex per iteration, observes `ngx_quit`/`ngx_terminate`, runs the early persist while holding the mutex (which also excludes a concurrent fork), sleeps 100 ms and gives up after 50 attempts with a warning. The unified stop sets the stop flag under the mutex, releases it and only then joins; the atfork prepare handler stops the thread the same way and holds the mutex across `fork()`. Signals are blocked around `pthread_create` so the thread inherits the mask; if the previous mask cannot be restored even after one bounded retry, the process exits with status 2 instead of staying alive with TERM/HUP blocked.
+
+**Scope limits.** The lineage SHA-1 binds integrity against a writer inside the state directory; it is not authentication against a same-UID writer, and no local record can detect a complete rollback performed outside the assumed boundary. OFD covers locking and descriptor lifetime only. Shared state between different module versions (refused through the shared-state and snapshot version fields) and network filesystems are outside the trusted guarantee. NGINX shared-zone mutexes are not robust: a process killed while holding one wedges that namespace until a restart, and recovery is not claimed.
 
 ## Execution model
 

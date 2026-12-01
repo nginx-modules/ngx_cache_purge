@@ -45,6 +45,8 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 - **Status metrics** — per-cache queue, deletion and HIT/MISS statistics, optionally split by traffic class.
 - **Generation keys** — invalidate exact keys, prefixes or namespaces without
   synchronous deletion; late writes to old generations remain unreachable.
+  On Linux, the namespace state can optionally survive a graceful restart
+  when a real privilege boundary exists. See [generation-key operation](#generation-invalidation).
 - **REFRESH** — check cached proxy content against the origin without
   prewarming it. See [REFRESH](#conditional-refresh).
 
@@ -52,7 +54,7 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 
 ## Compatibility
 
-Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
+Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -112,47 +114,50 @@ case sensitivity and selector rules.
 
 Generation keys prevent new requests from reaching invalidated entries,
 including stale files written by older in-flight requests. See
-[generation-key operation](docs/OPERATIONS.md#generation-invalidation) for
-namespace persistence and cleanup constraints.
+[generation-key operation](docs/OPERATIONS.md#generation-invalidation)
+for the full contract.
 
-The master process recreates the namespace dirty marker at startup. In
-`daemon off` mode (including the Docker deployment), SIGTERM or SIGQUIT starts
-an early watchdog snapshot. The namespace then drains: late PURGE/REFRESH
-invalidations are rejected so no mutation can follow the snapshot. A
-successful snapshot commits the trusted lineage record and the clean
-restore lease and only then removes the marker before workers finish exiting;
-final shutdown repeats the atomic commit order and releases the state lock. A
-subsequent SIGKILL can therefore preserve the epoch and invalidation rules. If
-the early snapshot cannot be written, the marker stays in place and the next
-start rotates the epoch so invalidated entries stay unreachable. With the default
-`daemon on`, nginx has no post-daemonization module hook to retain the
-watchdog, so only final master shutdown persists state and a forced kill may
-still start cold. `nginx -t` and `nginx -T` do not touch this state.
+A namespace's epoch and invalidation rules can survive a graceful restart.
+The master commits them to a state directory at shutdown and restores them
+at the next start, but only when the persisted state is provably trusted.
+The contract is:
 
-Supported trust model for warm restore: the control path
-(`/var/lib/ngx-cache-purge`), the state directory, their parent
-directories, and every relevant ancestor must remain non-attacker-writable
-for the entire supported lifetime. A fully compromised worker is in scope
-but cannot modify, rename, recreate or replace those paths in the first
-place; a currently untrusted path degrades or disables immediately with a
-visible diagnostic and never restores. Any external compromise, rename,
-recreation, or ancestor-writable interval invalidates the restoration
-lineage and requires an explicit operator reset (delete the state files
-and the lease record) or a genuinely fresh state path before warm
-restore. This is an operational trust boundary, not a claim of automatic
-historical detection: no record on the same writable disk can prove the
-violation happened, so automatic restore will trust a merely repaired path
-again, and permission repair is not a recovery procedure. Deployments that
-must keep warm restore safe after such a violation need a non-rollbackable
-trust anchor (for example a TPM or remote attestation), which is out of
-scope for this module.
-Persistence never aborts startup: an untrusted or unavailable state
-directory, a master that shares its UID with the workers, a contended state
-lock, or an unavailable OS CSPRNG degrades the namespace explicitly
-(`persistence`/`degraded_reason` in the status JSON) instead of stopping
-nginx, and a missing safe epoch disables the namespace cache and passes
-requests straight through to the origin. See
-[generation-key operation](docs/OPERATIONS.md#generation-invalidation).
+- **Restore only what is trusted, otherwise start cold, never resurrect.**
+  A start that finds no trusted snapshot begins with a fresh random epoch.
+  Existing cache files then stay unreachable until they are requested again,
+  so the origin sees misses until the cache is warm; invalidated entries
+  never come back.
+- **Clean shutdowns persist; a forced kill promises nothing.** In a
+  foreground master (`daemon off`) and in single-process mode, SIGTERM or
+  SIGQUIT starts a bounded, best-effort early snapshot (about five seconds
+  at most) while workers are still exiting; the final shutdown commits
+  again. With the default `daemon on`, only the final shutdown snapshot
+  runs. An interrupted or failed snapshot leaves a dirty marker and the
+  next start is cold. Recovery from an arbitrary SIGKILL is not promised.
+- **Persistence never stops nginx.** An unavailable or untrusted state
+  directory, a missing lock, a second live master or an unavailable OS
+  CSPRNG is logged and exposed in the status JSON. Most cases degrade the
+  namespace: invalidation keeps working in memory, nothing is restored or
+  written, and the next start is cold. When no safe epoch can be
+  established, the namespace cache is disabled and every request passes
+  through to the origin until nginx is restarted.
+- **Trust is decided by actual privileges, on Linux.** Persistence requires
+  the master and its workers to run as different users, a master-owned
+  state directory whose parent is not writable by others, and Linux
+  open-file-description locks. A master that shares its UID with its
+  workers (rootless nginx, `user root`, or any non-root master) runs
+  non-persistent; there is no opt-in. The lock and the state directory give
+  no wider platform guarantee; network filesystems and shared state between
+  different module versions are not covered.
+- `nginx -t` and `nginx -T` do not touch this state.
+
+Operators must keep the state directory, its parent and the module control
+directory (`/var/lib/ngx-cache-purge`) non-attacker-writable for the whole
+lifetime of the cache, and reset the state after any violation. See the
+[directive reference](docs/DIRECTIVES.md#cache_purge_namespace) for the
+directory requirements and the degraded reasons, and
+[migration](docs/MIGRATION.md#enabling-namespace-persistence) for the setup
+and reset procedures.
 
 <a id="conditional-refresh"></a>
 
@@ -171,7 +176,7 @@ or extending its TTL. See [REFRESH semantics and limits](docs/REFRESH.md).
 
 ## Migration
 
-v4 defaults to JSON and returns `200 no_match` for a missing entry. `cache_purge_legacy_status` only warns and no longer changes responses. Update clients and perform a full restart when upgrading from a different shared-memory layout. Generation keys are opt-in and change cache filenames. See [migration details](docs/MIGRATION.md).
+v4 defaults to JSON and returns `200 no_match` for a missing entry. `cache_purge_legacy_status` only warns and no longer changes responses. Update clients and perform a full restart when upgrading from a different shared-memory layout. Generation keys are opt-in and change cache filenames. Namespace persistence is a further opt-in that needs Linux, separate master and worker users and a master-owned state directory. See [migration details](docs/MIGRATION.md).
 
 <a id="documentation"></a>
 
