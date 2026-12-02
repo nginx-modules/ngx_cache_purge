@@ -41,9 +41,15 @@ The module never deletes a snapshot or a lineage record, and it cannot detect a 
 | Delete the state files and the lease record, or configure a genuinely fresh state path | Everything is reset immediately: the next start is a silent cold start |
 | Repair permissions only | Not a recovery. Automatic restore trusts a repaired path again; after any violation use one of the rows above |
 
-Use the reset when the state directory, its parent, the control directory or an ancestor was writable by an attacker or by the worker user at any time; when a snapshot or lineage record was replaced outside the module; after a degraded run when no old state may remain; or when the log names a refused restore and a clean state is preferred over waiting for the next clean commit.
+Use the reset when the state directory, its parent, the control directory or an ancestor was writable by an attacker or by the worker user at any time; when a worker was compromised, even if no attacker ever wrote the state directory, because the rules live in shared memory and the next clean shutdown persists whatever a hostile worker changed there; when a snapshot or lineage record was replaced outside the module; after a degraded run when no old state may remain; or when the log names a refused restore and a clean state is preferred over waiting for the next clean commit.
 
 A refused or degraded start is never a reason to clear the NGINX cache directory: cache files are keyed by the epoch, so a rotated epoch makes them unreachable on its own, and they expire through the normal cache manager.
+
+<a id="binary-upgrade"></a>
+
+## Binary upgrades
+
+A master that starts while the previous one is still alive finds the state lock held and disables the cache of every persistent namespace for its whole life, with the reason `lock-contention`: requests pass through to the origin and PURGE and REFRESH answer `500 cache_unavailable`. Nothing re-enables the cache at runtime; neither a reload nor the exit of the old master changes that. After a binary upgrade (`USR2`) restart nginx completely to get the cache back. A master that starts only after the previous one has exited restores normally, which is what an ordered stop and start does.
 
 ## From the original FRiCKLE module
 

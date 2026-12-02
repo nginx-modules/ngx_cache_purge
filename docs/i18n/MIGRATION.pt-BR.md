@@ -49,9 +49,15 @@ O módulo nunca exclui um snapshot ou um registro de linhagem, e não pode detec
 | Excluir os arquivos de estado e o registro de lease, ou configurar um caminho de estado realmente novo | Tudo é redefinido imediatamente: a inicialização seguinte é uma inicialização a frio silenciosa |
 | Apenas reparar permissões | Não é uma recuperação. A restauração automática volta a confiar em um caminho reparado; após qualquer violação use uma das linhas acima |
 
-Use a redefinição quando o diretório de estado, seu pai, o diretório de controle ou um ancestral esteve gravável por um atacante ou pelo usuário worker em algum momento; quando um snapshot ou registro de linhagem foi substituído fora do módulo; depois de uma execução degradada quando nenhum estado antigo pode permanecer; ou quando o log nomeia uma restauração recusada e um estado limpo é preferível a esperar a próxima confirmação limpa.
+Use a redefinição quando o diretório de estado, seu pai, o diretório de controle ou um ancestral esteve gravável por um atacante ou pelo usuário worker em algum momento; quando um worker foi comprometido, mesmo que nenhum atacante tenha gravado no diretório de estado, porque as regras vivem na memória compartilhada e o próximo desligamento limpo torna persistente tudo o que um worker hostil alterou ali; quando um snapshot ou registro de linhagem foi substituído fora do módulo; depois de uma execução degradada quando nenhum estado antigo pode permanecer; ou quando o log nomeia uma restauração recusada e um estado limpo é preferível a esperar a próxima confirmação limpa.
 
 Uma inicialização recusada ou degradada nunca é motivo para limpar o diretório de cache do NGINX: os arquivos de cache levam a época na chave, de modo que uma época rotacionada os torna inalcançáveis por si só, e eles expiram pelo gerenciador de cache normal.
+
+<a id="binary-upgrade"></a>
+
+### Atualização binária
+
+Um master que inicia enquanto o anterior ainda está vivo encontra o bloqueio de estado mantido e desativa o cache de cada namespace persistente por toda a sua vida, com o motivo `lock-contention`: requisições passam direto para a origem e PURGE e REFRESH respondem `500 cache_unavailable`. Nada reativa o cache em tempo de execução; nem um reload nem o encerramento do master antigo mudam isso. Após uma atualização binária (`USR2`), reinicie o nginx completamente para recuperar o cache. Um master que só inicia depois que o anterior terminou restaura normalmente, que é o que uma parada seguida de uma inicialização ordenadas faz.
 
 <a id="from-the-original-frickle-module"></a>
 

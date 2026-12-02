@@ -353,6 +353,7 @@ Context: http
 - **控制目录。** `/var/lib/ngx-cache-purge` 及其父目录必须归 master 所有，且组和其他用户不可写。运行实例在接受第一次变更之前必须先在那里发布 RUNNING 租约；做不到时缓存被禁用（`control-directory`）。
 - **锁文件。** `.lock` 必须是归 master 所有的普通文件，没有硬链接，组和其他用户无任何权限；否则命名空间降级（`state-lock`）。
 - **祖先目录。** 控制路径、状态路径、它们的父目录以及所有相关祖先，在缓存的整个生命周期内都必须保持不可被攻击者写入。被完全控制的普通 worker 不得有任何写入它们的途径。
+- **共享内存中的规则。** epoch、generation 计数器和规则 trie 位于每个 worker 都可写的共享内存中。master 在关闭时原样把它们写入快照，无法区分合法的 PURGE 与被攻陷的 worker 所做的修改，因此上述要求保护的是持久化文件，而不是其内容。worker 被攻陷后必须重置状态（参见[迁移](MIGRATION.zh-CN.md#resetting-and-recovering-namespace-state)）；否则下一次干净关闭会把 worker 的修改持久化，下一次启动会把它当作可信状态恢复。
 
 代码会拒绝当前不可信的路径，并以降级或禁用方式继续服务。它不检测历史回滚：由 master 等价攻击者重写的快照与记录对，或在假设边界之外被整体回滚的状态，都不会被发现，权限看起来正常后自动恢复会重新信任该路径。因此修复权限不是恢复程序；发生此类违规后必须重置状态或配置一个全新的状态路径（参见[迁移](MIGRATION.zh-CN.md#resetting-and-recovering-namespace-state)）。不可回滚的信任锚点不在本模块范围内。
 
@@ -367,7 +368,7 @@ Context: http
 | `same-uid` | master 与 worker 同一 UID | 从不恢复也不发布快照；lineage 记录可撤销时以内存中的新 epoch 非持久运行，否则缓存被禁用且原因不变 |
 | `state-directory` | 状态目录无法创建或打开、不是目录、属主或权限错误；或脏标记、epoch 标记无法创建或无法证明已持久化 | 非持久；标记无法证明已持久化时缓存被禁用 |
 | `state-lock` | 平台没有 OFD 锁后端，或锁文件不是可信的、归 master 所有的单链接普通文件 | 非持久。Windows 构建从不报告此原因：其预检和锁步骤被编译掉，命名空间显示为 active 却从不恢复（参见[平台范围](OPERATIONS.zh-CN.md#trust-model)） |
-| `lock-contention` | 另一个存活的 master 持有状态锁（二进制升级、第二个容器） | 缓存被禁用；请求直通 |
+| `lock-contention` | 另一个存活的 master 持有状态锁（二进制升级、第二个容器） | 缓存在该 master 的整个生命周期内被禁用；请求直通；只有完整重启才会重新启用（参见[迁移](MIGRATION.zh-CN.md#binary-upgrade)） |
 | `no-entropy` | 操作系统 CSPRNG 没有给出随机数 | 缓存被禁用；请求直通 |
 | `parent-directory` | 状态目录的父目录不是 master 私有 | 缓存被禁用；请求直通；会尽力留下脏标记，使之后仅修复权限也无法恢复旧快照 |
 | `control-directory` | 无法在控制目录发布 RUNNING 租约 | 缓存被禁用；请求直通 |

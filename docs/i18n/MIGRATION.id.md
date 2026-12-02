@@ -49,9 +49,15 @@ Modul tidak pernah menghapus snapshot atau catatan lineage, dan tidak dapat mend
 | Menghapus file status dan catatan lease, atau mengonfigurasi jalur status yang benar-benar baru | Semuanya langsung direset: start berikutnya cold start senyap |
 | Hanya memperbaiki izin | Bukan pemulihan. Pemulihan otomatis kembali mempercayai jalur yang diperbaiki; setelah pelanggaran apa pun gunakan salah satu baris di atas |
 
-Gunakan reset ketika direktori status, induknya, direktori kontrol, atau leluhurnya pernah dapat ditulis oleh penyerang atau pengguna worker; ketika snapshot atau catatan lineage diganti di luar modul; setelah run degraded bila tidak boleh ada status lama yang tersisa; atau ketika log menyebut pemulihan yang ditolak dan status bersih lebih dipilih daripada menunggu commit bersih berikutnya.
+Gunakan reset ketika direktori status, induknya, direktori kontrol, atau leluhurnya pernah dapat ditulis oleh penyerang atau pengguna worker; ketika worker terkompromi, meskipun tidak ada penyerang yang pernah menulis direktori status, karena aturan berada di memori bersama dan shutdown bersih berikutnya mempertahankan apa pun yang diubah worker jahat di sana di status persisten; ketika snapshot atau catatan lineage diganti di luar modul; setelah run degraded bila tidak boleh ada status lama yang tersisa; atau ketika log menyebut pemulihan yang ditolak dan status bersih lebih dipilih daripada menunggu commit bersih berikutnya.
 
 Start yang ditolak atau degraded tidak pernah menjadi alasan mengosongkan direktori cache NGINX: file cache memakai epoch dalam kuncinya, sehingga epoch yang dirotasi membuatnya tidak dapat diakses dengan sendirinya, dan file itu kedaluwarsa melalui manajer cache yang biasa.
+
+<a id="binary-upgrade"></a>
+
+### Upgrade biner
+
+Master yang start ketika master sebelumnya masih hidup mendapati kunci status dipegang dan mematikan cache setiap namespace persisten selama sisa hidupnya, dengan alasan `lock-contention`: permintaan diteruskan ke origin, dan PURGE serta REFRESH menjawab `500 cache_unavailable`. Tidak ada yang mengaktifkan cache kembali saat runtime; reload maupun berhentinya master lama tidak mengubahnya. Setelah upgrade biner (`USR2`), restart nginx sepenuhnya agar cache kembali. Master yang baru start setelah master sebelumnya berhenti memulihkan seperti biasa; itulah yang dilakukan stop lalu start yang berurutan.
 
 <a id="from-the-original-frickle-module"></a>
 

@@ -49,9 +49,15 @@ Das Modul löscht nie einen Snapshot oder einen Lineage-Datensatz und kann einen
 | Die Zustandsdateien und den Lease-Datensatz löschen oder einen wirklich frischen Zustandspfad konfigurieren | Alles ist sofort zurückgesetzt: Der nächste Start ist ein stiller Kaltstart |
 | Nur Berechtigungen reparieren | Keine Wiederherstellung. Die automatische Wiederherstellung vertraut einem reparierten Pfad wieder; nach jedem Verstoß eine der Zeilen darüber verwenden |
 
-Verwenden Sie den Reset, wenn das Zustandsverzeichnis, sein übergeordnetes Verzeichnis, das Kontrollverzeichnis oder ein Vorfahre zu irgendeinem Zeitpunkt für einen Angreifer oder den Worker-Benutzer schreibbar war; wenn ein Snapshot oder Lineage-Datensatz außerhalb des Moduls ersetzt wurde; nach einem degradierten Lauf, wenn kein alter Zustand bleiben darf; oder wenn das Protokoll eine abgelehnte Wiederherstellung nennt und ein sauberer Zustand dem Warten auf den nächsten sauberen Commit vorgezogen wird.
+Verwenden Sie den Reset, wenn das Zustandsverzeichnis, sein übergeordnetes Verzeichnis, das Kontrollverzeichnis oder ein Vorfahre zu irgendeinem Zeitpunkt für einen Angreifer oder den Worker-Benutzer schreibbar war; wenn ein Worker kompromittiert wurde, auch wenn kein Angreifer je das Zustandsverzeichnis beschrieben hat, weil die Regeln im gemeinsamen Speicher liegen und der nächste saubere Shutdown alles dort von einem bösartigen Worker Geänderte persistent macht; wenn ein Snapshot oder Lineage-Datensatz außerhalb des Moduls ersetzt wurde; nach einem degradierten Lauf, wenn kein alter Zustand bleiben darf; oder wenn das Protokoll eine abgelehnte Wiederherstellung nennt und ein sauberer Zustand dem Warten auf den nächsten sauberen Commit vorgezogen wird.
 
 Ein abgelehnter oder degradierter Start ist nie ein Grund, das NGINX-Cache-Verzeichnis zu leeren: Cache-Dateien tragen die Epoche im Schlüssel, eine rotierte Epoche macht sie also von selbst unerreichbar, und sie laufen über den normalen Cache-Manager ab.
+
+<a id="binary-upgrade"></a>
+
+### Binär-Upgrade
+
+Ein Master, der startet, während der vorherige noch lebt, findet das Zustandsschloss gehalten und schaltet den Cache jedes persistenten Namensraums für seine gesamte Lebensdauer mit der Ursache `lock-contention` ab: Anfragen werden an den Ursprung durchgereicht, und PURGE und REFRESH antworten mit `500 cache_unavailable`. Zur Laufzeit schaltet nichts den Cache wieder ein; weder ein Reload noch der Exit des alten Masters ändert daran etwas. Führen Sie nach einem Binär-Upgrade (`USR2`) einen vollständigen Neustart von nginx aus, um den Cache zurückzubekommen. Ein Master, der erst startet, nachdem der vorherige beendet wurde, stellt normal wieder her; genau das leistet ein geordnetes Stoppen und anschließendes Starten.
 
 <a id="from-the-original-frickle-module"></a>
 
