@@ -156,6 +156,15 @@ static ngx_int_t ngx_http_cache_purge_state_dir_open(
  * pathological EEXIST loop, it is never a predictable fallback. */
 #define NGX_CACHE_PURGE_TMP_RETRIES    8
 
+/*
+ * Bound on the nodes one rule-trie walk visits.  The trie is shared memory
+ * any worker can write, so a planted cycle must not spin the master's
+ * snapshot forever.  A node costs at least 32 bytes of zone, so no trie that
+ * fits in a zone reaches this bound; it only turns a corrupted tree into a
+ * bounded failure that keeps the dirty marker.
+ */
+#define NGX_CACHE_PURGE_RULE_WALK_MAX  (64 * 1024 * 1024)
+
 typedef ngx_int_t (*ngx_http_cache_purge_rule_visit_pt)(void *ctx,
     const u_char *key, size_t len, uint64_t generation);
 
@@ -246,6 +255,7 @@ ngx_http_cache_purge_rule_walk(ngx_http_cache_purge_generation_t *state,
     ngx_http_cache_purge_rule_frame_t  *frames, *frame;
     ngx_http_cache_purge_rule_t        *node;
     size_t                              depth, sp;
+    size_t                              visited = 0;
     ngx_int_t                           rc;
 
     if (root == NULL) {
@@ -272,6 +282,11 @@ ngx_http_cache_purge_rule_walk(ngx_http_cache_purge_generation_t *state,
         if (node == NULL) {
             sp--;
             continue;
+        }
+
+        if (++visited > NGX_CACHE_PURGE_RULE_WALK_MAX) {
+            ngx_free(frames);
+            return NGX_ERROR;
         }
 
         frame->node = node->sibling;

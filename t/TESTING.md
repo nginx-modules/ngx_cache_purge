@@ -165,6 +165,9 @@ Native fixtures compile extracted production helper bodies. Checks cover:
 - The snapshot evidence gate (`poisoned`, in-progress or lagging
   `committed_serial`) and the staged generation mutation with its commit
   completion under the lock.
+- A cycle planted in a rule trie, which any worker can write, fails the
+  snapshot walk after a bounded number of nodes and leaves the committed
+  snapshot untouched. A hard `timeout 20` proves the walk cannot spin.
 - Snapshot validation through a private temporary model (every
   committed-format contract) and publication windows under syscall fault
   injection: exclusive create, complete and zero-progress writes, file fsync,

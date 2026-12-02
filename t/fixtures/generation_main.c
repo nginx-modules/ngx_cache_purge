@@ -217,6 +217,52 @@ int main(int argc, char **argv)
             }
         }
 
+        /*
+         * A cycle planted in the rule trie, which any worker can write, must
+         * not turn the master's snapshot walk into an endless loop: the walk
+         * gives up after a bounded number of nodes, the publication is
+         * refused and the committed snapshot keeps its bytes.
+         */
+        {
+            ngx_http_cache_purge_rule_t         loop;
+            ngx_http_cache_purge_rule_t        *saved;
+            ngx_http_cache_purge_rule_write_t  ctx;
+            u_char                              path[NGX_CACHE_PURGE_LOGICAL_KEY_MAX + 1];
+            u_char                              before[4096], after[4096];
+            char                                snapshot[512];
+            FILE                               *f;
+            size_t                              n, m;
+
+            snprintf(snapshot, sizeof(snapshot), "%s/images.state", argv[1]);
+            f = fopen(snapshot, "r");
+            assert(f != NULL);
+            n = fread(before, 1, sizeof(before), f);
+            assert(fclose(f) == 0);
+            assert(n > 0 && n < sizeof(before));
+
+            memset(&loop, 0, sizeof(loop));
+            loop.sibling = &loop;   /* at the baseline it emits no rule */
+            loop.generation = state.baseline;
+
+            memset(&ctx, 0, sizeof(ctx));
+            assert(ngx_http_cache_purge_rule_walk(&state, &loop, path,
+                   NGX_CACHE_PURGE_LOGICAL_KEY_MAX,
+                   ngx_http_cache_purge_rule_write, &ctx, &log) == NGX_ERROR);
+            assert(ctx.count == 0);
+
+            saved = state.exact;
+            state.exact = &loop;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            state.exact = saved;
+
+            f = fopen(snapshot, "r");
+            assert(f != NULL);
+            m = fread(after, 1, sizeof(after), f);
+            assert(fclose(f) == 0);
+            assert(m == n && memcmp(before, after, n) == 0);
+        }
+
         while (state.allocated != NULL) {
             node = state.allocated;
             state.allocated = node->allocated;

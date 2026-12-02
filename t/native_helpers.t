@@ -452,7 +452,11 @@ subtest 'generation rules and conditional invalidation' => sub {
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/generation.c", $code . fixture('generation_main'));
     run(@cc, @asan, '-Wno-unused-parameter', @inc, "$tmp/generation.c", '-o', "$tmp/generation");
-    run("$tmp/generation", $tmp);
+    # The hard timeout proves that a cycle planted in a rule trie cannot
+    # spin the snapshot walk forever: before the walk bound it never returned.
+    # The hard timeout proves that a cycle planted in a rule trie cannot
+    # spin the snapshot walk forever: before the walk bound it never returned.
+    run('timeout', '20', "$tmp/generation", $tmp);
 };
 
 subtest 'restorable snapshot validation through a temporary model' => sub {
