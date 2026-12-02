@@ -48,6 +48,8 @@ jobs:
         run: python3 -m unittest discover -s t -p test_pvs_studio.py -v
       - name: Check complete and interrupted benchmark reports
         run: python3 -m unittest discover -s t -p test_cache_benchmark_report.py -v
+      - name: Check platform workflow isolation
+        run: python3 -m unittest discover -s t -p test_platform_workflows.py -v
       - id: matrix
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -276,7 +278,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: ${{ matrix.arch }}
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: MSYS
           path-type: inherit

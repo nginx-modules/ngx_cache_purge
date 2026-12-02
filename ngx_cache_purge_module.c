@@ -43,6 +43,12 @@
 
 #if (NGX_HTTP_CACHE)
 
+/* Protocols with an upstream (*_pass) in a location. */
+#define NGX_CACHE_PURGE_UPSTREAM_FASTCGI  0x01
+#define NGX_CACHE_PURGE_UPSTREAM_PROXY    0x02
+#define NGX_CACHE_PURGE_UPSTREAM_SCGI     0x04
+#define NGX_CACHE_PURGE_UPSTREAM_UWSGI    0x08
+
 /* -- module commands ---------------------------------------------------- */
 
 
@@ -2539,24 +2545,39 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_core_loc_conf_t          *clcf;
     ngx_http_cache_purge_main_conf_t  *cmcf;
     ngx_http_cache_purge_loc_conf_t  **location;
-    ngx_flag_t                         purge_set;
+    ngx_flag_t                         has_local_purge_handler;
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+    ngx_flag_t                         has_matching_upstream_purge;
+# endif
+# if (NGX_HTTP_FASTCGI)
+    ngx_http_fastcgi_loc_conf_t       *flcf;
+# endif
+# if (NGX_HTTP_PROXY)
+    ngx_http_proxy_loc_conf_t         *plcf;
+# endif
+# if (NGX_HTTP_SCGI)
+    ngx_http_scgi_loc_conf_t          *slcf;
+# endif
+# if (NGX_HTTP_UWSGI)
+    ngx_http_uwsgi_loc_conf_t         *ulcf;
+# endif
     /*
      * Save the local handler for explicit directives and named locations.
      * An if-block has no local handler: inherit the saved parent handler
      * instead, so ordinary HTTP traffic still reaches its content handler.
-     * The method gate remains installed in both cases.
+     * Preserve the method gate in anonymous locations.
      */
 # if (NGX_HTTP_FASTCGI)
-    ngx_flag_t  was_set_fastcgi;
+    ngx_flag_t  fastcgi_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_PROXY)
-    ngx_flag_t  was_set_proxy;
+    ngx_flag_t  proxy_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_SCGI)
-    ngx_flag_t  was_set_scgi;
+    ngx_flag_t  scgi_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_UWSGI)
-    ngx_flag_t  was_set_uwsgi;
+    ngx_flag_t  uwsgi_purge_explicitly_enabled;
 # endif
 
     if (conf->namespace == NULL) {
@@ -2619,16 +2640,16 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
 
 # if (NGX_HTTP_FASTCGI)
-    was_set_fastcgi = (conf->fastcgi.enable == 1);
+    fastcgi_purge_explicitly_enabled = (conf->fastcgi.enable == 1);
 # endif
 # if (NGX_HTTP_PROXY)
-    was_set_proxy   = (conf->proxy.enable   == 1);
+    proxy_purge_explicitly_enabled   = (conf->proxy.enable   == 1);
 # endif
 # if (NGX_HTTP_SCGI)
-    was_set_scgi    = (conf->scgi.enable    == 1);
+    scgi_purge_explicitly_enabled    = (conf->scgi.enable    == 1);
 # endif
 # if (NGX_HTTP_UWSGI)
-    was_set_uwsgi   = (conf->uwsgi.enable   == 1);
+    uwsgi_purge_explicitly_enabled   = (conf->uwsgi.enable   == 1);
 # endif
 
     clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
@@ -2636,18 +2657,18 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_uint_value(conf->response_type, prev->response_type,
                               NGX_CACHE_PURGE_RESPONSE_TYPE_JSON);
 
-    purge_set = (conf->conf != NGX_CONF_UNSET_PTR);
+    has_local_purge_handler = (conf->conf != NGX_CONF_UNSET_PTR);
 # if (NGX_HTTP_FASTCGI)
-    purge_set |= was_set_fastcgi;
+    has_local_purge_handler |= fastcgi_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_PROXY)
-    purge_set |= was_set_proxy;
+    has_local_purge_handler |= proxy_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_SCGI)
-    purge_set |= was_set_scgi;
+    has_local_purge_handler |= scgi_purge_explicitly_enabled;
 # endif
 # if (NGX_HTTP_UWSGI)
-    purge_set |= was_set_uwsgi;
+    has_local_purge_handler |= uwsgi_purge_explicitly_enabled;
 # endif
 
     if (conf->queue_status_cache_path.data != NULL) {
@@ -2659,7 +2680,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
             return NGX_CONF_ERROR;
         }
 # if (NGX_HTTP_FASTCGI)
-        if (was_set_fastcgi) {
+        if (fastcgi_purge_explicitly_enabled) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "ngx_cache_purge: "
                                "cache_purge_queue_status conflicts with "
@@ -2668,7 +2689,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         }
 # endif
 # if (NGX_HTTP_PROXY)
-        if (was_set_proxy) {
+        if (proxy_purge_explicitly_enabled) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "ngx_cache_purge: "
                                "cache_purge_queue_status conflicts with "
@@ -2677,7 +2698,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         }
 # endif
 # if (NGX_HTTP_SCGI)
-        if (was_set_scgi) {
+        if (scgi_purge_explicitly_enabled) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "ngx_cache_purge: "
                                "cache_purge_queue_status conflicts with "
@@ -2686,7 +2707,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
         }
 # endif
 # if (NGX_HTTP_UWSGI)
-        if (was_set_uwsgi) {
+        if (uwsgi_purge_explicitly_enabled) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "ngx_cache_purge: "
                                "cache_purge_queue_status conflicts with "
@@ -2698,7 +2719,7 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     if (clcf->handler == ngx_http_cache_purge_queue_status_handler
         || (clcf->handler == NULL && prev->queue_status_cache_path.data != NULL
-            && !purge_set))
+            && !has_local_purge_handler))
     {
         if (conf->queue_status_cache_path.data == NULL) {
             conf->queue_status_cache_path = prev->queue_status_cache_path;
@@ -2728,57 +2749,155 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     }
 # endif
 
+    /* Only an explicit purge location enforces the method gate. */
+    conf->enforce_method_gate = clcf->noname ? prev->enforce_method_gate
+                        : (has_local_purge_handler && clcf->name.len != 0);
+
+    /* Detect upstreams independently of whether their purge is enabled. */
+    conf->upstream_mask = 0;
+
 # if (NGX_HTTP_FASTCGI)
     ngx_http_cache_purge_merge_conf(&conf->fastcgi, &prev->fastcgi);
+    flcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_fastcgi_module);
+    if (flcf->upstream.upstream || flcf->fastcgi_lengths) {
+        conf->upstream_mask |= NGX_CACHE_PURGE_UPSTREAM_FASTCGI;
+    }
+# endif
 
-    if (conf->fastcgi.enable) {
+# if (NGX_HTTP_PROXY)
+    ngx_http_cache_purge_merge_conf(&conf->proxy, &prev->proxy);
+    plcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
+    if (plcf->upstream.upstream || plcf->proxy_lengths) {
+        conf->upstream_mask |= NGX_CACHE_PURGE_UPSTREAM_PROXY;
+    }
+# endif
+
+# if (NGX_HTTP_SCGI)
+    ngx_http_cache_purge_merge_conf(&conf->scgi, &prev->scgi);
+    slcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_scgi_module);
+    if (slcf->upstream.upstream || slcf->scgi_lengths) {
+        conf->upstream_mask |= NGX_CACHE_PURGE_UPSTREAM_SCGI;
+    }
+# endif
+
+# if (NGX_HTTP_UWSGI)
+    ngx_http_cache_purge_merge_conf(&conf->uwsgi, &prev->uwsgi);
+    ulcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_uwsgi_module);
+    if (ulcf->upstream.upstream || ulcf->uwsgi_lengths) {
+        conf->upstream_mask |= NGX_CACHE_PURGE_UPSTREAM_UWSGI;
+    }
+# endif
+
+    /* An "if" copies the parent's upstreams; prefer its own *_pass. */
+    if (clcf->noname
+        && (conf->upstream_mask & ~prev->upstream_mask))
+    {
+        conf->upstream_mask &= ~prev->upstream_mask;
+    }
+
+    /*
+     * A matching upstream wins, then a local directive.  A location without
+     * an upstream or a local directive keeps the inherited purge.
+     */
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+    has_matching_upstream_purge = 0;
+# endif
+# if (NGX_HTTP_FASTCGI)
+    has_matching_upstream_purge |= (conf->fastcgi.enable
+                                    && (conf->upstream_mask
+                                        & NGX_CACHE_PURGE_UPSTREAM_FASTCGI));
+# endif
+# if (NGX_HTTP_PROXY)
+    has_matching_upstream_purge |= (conf->proxy.enable
+                                    && (conf->upstream_mask
+                                        & NGX_CACHE_PURGE_UPSTREAM_PROXY));
+# endif
+# if (NGX_HTTP_SCGI)
+    has_matching_upstream_purge |= (conf->scgi.enable
+                                    && (conf->upstream_mask
+                                        & NGX_CACHE_PURGE_UPSTREAM_SCGI));
+# endif
+# if (NGX_HTTP_UWSGI)
+    has_matching_upstream_purge |= (conf->uwsgi.enable
+                                    && (conf->upstream_mask
+                                        & NGX_CACHE_PURGE_UPSTREAM_UWSGI));
+# endif
+
+# if (NGX_HTTP_FASTCGI)
+    if (conf->fastcgi.enable
+        && ((conf->upstream_mask & NGX_CACHE_PURGE_UPSTREAM_FASTCGI)
+            || (!has_matching_upstream_purge
+                && fastcgi_purge_explicitly_enabled)
+            || (conf->upstream_mask == 0 && !has_local_purge_handler
+                && (!clcf->noname || prev->conf == &prev->fastcgi))))
+    {
         conf->conf             = &conf->fastcgi;
         conf->handler          = ngx_http_fastcgi_cache_purge_handler;
-        conf->original_handler = (was_set_fastcgi || !clcf->noname)
-                                 ? clcf->handler
-                                 : prev->original_handler;
+        conf->original_handler =
+            (fastcgi_purge_explicitly_enabled || !clcf->noname
+             || clcf->handler != NULL)
+            ? clcf->handler
+            : prev->original_handler;
         clcf->handler          = ngx_http_cache_purge_access_handler;
         goto register_pool;
     }
 # endif
 
 # if (NGX_HTTP_PROXY)
-    ngx_http_cache_purge_merge_conf(&conf->proxy, &prev->proxy);
-
-    if (conf->proxy.enable) {
+    if (conf->proxy.enable
+        && ((conf->upstream_mask & NGX_CACHE_PURGE_UPSTREAM_PROXY)
+            || (!has_matching_upstream_purge
+                && proxy_purge_explicitly_enabled)
+            || (conf->upstream_mask == 0 && !has_local_purge_handler
+                && (!clcf->noname || prev->conf == &prev->proxy))))
+    {
         conf->conf             = &conf->proxy;
         conf->handler          = ngx_http_proxy_cache_purge_handler;
-        conf->original_handler = (was_set_proxy || !clcf->noname)
-                                 ? clcf->handler
-                                 : prev->original_handler;
+        conf->original_handler =
+            (proxy_purge_explicitly_enabled || !clcf->noname
+             || clcf->handler != NULL)
+            ? clcf->handler
+            : prev->original_handler;
         clcf->handler          = ngx_http_cache_purge_access_handler;
         goto register_pool;
     }
 # endif
 
 # if (NGX_HTTP_SCGI)
-    ngx_http_cache_purge_merge_conf(&conf->scgi, &prev->scgi);
-
-    if (conf->scgi.enable) {
+    if (conf->scgi.enable
+        && ((conf->upstream_mask & NGX_CACHE_PURGE_UPSTREAM_SCGI)
+            || (!has_matching_upstream_purge
+                && scgi_purge_explicitly_enabled)
+            || (conf->upstream_mask == 0 && !has_local_purge_handler
+                && (!clcf->noname || prev->conf == &prev->scgi))))
+    {
         conf->conf             = &conf->scgi;
         conf->handler          = ngx_http_scgi_cache_purge_handler;
-        conf->original_handler = (was_set_scgi || !clcf->noname)
-                                 ? clcf->handler
-                                 : prev->original_handler;
+        conf->original_handler =
+            (scgi_purge_explicitly_enabled || !clcf->noname
+             || clcf->handler != NULL)
+            ? clcf->handler
+            : prev->original_handler;
         clcf->handler          = ngx_http_cache_purge_access_handler;
         goto register_pool;
     }
 # endif
 
 # if (NGX_HTTP_UWSGI)
-    ngx_http_cache_purge_merge_conf(&conf->uwsgi, &prev->uwsgi);
-
-    if (conf->uwsgi.enable) {
+    if (conf->uwsgi.enable
+        && ((conf->upstream_mask & NGX_CACHE_PURGE_UPSTREAM_UWSGI)
+            || (!has_matching_upstream_purge
+                && uwsgi_purge_explicitly_enabled)
+            || (conf->upstream_mask == 0 && !has_local_purge_handler
+                && (!clcf->noname || prev->conf == &prev->uwsgi))))
+    {
         conf->conf             = &conf->uwsgi;
         conf->handler          = ngx_http_uwsgi_cache_purge_handler;
-        conf->original_handler = (was_set_uwsgi || !clcf->noname)
-                                 ? clcf->handler
-                                 : prev->original_handler;
+        conf->original_handler =
+            (uwsgi_purge_explicitly_enabled || !clcf->noname
+             || clcf->handler != NULL)
+            ? clcf->handler
+            : prev->original_handler;
         clcf->handler          = ngx_http_cache_purge_access_handler;
         goto register_pool;
     }
