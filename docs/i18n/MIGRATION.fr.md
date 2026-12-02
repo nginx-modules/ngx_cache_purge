@@ -49,7 +49,7 @@ Le module ne supprime jamais un instantané ni un enregistrement de lignée, et 
 | Supprimer les fichiers d’état et l’enregistrement de bail, ou configurer un chemin d’état réellement neuf | Tout est réinitialisé immédiatement : le démarrage suivant est un démarrage à froid silencieux |
 | Réparer uniquement les permissions | Ce n’est pas une récupération. La restauration automatique fait à nouveau confiance à un chemin réparé ; après toute violation, utilisez l’une des lignes ci-dessus |
 
-Utilisez la réinitialisation lorsque le répertoire d’état, son parent, le répertoire de contrôle ou un ancêtre a été accessible en écriture à un attaquant ou à l’utilisateur worker à un moment quelconque ; lorsqu’un worker a été compromis, même si aucun attaquant n’a jamais écrit dans le répertoire d’état, parce que les règles vivent en mémoire partagée et que le prochain arrêt propre rend persistante toute modification faite là par un worker hostile ; lorsqu’un instantané ou un enregistrement de lignée a été remplacé hors du module ; après une exécution dégradée lorsqu’aucun ancien état ne doit rester ; ou lorsque le journal nomme une restauration refusée et qu’un état propre est préféré à l’attente de la prochaine validation propre.
+Utilisez la réinitialisation lorsque le répertoire d’état, son parent, le répertoire de contrôle ou un ancêtre a été accessible en écriture à un attaquant ou à l’utilisateur worker à un moment quelconque ; lorsqu’un worker a été compromis, même si aucun attaquant n’a jamais écrit dans le répertoire d’état, parce que les règles vivent en mémoire partagée et que le prochain arrêt propre rend persistante toute modification faite là par un worker hostile ; lorsqu’un instantané ou un enregistrement de lignée a été remplacé hors du module ; après une exécution dégradée lorsqu’aucun ancien état ne doit rester ; avant de remettre à niveau vers une version avec persistance après avoir exécuté une version sans persistance (voir [Retour arrière](#rolling-back)) ; ou lorsque le journal nomme une restauration refusée et qu’un état propre est préféré à l’attente de la prochaine validation propre.
 
 Un démarrage refusé ou dégradé n’est jamais une raison de vider le répertoire de cache de NGINX : les fichiers de cache portent l’époque dans la clé, de sorte qu’une époque tournée les rend inaccessibles d’elle-même, et ils expirent par le gestionnaire de cache normal.
 
@@ -58,6 +58,12 @@ Un démarrage refusé ou dégradé n’est jamais une raison de vider le répert
 ### Mise à niveau binaire
 
 Un master qui démarre alors que le précédent est encore vivant trouve le verrou d’état détenu et désactive le cache de chaque espace de noms persistant pendant toute sa vie, avec la cause `lock-contention` : les requêtes sont transmises à l’origine et PURGE et REFRESH répondent `500 cache_unavailable`. Rien ne réactive le cache à l’exécution ; ni un rechargement ni la fin de l’ancien master ne changent cela. Après une mise à niveau binaire (`USR2`), redémarrez complètement nginx pour retrouver le cache. Un master qui ne démarre qu’après la fin du précédent restaure normalement, ce que fait un arrêt puis un démarrage ordonnés.
+
+<a id="rolling-back"></a>
+
+### Retour arrière
+
+Une version sans persistance d’espace de noms laisse le répertoire d’état intact. Si une telle version tourne sur un cache persisté par la version avec persistance et que vous remettez à niveau plus tard, le dernier instantané propre est restauré tel qu’il était. Son époque rend de nouveau accessibles tous les fichiers de cache d’avant le retour arrière, y compris les objets sur lesquels un PURGE a été exécuté pendant que l’autre version tournait, parce que cette version n’a pas pu enregistrer ces PURGE. Réinitialisez l’état avant de remettre à niveau : supprimez les fichiers d’état et l’enregistrement de bail, ou configurez un chemin d’état réellement neuf. Le démarrage suivant est alors un démarrage à froid avec une nouvelle époque.
 
 <a id="from-the-original-frickle-module"></a>
 

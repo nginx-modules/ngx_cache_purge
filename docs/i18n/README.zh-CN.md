@@ -41,7 +41,7 @@
 
 ## 兼容性
 
-生产环境请使用仍受维护的 NGINX 版本。主要面向 POSIX/UNIX；Windows 支持为实验性。线程可选。命名空间持久化需要 Linux open-file-description 锁和描述符相对的文件系统后端；在其他平台上命名空间仍会在内存中服务和失效，但不会恢复任何快照。在 Windows 上，命名空间显示为 active，尽管信任检查、锁和恢复都没有编译进去，而关闭时仍会写出快照。参见[已测试的版本与平台](../../t/TESTING.md#compatibility-matrix)。
+生产环境请使用仍受维护的 NGINX 版本。构建本模块需要 NGINX 1.11.2 或更新版本，或者带 OpenSSL 构建的更早版本：1.11.2 之前的 NGINX 没有内置的 SHA-1。主要面向 POSIX/UNIX；Windows 支持为实验性。线程可选。命名空间持久化需要 Linux open-file-description 锁和描述符相对的文件系统后端；在其他平台上命名空间仍会在内存中服务和失效，但不会恢复任何快照。在 Windows 上，命名空间显示为 active，尽管信任检查、锁和恢复都没有编译进去，而关闭时仍会写出快照。参见[已测试的版本与平台](../../t/TESTING.md#compatibility-matrix)。
 
 <a id="distribution-packages"></a>
 

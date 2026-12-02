@@ -41,7 +41,7 @@
 
 ## Compatibilité
 
-En production, utilisez une version de NGINX encore maintenue. POSIX/UNIX est la plateforme principale ; Windows reste expérimental. Les threads sont facultatifs. La persistance de l’espace de noms a besoin des verrous Linux open-file-description et d’un backend de système de fichiers relatif au descripteur ; sur les autres plateformes, un espace de noms sert et invalide toujours en mémoire, mais aucun instantané n’est jamais restauré. Sous Windows, l’espace de noms est rapporté comme actif bien que les contrôles de confiance, le verrou et la restauration ne soient pas compilés, et un instantané est encore écrit à l’arrêt. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+En production, utilisez une version de NGINX encore maintenue. La compilation du module nécessite NGINX 1.11.2 ou plus récent, ou une version antérieure compilée avec OpenSSL : avant la 1.11.2, NGINX n’a pas d’implémentation SHA-1 intégrée. POSIX/UNIX est la plateforme principale ; Windows reste expérimental. Les threads sont facultatifs. La persistance de l’espace de noms a besoin des verrous Linux open-file-description et d’un backend de système de fichiers relatif au descripteur ; sur les autres plateformes, un espace de noms sert et invalide toujours en mémoire, mais aucun instantané n’est jamais restauré. Sous Windows, l’espace de noms est rapporté comme actif bien que les contrôles de confiance, le verrou et la restauration ne soient pas compilés, et un instantané est encore écrit à l’arrêt. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 

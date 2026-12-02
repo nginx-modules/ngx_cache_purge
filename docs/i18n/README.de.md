@@ -41,7 +41,7 @@
 
 ## Kompatibilität
 
-Verwenden Sie im Produktivbetrieb eine gepflegte NGINX-Version. POSIX/UNIX ist die Hauptplattform; Windows wird experimentell unterstützt. Threads sind optional. Namensraum-Persistenz braucht Linux-Open-File-Description-Sperren und ein deskriptorrelatives Dateisystem-Backend; auf anderen Plattformen bedient und invalidiert ein Namensraum zwar weiterhin im Arbeitsspeicher, aber es wird nie ein Snapshot wiederhergestellt. Unter Windows wird der Namensraum als aktiv gemeldet, obwohl Vertrauensprüfungen, Sperre und Wiederherstellung nicht mitkompiliert sind, und beim Shutdown wird dennoch ein Snapshot geschrieben. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Verwenden Sie im Produktivbetrieb eine gepflegte NGINX-Version. Zum Erstellen des Moduls ist NGINX 1.11.2 oder neuer nötig, oder eine ältere Version, die mit OpenSSL erstellt wurde: Vor 1.11.2 hat NGINX keine eingebaute SHA-1-Implementierung. POSIX/UNIX ist die Hauptplattform; Windows wird experimentell unterstützt. Threads sind optional. Namensraum-Persistenz braucht Linux-Open-File-Description-Sperren und ein deskriptorrelatives Dateisystem-Backend; auf anderen Plattformen bedient und invalidiert ein Namensraum zwar weiterhin im Arbeitsspeicher, aber es wird nie ein Snapshot wiederhergestellt. Unter Windows wird der Namensraum als aktiv gemeldet, obwohl Vertrauensprüfungen, Sperre und Wiederherstellung nicht mitkompiliert sind, und beim Shutdown wird dennoch ein Snapshot geschrieben. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 

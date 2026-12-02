@@ -54,7 +54,7 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 
 ## Compatibility
 
-Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. On Windows the namespace is reported as active although the trust checks, the lock and the restore are not compiled in, and snapshots are still written at shutdown. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
+Use a maintained NGINX release for production. Building the module needs NGINX 1.11.2 or newer, or an older release built with OpenSSL: before 1.11.2, NGINX has no built-in SHA-1. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. On Windows the namespace is reported as active although the trust checks, the lock and the restore are not compiled in, and snapshots are still written at shutdown. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 

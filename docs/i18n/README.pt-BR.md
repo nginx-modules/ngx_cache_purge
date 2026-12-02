@@ -41,7 +41,7 @@
 
 ## Compatibilidade
 
-Em produção, use uma versão do NGINX que ainda receba manutenção. POSIX/UNIX é o alvo principal; o suporte ao Windows é experimental. Threads são opcionais. A persistência do namespace precisa de bloqueios Linux open-file-description e de um backend de sistema de arquivos relativo ao descritor; em outras plataformas um namespace continua servindo e invalidando em memória, mas nenhum snapshot nunca é restaurado. No Windows o namespace é informado como ativo embora as verificações de confiança, o bloqueio e a restauração não estejam compilados, e um snapshot ainda é gravado no desligamento. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Em produção, use uma versão do NGINX que ainda receba manutenção. Para compilar o módulo é necessário NGINX 1.11.2 ou mais recente, ou uma versão anterior compilada com OpenSSL: antes da 1.11.2, o NGINX não tem uma implementação SHA-1 embutida. POSIX/UNIX é o alvo principal; o suporte ao Windows é experimental. Threads são opcionais. A persistência do namespace precisa de bloqueios Linux open-file-description e de um backend de sistema de arquivos relativo ao descritor; em outras plataformas um namespace continua servindo e invalidando em memória, mas nenhum snapshot nunca é restaurado. No Windows o namespace é informado como ativo embora as verificações de confiança, o bloqueio e a restauração não estejam compilados, e um snapshot ainda é gravado no desligamento. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 

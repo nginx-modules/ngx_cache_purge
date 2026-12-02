@@ -41,7 +41,7 @@
 
 ## Kompatibilitas
 
-Untuk produksi, gunakan rilis NGINX yang masih dipelihara. POSIX/UNIX merupakan target utama; dukungan Windows masih eksperimental. Thread bersifat opsional. Persistensi namespace membutuhkan kunci Linux open-file-description dan backend sistem berkas yang relatif terhadap deskriptor; di platform lain namespace tetap melayani dan menginvalidasi di memori, tetapi tidak ada snapshot yang pernah dipulihkan. Di Windows namespace dilaporkan aktif meskipun pemeriksaan kepercayaan, kunci, dan pemulihan tidak dikompilasi, dan snapshot tetap ditulis saat shutdown. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Untuk produksi, gunakan rilis NGINX yang masih dipelihara. Membangun modul memerlukan NGINX 1.11.2 atau yang lebih baru, atau rilis lama yang dibangun dengan OpenSSL: sebelum 1.11.2, NGINX tidak memiliki implementasi SHA-1 bawaan. POSIX/UNIX merupakan target utama; dukungan Windows masih eksperimental. Thread bersifat opsional. Persistensi namespace membutuhkan kunci Linux open-file-description dan backend sistem berkas yang relatif terhadap deskriptor; di platform lain namespace tetap melayani dan menginvalidasi di memori, tetapi tidak ada snapshot yang pernah dipulihkan. Di Windows namespace dilaporkan aktif meskipun pemeriksaan kepercayaan, kunci, dan pemulihan tidak dikompilasi, dan snapshot tetap ditulis saat shutdown. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 

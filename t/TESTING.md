@@ -372,6 +372,8 @@ and build configuration; it does not cover every release in a series.
 | 1.20.2, 1.26.3, 1.28.3 | — | All seven container suites |
 | 1.11.4, 1.11.5 | — | Strict GCC; manager callback seconds/milliseconds boundary |
 
+The 1.7.x entries do not build the module on the persistence code: it uses the built-in NGINX SHA-1, which before 1.11.2 exists only when NGINX is built with OpenSSL, and the strict verify configure is not (see [compatibility](../README.md#compatibility)).
+
 Linux jobs use the same Docker images and test entry point as local runs. Native
 macOS and Windows jobs exercise their own filesystem and process APIs; Windows
 builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX

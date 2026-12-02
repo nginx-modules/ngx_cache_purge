@@ -49,7 +49,7 @@ El módulo nunca elimina una instantánea ni un registro de linaje, y no puede d
 | Eliminar los ficheros de estado y el registro de lease, o configurar una ruta de estado realmente nueva | Todo se restablece de inmediato: el siguiente arranque es un arranque en frío silencioso |
 | Reparar solo permisos | No es una recuperación. La restauración automática vuelve a fiarse de una ruta reparada; tras cualquier infracción use una de las filas anteriores |
 
-Use el restablecimiento cuando el directorio de estado, su padre, el directorio de control o un antecesor haya sido escribible por un atacante o por el usuario worker en algún momento; cuando se haya comprometido un worker, aunque ningún atacante haya escrito nunca el directorio de estado, porque las reglas viven en memoria compartida y el próximo apagado limpio persiste lo que un worker hostil haya cambiado allí; cuando una instantánea o un registro de linaje se haya sustituido fuera del módulo; después de una ejecución degradada cuando no deba quedar estado antiguo; o cuando el registro nombre una restauración rechazada y se prefiera un estado limpio a esperar la siguiente confirmación limpia.
+Use el restablecimiento cuando el directorio de estado, su padre, el directorio de control o un antecesor haya sido escribible por un atacante o por el usuario worker en algún momento; cuando se haya comprometido un worker, aunque ningún atacante haya escrito nunca el directorio de estado, porque las reglas viven en memoria compartida y el próximo apagado limpio persiste lo que un worker hostil haya cambiado allí; cuando una instantánea o un registro de linaje se haya sustituido fuera del módulo; después de una ejecución degradada cuando no deba quedar estado antiguo; antes de volver a actualizar a una versión con persistencia después de que se haya ejecutado una versión sin ella (véase [Revertir](#rolling-back)); o cuando el registro nombre una restauración rechazada y se prefiera un estado limpio a esperar la siguiente confirmación limpia.
 
 Un arranque rechazado o degradado nunca es motivo para vaciar el directorio de caché de NGINX: los ficheros de caché llevan la época en la clave, de modo que una época rotada los vuelve inalcanzables por sí sola, y expiran a través del gestor de caché normal.
 
@@ -58,6 +58,12 @@ Un arranque rechazado o degradado nunca es motivo para vaciar el directorio de c
 ### Actualización binaria
 
 Un master que arranca mientras el anterior sigue vivo encuentra retenido el bloqueo de estado y desactiva la caché de cada espacio de nombres persistente durante toda su vida, con la causa `lock-contention`: las peticiones pasan al origen y PURGE y REFRESH responden `500 cache_unavailable`. Nada reactiva la caché en tiempo de ejecución; ni una recarga ni la salida del master antiguo cambian eso. Tras una actualización binaria (`USR2`) reinicie nginx por completo para recuperar la caché. Un master que solo arranca después de que el anterior haya terminado restaura con normalidad, que es lo que hace un detener y arrancar ordenados.
+
+<a id="rolling-back"></a>
+
+### Revertir
+
+Una versión sin persistencia de espacios de nombres deja intacto el directorio de estado. Si una versión así se ejecuta sobre una caché que la versión con persistencia persistió y más tarde vuelve a actualizar, la última instantánea limpia se restaura tal como era. Su época vuelve a hacer accesibles todos los ficheros de caché anteriores a la reversión, incluidos los objetos sobre los que se ejecutó un PURGE mientras la otra versión se ejecutaba, porque esa versión no pudo registrar esos PURGE. Restablezca el estado antes de volver a actualizar: elimine los ficheros de estado y el registro de lease, o configure una ruta de estado realmente nueva. El siguiente arranque será entonces un arranque en frío con una época nueva.
 
 <a id="from-the-original-frickle-module"></a>
 

@@ -41,7 +41,7 @@
 
 ## Compatibilidad
 
-En producción, use una versión de NGINX que siga recibiendo mantenimiento. POSIX/UNIX es la plataforma principal; Windows es experimental. Los hilos son opcionales. La persistencia del espacio de nombres necesita bloqueos Linux open-file-description y un backend de sistema de ficheros relativo al descriptor; en otras plataformas un espacio de nombres sigue sirviendo e invalidando en memoria, pero nunca se restaura ninguna instantánea. En Windows el espacio de nombres se informa como activo aunque las comprobaciones de confianza, el bloqueo y la restauración no estén compilados, y en el apagado todavía se escribe una instantánea. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+En producción, use una versión de NGINX que siga recibiendo mantenimiento. Para compilar el módulo se necesita NGINX 1.11.2 o posterior, o una versión anterior compilada con OpenSSL: antes de 1.11.2, NGINX no incorpora una implementación SHA-1 propia. POSIX/UNIX es la plataforma principal; Windows es experimental. Los hilos son opcionales. La persistencia del espacio de nombres necesita bloqueos Linux open-file-description y un backend de sistema de ficheros relativo al descriptor; en otras plataformas un espacio de nombres sigue sirviendo e invalidando en memoria, pero nunca se restaura ninguna instantánea. En Windows el espacio de nombres se informa como activo aunque las comprobaciones de confianza, el bloqueo y la restauración no estén compilados, y en el apagado todavía se escribe una instantánea. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
