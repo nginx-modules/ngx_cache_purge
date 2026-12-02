@@ -159,11 +159,11 @@ static ngx_int_t ngx_http_cache_purge_state_dir_open(
 /*
  * Bound on the nodes one rule-trie walk visits.  The trie is shared memory
  * any worker can write, so a planted cycle must not spin the master's
- * snapshot forever.  Every node of a live trie stands for at least one byte
- * of the snapshot, and a snapshot above NGX_CACHE_PURGE_STATE_MAX is never
- * published, so a tree that can be published always stays below this bound.
- * Only a corrupted or hostile tree reaches it, and the failed walk keeps
- * the dirty marker for a cold start.
+ * snapshot forever.  Every node on the path of a published rule stands for
+ * at least one byte of the snapshot, and a snapshot above
+ * NGX_CACHE_PURGE_STATE_MAX is never published, so published rules alone
+ * stay well below this bound.  A tree that reaches it is corrupted, hostile
+ * or overgrown; the failed walk keeps the dirty marker for a cold start.
  */
 #define NGX_CACHE_PURGE_RULE_WALK_MAX  NGX_CACHE_PURGE_STATE_MAX
 
