@@ -651,9 +651,10 @@ A controlled origin binds its listener before the test chooses the NGINX port.
 Choosing and releasing the NGINX port first lets the origin immediately reuse
 it. An HTTP 200 from that origin could then masquerade as a healthy NGINX while
 the real master retries bind(). The regression forces this legal port-reuse
-order with real sockets; it also requires a cache HIT. Readiness checks the
-health body, and warmup failures include the last response and bounded
-process/error-log tails. Timeouts and behavioral assertions are not relaxed.
+order with real sockets; it also requires a cache HIT. Readiness requires a
+200 from the status endpoint, and warmup failures include the last response
+and bounded process/error-log tails. Timeouts and behavioral assertions are
+not relaxed.
 
 
 ## Release module checks
