@@ -159,11 +159,13 @@ static ngx_int_t ngx_http_cache_purge_state_dir_open(
 /*
  * Bound on the nodes one rule-trie walk visits.  The trie is shared memory
  * any worker can write, so a planted cycle must not spin the master's
- * snapshot forever.  A node costs at least 32 bytes of zone, so no trie that
- * fits in a zone reaches this bound; it only turns a corrupted tree into a
- * bounded failure that keeps the dirty marker.
+ * snapshot forever.  Every node of a live trie stands for at least one byte
+ * of the snapshot, and a snapshot above NGX_CACHE_PURGE_STATE_MAX is never
+ * published, so a tree that can be published always stays below this bound.
+ * Only a corrupted or hostile tree reaches it, and the failed walk keeps
+ * the dirty marker for a cold start.
  */
-#define NGX_CACHE_PURGE_RULE_WALK_MAX  (64 * 1024 * 1024)
+#define NGX_CACHE_PURGE_RULE_WALK_MAX  NGX_CACHE_PURGE_STATE_MAX
 
 typedef ngx_int_t (*ngx_http_cache_purge_rule_visit_pt)(void *ctx,
     const u_char *key, size_t len, uint64_t generation);
