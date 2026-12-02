@@ -4,6 +4,8 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 
+#include "ngx_cache_purge_invalidation.h"
+
 /*
  * The only supported lock backend is the Linux open-file-description lock:
  * it is anchored to the descriptor, forked workers and helpers inherit only
@@ -17,11 +19,6 @@
 #else
 #define NGX_CACHE_PURGE_HAVE_OFD_LOCK  0
 #endif
-
-typedef struct ngx_http_cache_purge_namespace_s
-    ngx_http_cache_purge_namespace_t;
-typedef struct ngx_http_cache_purge_persistence_s
-    ngx_http_cache_purge_persistence_t;
 
 /*
  * Explicit lifecycle phases of the master-owned persistence registry.
