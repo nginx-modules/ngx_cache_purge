@@ -100,7 +100,17 @@ ngx_http_cache_purge_open_dir(ngx_str_t *path, ngx_dir_t *parent,
                             NGX_FILE_RDONLY|NGX_FILE_NONBLOCK|NGX_FILE_NOFOLLOW
                             |O_DIRECTORY, NGX_FILE_OPEN, 0);
         if (fd == NGX_INVALID_FILE) {
-            if (ngx_errno == NGX_ELOOP || ngx_errno == NGX_ENOTDIR) {
+            /*
+             * The child became a symlink or a non-directory.  O_NOFOLLOW
+             * reports a symlink as EMLINK on FreeBSD and DragonFly BSD,
+             * and as EFTYPE on NetBSD.
+             */
+            if (ngx_errno == NGX_ELOOP || ngx_errno == NGX_EMLINK
+#if defined(__NetBSD__)
+                || ngx_errno == EFTYPE
+#endif
+                || ngx_errno == NGX_ENOTDIR)
+            {
                 return NGX_DECLINED;
             }
             return NGX_ERROR;

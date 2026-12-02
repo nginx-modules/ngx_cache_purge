@@ -20,6 +20,9 @@ int main(void)
     ngx_http_cache_purge_cursor_t cursor;
     ngx_int_t rc;
     unsigned i, before, calls, allocations;
+#if (NGX_CACHE_PURGE_HAVE_AT)
+    static const int swap_errors[] = { 0, ELOOP, EMLINK, EACCES };
+#endif
 
     assert(mkdtemp(root) != NULL);
     memset(&ctx, 0, sizeof(ctx));
@@ -138,16 +141,25 @@ int main(void)
     ctx.cache_root.len = strlen(root);
 
 #if (NGX_CACHE_PURGE_HAVE_AT)
-    /* Replace the child after classification but before openat. */
+    /*
+     * Replace the child after classification but before openat.  Zero keeps
+     * the running kernel's error, ELOOP is the OpenBSD answer for a symlink and
+     * EMLINK the FreeBSD and DragonFly BSD one.  Other errors fail the walk.
+     */
     snprintf(swap_path, sizeof(swap_path), "%s/swap", root);
     snprintf(moved_path, sizeof(moved_path), "%s-moved", root);
-    assert(mkdir(swap_path, 0700) == 0);
-    swap_directory = 1;
-    matched = 0;
-    assert(ngx_http_cache_purge_walk(&ctx) == NGX_OK && matched == 512);
-    assert(swap_directory == 0);
-    assert(access(target, F_OK) == 0);
-    assert(unlink(swap_path) == 0 && rmdir(moved_path) == 0);
+    for (i = 0; i < sizeof(swap_errors) / sizeof(swap_errors[0]); i++) {
+        assert(mkdir(swap_path, 0700) == 0);
+        swap_directory = 1;
+        swap_errno = swap_errors[i];
+        matched = 0;
+        assert(ngx_http_cache_purge_walk(&ctx)
+               == (swap_errno == EACCES ? NGX_ERROR : NGX_OK));
+        assert(matched == 512 && swap_directory == 0);
+        assert(handles == 0 && live == 0);
+        assert(access(target, F_OK) == 0);
+        assert(unlink(swap_path) == 0 && rmdir(moved_path) == 0);
+    }
 #endif
     assert(unlink(target) == 0 && rmdir(outside) == 0);
     free(outside_path);

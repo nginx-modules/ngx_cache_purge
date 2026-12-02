@@ -268,13 +268,17 @@ ngx_http_cache_purge_access_handler(ngx_http_request_t *r)
     {
         /*
          * Not a purge request.  Forward to the original content handler
-         * if one exists (e.g. proxy_pass), otherwise return 405 with Allow.
-         * original_handler is NULL when proxy_cache is used without
-         * proxy_pass (cache-only / purge-only location).
+         * when one exists.  Otherwise, reject other methods only in an
+         * explicitly configured purge-only location.  An inherited purge
+         * must decline so normal content handling can continue.
          */
         if (cplcf->original_handler != NULL) {
             return cplcf->original_handler(r);
         }
+        if (!cplcf->enforce_method_gate) {
+            return NGX_DECLINED;
+        }
+
         return ngx_http_cache_purge_method_response(r, &cplcf->conf->method);
     }
 

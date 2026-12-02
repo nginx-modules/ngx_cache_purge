@@ -4,7 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 1
+    # One pull request per group; untrusted VM actions are reviewed separately.
+    open-pull-requests-limit: 2
     groups:
       actions:
         patterns: ['*']
+        exclude-patterns: ['vmactions/*']
+      vmactions:
+        patterns: ['vmactions/*']
