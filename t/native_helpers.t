@@ -77,6 +77,17 @@ sub platform_function {
 
 sub fixture { read_file("$root/t/fixtures/$_[0].c"); }
 
+# The shim comes first and already forward-declares the type, so the product
+# definition appended after it must not typedef the name a second time:
+# clang rejects that before C11. The layout stays the product's.
+sub plain_struct {
+    my ($type, $name) = @_;
+    $type =~ s/^typedef struct /struct /
+        and $type =~ s/\}\s*\Q$name\E;/};/
+        or die "not a typedef of $name";
+    return $type;
+}
+
 subtest 'LeakSanitizer core exception keeps unrelated leaks fatal' => sub {
     plan skip_all => 'requires process-capable LeakSanitizer'
         unless $ENV{TEST_NGINX_SANITIZE} && !$ENV{TEST_NGINX_NO_LEAK_CHECK};
@@ -469,6 +480,7 @@ subtest 'restorable snapshot validation through a temporary model' => sub {
     my ($namespace) = $inv_header
         =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
         or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
     my $defines = '';
     my %seen_define;
     for my $src ($inv_header, $generation) {
@@ -508,6 +520,7 @@ subtest 'snapshot publication windows under syscall fault injection' => sub {
     my ($namespace) = $inv_header
         =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
         or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
     my $defines = '';
     my %seen_define;
     for my $src ($inv_header, $generation) {
@@ -547,6 +560,7 @@ subtest 'snapshot load under fstat and read faults' => sub {
     my ($namespace) = $inv_header
         =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
         or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
     my $defines = '';
     my %seen_define;
     for my $src ($inv_header, $generation) {
