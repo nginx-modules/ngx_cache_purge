@@ -4720,6 +4720,13 @@ static void maybe_replace(int dirfd, const char *path)
     if (!substr || !*substr || !src || !*src || !at || !*at) { return; }
     if (strstr(path, substr) == NULL) { return; }
     if (++seen != atol(at)) { return; }
+    /*
+     * Each hook initialises only its own pointer, and the module opens the
+     * snapshot through openat(): resolve real_open here, or an uninitialised
+     * call jumps to address 0 and kills the process under test.
+     */
+    if (real_open == NULL) { real_open = dlsym(RTLD_NEXT, "open"); }
+    if (real_open == NULL) { return; }
     sfd = real_open(src, O_RDONLY);
     if (sfd < 0) { return; }
     /*
@@ -5884,8 +5891,6 @@ subtest 'an unsupported trust violation rolls back until the reset boundary' => 
 # the old path -- and must never resurrect the purged object.
 subtest 'a body swapped on the loading read is refused by the trusted digest' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'toctou-body';
@@ -5954,8 +5959,6 @@ subtest 'a body swapped on the loading read is refused by the trusted digest' =>
 
 subtest 'the absolute-path swap injection stays inert on the anchored boot' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'toctou-single-read';
@@ -6534,8 +6537,6 @@ subtest 'a degraded epoch error without a reliable revocation stays disabled' =>
 
 subtest 'a short or failed swap write never records a success hit' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
 
@@ -6680,8 +6681,6 @@ subtest 'a short or failed swap write never records a success hit' => sub {
 
 subtest 'an oversized replacement source is rejected before the target' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'swap-oversize-source';
@@ -6721,8 +6720,6 @@ subtest 'an oversized replacement source is rejected before the target' => sub {
 
 subtest 'a mismatched-size replacement source leaves the target untouched' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    plan skip_all => 'diagnosed verify-harness master death (docs/TESTING.md)'
-        if $ENV{TEST_NGINX_VERIFY};
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
 

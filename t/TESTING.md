@@ -673,30 +673,24 @@ writes. The prepare job runs these tests on every CI invocation.
 See [dynamic modules and release archives](../docs/BINARY_MODULES.md) for the
 binary compatibility contract and immutable-release publishing sequence.
 
-## Verify-harness note: the single-read swap injection subtest
+## Verify-harness note: the swap-injection subtests
 
-`purge_runtime.t` subtest "the single snapshot read rejects a swapped body"
-loads an `open` interposer that replaces the snapshot bytes on the Nth open.
-It runs in the ordinary runtime suite and is skipped only when
-`TEST_NGINX_VERIFY` is set, which `t/build_verify.pl` exports for the
-strict build-verify runs (the generic `TEST_NGINX_BINARY` is set by the
-shared image and must not be used as the verify discriminator).
+`purge_runtime.t` has five swap-injection subtests. They load an interposer
+that the test builds (`open-replace.so`), which hooks `open`, `open64`,
+`openat` and `openat64` and rewrites the snapshot bytes at a chosen open. They
+run in every gate, including the strict `TEST_NGINX_VERIFY` gate that
+`t/build_verify.pl` exports, so the strict build verifies the replacement
+paths as well. `TEST_NGINX_BINARY` is set by the shared image and is not the
+verify discriminator.
 
-Retained diagnosis of the strict-run instability (rounds 9-11): the verify
-container reproducibly aborts a purge_runtime subtest at master startup
-under the freshly compiled binary -- the health probe reports "Connection
-reset by peer", `process.log` stays empty, and no core or stderr is left.
-Round-11 diagnosis established three concrete facts: (1) the aborting
-subtest identity is not stable -- the r9-era logs show it at the
-single-read subtest, a round-11 instrumented run aborted at the unrelated
-entropy subtest 87 instead, and an immediate control run of the same
-unmodified tree passed end to end; (2) an instrumented preload that logs
-every hooked open produced no log at all when the abort happened before
-its subtest, showing the preload is not involved in the other aborts; and
-(3) the abort reproduces with no test-file modifications, so it is not
-caused by the diagnosis edits. The instability is a non-deterministic
-verify-harness/container failure around the freshly compiled binary, not a
-deterministic defect in the module or in the interposer; no exit signal,
-strace, or core is obtainable from the current image to narrow it further.
-The single-read regression therefore runs in the runtime suite, and the
-strict gate keeps running every other subtest.
+Why this note exists: the interposer used to resolve the real `open` only
+inside its own `open()` hook, but called it from `maybe_replace()`, which the
+module reaches through the `openat()` hook because the snapshot read is
+anchored to the directory descriptor. In a process where nothing had called
+`open()` through the interposer before that point, the pointer was still NULL
+and the process under test jumped to address 0. The strict build is such a
+process, so the subtests crashed there on every run; the ordinary build
+happened to initialise the pointer first and passed. The crash was recorded
+as a non-deterministic verify-harness failure, and for that reason the
+subtests were skipped under `TEST_NGINX_VERIFY`. The interposer now resolves
+the real function at its point of use, and the skip is gone.
