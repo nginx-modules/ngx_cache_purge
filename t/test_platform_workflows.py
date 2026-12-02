@@ -77,6 +77,17 @@ class PlatformWorkflowTest(unittest.TestCase):
             self.assertIn(part, gate.group(1))
         self.assertIn('\n    environment: PVS-Studio\n', workflow)
 
+    def test_emulated_guests_stretch_the_runtime_waits(self):
+        workflow = code(WORKFLOWS / 'vm.yml')
+        scale = ("TEST_NGINX_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '1' "
+                 "|| matrix.arch == 'sparc64' && '8' || '4' }}")
+        for name in ('freebsd', 'openbsd', 'netbsd'):
+            job = re.split(r'(?m)^  (?=[\w-]+:$)',
+                           workflow.split(f'\n  {name}:\n')[1])[0]
+            with self.subTest(job=name):
+                self.assertIn(scale, job)
+                self.assertIn('\n          envs: TEST_NGINX_TIME_SCALE\n', job)
+
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()
         mainline = re.search(r"name => 'mainline', nginx => '([\d.]+)'",
