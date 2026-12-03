@@ -3296,7 +3296,7 @@ subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' =>
     my $marker = running_marker_path($s);
     my $state = generation_state_path($s);
     my $epoch = namespace_view($s, 'objects')->{epoch};
-    my ($worker, $pid, $mark, $failed, $pending);
+    my ($worker, $pid, $mark, $failed, $alive, $pending);
 
     warm($s);
     stop_server($s);
@@ -3329,12 +3329,17 @@ subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' =>
     ok(kill('TERM', $pid), 'SIGTERM starts the failing early persist');
     $failed = eval {
         await(sub {
-            substr(read_file("$s->{root}/error.log"), $mark)
+            my $seen = substr(read_file("$s->{root}/error.log"), $mark)
                 =~ /ngx_cache_purge: cannot replace/;
+            # Sample the master at the moment the line appears: the final
+            # snapshot writes the same line once the master is on its way out.
+            $alive = pid_running($pid) if $seen;
+            $seen;
         }, 'the early snapshot failure was not attempted', 5);
         1;
     };
     ok($failed, 'the watchdog observes the snapshot rename failure') or diag($@);
+    ok($alive, 'the master is still alive at that moment, so the watchdog reported it');
     ok(-e $marker, 'a failed snapshot leaves the dirty marker in place');
 
     kill 'KILL', -$pid;
