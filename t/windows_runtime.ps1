@@ -246,8 +246,8 @@ http {
     # Windows cannot rename a file over an existing one. The same holds for
     # the snapshot: a second graceful shutdown publishes over the first one.
     $markerName = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes('objects')).ToLowerInvariant()
-    $marker = Join-Path $root "purge-state/$markerName.running"
-    Assert-True (-not (Test-Path $marker)) 'Graceful shutdown removes the running marker'
+    $runningMarker = Join-Path $root "purge-state/$markerName.running"
+    Assert-True (-not (Test-Path $runningMarker)) 'Graceful shutdown removes the running marker'
     $mark = (Get-Item (Join-Path $root 'logs/error.log')).Length
     $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
         -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
@@ -258,7 +258,7 @@ http {
     Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') 'The restarted master serves from the cache'
     Nginx-Signal 'quit'
     Assert-True ($process.WaitForExit(15000)) 'The second graceful shutdown completes'
-    Assert-True (-not (Test-Path $marker)) 'The second graceful shutdown removes the running marker'
+    Assert-True (-not (Test-Path $runningMarker)) 'The second graceful shutdown removes the running marker'
     $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
     Assert-True ($log.Substring($mark) -notmatch 'cannot replace') `
         'The second graceful shutdown replaces the previous snapshot'
@@ -270,7 +270,8 @@ http {
     } 'nginx did not become ready before the forced stop'
     & taskkill.exe /PID $process.Id /T /F | Out-Null
     Assert-True ($process.WaitForExit(15000)) 'Forced stop completes'
-    Assert-True (Test-Path $marker) 'A killed master leaves its running marker'
+    Assert-True (Test-Path $runningMarker) 'A killed master leaves its running marker'
+    $forcedMark = (Get-Item (Join-Path $root 'logs/error.log')).Length
     $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
         -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
     Wait-Until {
@@ -279,8 +280,12 @@ http {
     Request '/strict/item' | Out-Null
     Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') `
         'A start after a forced stop serves from the cache again'
+    $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
+    Assert-True ($log.Substring($forcedMark) -match 'was not shut down cleanly') `
+        'The start after a forced stop takes the unclean-shutdown path'
     $state = (Request '/status').Content | ConvertFrom-Json
-    Assert-True ($null -eq $state.namespaces[0].persistence) `
+    Assert-True ($state.namespaces[0].name -eq 'objects' `
+        -and $null -eq $state.namespaces[0].persistence) `
         'The namespace stays active after a forced stop'
     Nginx-Signal 'quit'
     Assert-True ($process.WaitForExit(15000)) 'Graceful shutdown completes after the forced stop'
