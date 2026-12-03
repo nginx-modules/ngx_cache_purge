@@ -367,8 +367,8 @@ and build configuration; it does not cover every release in a series.
 |---|---|---|
 | 1.30.8, 1.31.10 | All seven container suites | Same coverage |
 | 1.31.10 | Strict GCC/Clang, incremental/pooled; ASan/UBSan; native macOS and Windows x64/x86; Valgrind on PRs | Valgrind also outside PRs |
-| 1.7.9 | Strict GCC, native helpers and runtime, incremental | Same coverage |
-| 1.7.11, 1.7.12 | Strict GCC; epoll fallback / first corrected thread-pool notification | Same coverage |
+| 1.7.9 | Does not build the module (see below); historically strict GCC, native helpers and runtime, incremental | Same coverage |
+| 1.7.11, 1.7.12 | Does not build the module (see below); historically strict GCC; epoll fallback / first corrected thread-pool notification | Same coverage |
 | 1.20.2, 1.26.3, 1.28.3 | — | All seven container suites |
 | 1.11.4, 1.11.5 | — | Strict GCC; manager callback seconds/milliseconds boundary |
 
