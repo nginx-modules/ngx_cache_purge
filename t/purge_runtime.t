@@ -749,9 +749,11 @@ sub stop_server {
     my ($s) = @_;
     return unless my $pid = delete $s->{pid};
     kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
-    # A daemonized master cannot be reaped here. Its exit status is the final
-    # "exit" notice nginx writes after the exit hooks ran; a master that died
-    # before that point leaves no such line.
+    # A daemonized master cannot be reaped here, so its clean exit is the
+    # "exit" notice nginx writes when it enters its final exit function; a
+    # master that dies before reaching it leaves no such line. The notice is
+    # written before the exit hooks run: what those leave behind is for each
+    # test to check on its own.
     my $log = "$s->{root}/error.log";
     my $mark = -f $log ? length(read_file($log)) : 0;
     kill 'QUIT', $pid;
