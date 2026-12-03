@@ -228,22 +228,6 @@ ngx_http_cache_purge_put64(u_char *p, uint64_t v)
 }
 
 
-static uint32_t
-ngx_http_cache_purge_get32(const u_char *p)
-{
-    return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
-           | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
-}
-
-
-static uint64_t
-ngx_http_cache_purge_get64(const u_char *p)
-{
-    return ((uint64_t) ngx_http_cache_purge_get32(p) << 32)
-           | ngx_http_cache_purge_get32(p + 4);
-}
-
-
 /*
  * Iterative pre-order walk over one rule trie.  An explicit frame array
  * keeps the stack bounded by the longest stored selector, which can reach
@@ -463,6 +447,8 @@ ngx_http_cache_purge_state_open_at(ngx_http_cache_purge_namespace_t *ns,
 }
 
 
+#if !(NGX_WIN32) && (NGX_CACHE_PURGE_HAVE_OFD_LOCK && NGX_HAVE_OPENAT \
+                     && NGX_CACHE_PURGE_HAVE_AT)
 /*
  * A state file is trusted only while it is a regular file owned by the
  * master, has no aliases (a hardlink would let another directory entry keep
@@ -474,6 +460,7 @@ ngx_http_cache_purge_state_file_trusted(ngx_file_info_t *fi)
     return ngx_is_file(fi) && fi->st_uid == geteuid() && fi->st_nlink == 1
            && (fi->st_mode & 077) == 0;
 }
+#endif
 
 
 static ngx_int_t
@@ -524,43 +511,13 @@ ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
         return NGX_OK;
     }
 #endif
-#if (NGX_WIN32)
-    u_char    path[NGX_MAX_PATH + 1];
-    ngx_fd_t  fd;
-    ngx_int_t rc;
 
-    if (ns->state_path->name.len + 1 > sizeof(path)) {
-        return NGX_ERROR;
-    }
-
-    ngx_memcpy(path, ns->state_path->name.data, ns->state_path->name.len);
-    path[ns->state_path->name.len] = '\0';
-
-    fd = ngx_open_file(path, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
-    if (fd == NGX_INVALID_FILE) {
-        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
-                      "ngx_cache_purge: cannot open state directory \"%s\"",
-                      path);
-        return NGX_ERROR;
-    }
-
-    rc = fsync(fd) == -1 ? NGX_ERROR : NGX_OK;
-
-    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
-        rc = NGX_ERROR;
-    }
-
-    if (rc != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, ns->pool->log, ngx_errno,
-                      "ngx_cache_purge: cannot sync state directory \"%s\"",
-                      path);
-    }
-
-    return rc;
-#else
+    /*
+     * No descriptor-relative backend: no namespace is ever persistent
+     * there (see the boot preflight), so there is nothing to make durable.
+     */
     (void) ns;
     return NGX_OK;
-#endif
 }
 
 
@@ -801,19 +758,14 @@ ngx_http_cache_purge_state_tmp_clear_all(ngx_http_cache_purge_namespace_t *ns)
 #endif
 
 
+#if !(NGX_WIN32)
 /*
  * open(O_NOFOLLOW) on a symbolic link fails with ELOOP on Linux, macOS and
  * the other POSIX systems, with EMLINK on FreeBSD and with EFTYPE on NetBSD.
- * On Windows the C library errno values collide with system error codes, so
- * no link is ever reported there.
  */
 static ngx_flag_t
 ngx_http_cache_purge_open_refused_link(ngx_err_t err)
 {
-#if (NGX_WIN32)
-    (void) err;
-    return 0;
-#else
     if (err == NGX_ELOOP) {
         return 1;
     }
@@ -828,8 +780,8 @@ ngx_http_cache_purge_open_refused_link(ngx_err_t err)
     }
 #endif
     return 0;
-#endif
 }
+#endif
 
 
 /*
@@ -1362,6 +1314,23 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 
 
 #if !(NGX_WIN32)
+/* Only the POSIX-side state records are ever read back. */
+static uint32_t
+ngx_http_cache_purge_get32(const u_char *p)
+{
+    return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
+           | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
+
+
+static uint64_t
+ngx_http_cache_purge_get64(const u_char *p)
+{
+    return ((uint64_t) ngx_http_cache_purge_get32(p) << 32)
+           | ngx_http_cache_purge_get32(p + 4);
+}
+
+
 /*
  * Sixteen hex characters from eight OS CSPRNG bytes: the unpredictable
  * temporary part of a publication name.  A publication that cannot draw
@@ -2437,6 +2406,7 @@ ngx_http_cache_purge_snapshot_load(ngx_http_cache_purge_namespace_t *ns,
 #endif
 
 
+#if !(NGX_WIN32)
 static ngx_int_t
 ngx_http_cache_purge_insert_rule(ngx_slab_pool_t *slab,
     ngx_http_cache_purge_generation_t *state, ngx_str_t *key,
@@ -2875,6 +2845,7 @@ ngx_http_cache_purge_generation_restore(ngx_http_cache_purge_namespace_t *ns,
 
     return rc;
 }
+#endif
 
 
 /*
@@ -3384,6 +3355,9 @@ ngx_http_cache_purge_generation_new_epoch(
     ngx_http_cache_purge_namespace_t *ns, u_char epoch[10], u_char spare[10],
     ngx_http_cache_purge_generation_t *target)
 {
+#if (NGX_WIN32)
+    ngx_file_t  file;
+#else
     u_char                              path[NGX_MAX_PATH + 1];
     ngx_fd_t                            fd;
     ngx_int_t                           rc;
@@ -3392,10 +3366,9 @@ ngx_http_cache_purge_generation_new_epoch(
     u_char                             *p;
     u_char                              name[16];
 #endif
+#endif
 
 #if (NGX_WIN32)
-    ngx_file_t  file;
-
     ngx_memzero(&file, sizeof(file));
     file.fd = NGX_INVALID_FILE;
     file.log = ns->pool->log;
@@ -3694,6 +3667,7 @@ ngx_http_cache_purge_state_dir_prepare(ngx_http_cache_purge_namespace_t *ns)
 #endif
 
 
+#if !(NGX_WIN32)
 /*
  * The namespace cannot establish any safe epoch, so its cache is disabled
  * for this run: every request passes through to the origin without reading
@@ -3741,6 +3715,7 @@ ngx_http_cache_purge_namespace_disable_cache(
                       : "persistent state is unusable");
     return NGX_OK;
 }
+#endif
 
 
 static const ngx_str_t  ngx_http_cache_purge_degraded_reasons[] = {
@@ -3862,7 +3837,9 @@ static ngx_int_t
 ngx_http_cache_purge_boot_preflight(ngx_http_cache_purge_namespace_t *ns,
     ngx_flag_t same_uid)
 {
+#if !(NGX_WIN32)
     ngx_http_cache_purge_boot_plan_t  *plan = ns->registry->plan;
+#endif
 
     if (ns->shared == NULL) {
         ngx_log_error(NGX_LOG_EMERG, ns->zone->shm.log, 0,
@@ -4024,9 +4001,7 @@ ngx_http_cache_purge_boot_plan(ngx_http_cache_purge_namespace_t *ns)
 {
     ngx_http_cache_purge_persistence_t *registry = ns->registry;
     ngx_http_cache_purge_boot_plan_t   *plan = registry->plan;
-    ngx_http_cache_purge_generation_t  *state = ns->shared;
     ngx_flag_t                          dirty;
-    ngx_int_t                           rc;
 
     if (plan->outcome != NGX_CACHE_PURGE_BOOT_PERSISTENT) {
         return NGX_OK;
@@ -4039,11 +4014,13 @@ ngx_http_cache_purge_boot_plan(ngx_http_cache_purge_namespace_t *ns)
 #if !(NGX_WIN32)
     if (!dirty) {
         ngx_slab_pool_t  *slab;
+        ngx_int_t         rc;
         u_char   lease_epoch[10];
         uint64_t lease_serial, lease_baseline;
         ngx_int_t lineage;
         u_char  *snap = NULL;
         size_t   snap_len = 0;
+        ngx_http_cache_purge_generation_t  *state = ns->shared;
 
         slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
 
@@ -4200,6 +4177,7 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
              * directory so that even a later repair cannot silently
              * restore the unrevoked snapshot.
              */
+#if !(NGX_WIN32)
             if (ngx_http_cache_purge_state_dir_prepare(ns) == NGX_OK) {
                 (void) ngx_http_cache_purge_running_create(ns);
                 /*
@@ -4209,6 +4187,7 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
                  */
                 ngx_http_cache_purge_boot_release(ns);
             }
+#endif
         }
         return NGX_OK;
     }
@@ -5141,14 +5120,14 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
      */
     {
         u_char  *data = ns->state_path->name.data;
-        size_t   i, w;
+        size_t   r, w;
 
         w = 0;
-        for (i = 0; i < ns->state_path->name.len; i++) {
-            if (data[i] == '/' && w > 0 && data[w - 1] == '/') {
+        for (r = 0; r < ns->state_path->name.len; r++) {
+            if (data[r] == '/' && w > 0 && data[w - 1] == '/') {
                 continue;
             }
-            data[w++] = data[i];
+            data[w++] = data[r];
         }
         ns->state_path->name.len = w;
     }
@@ -5796,12 +5775,12 @@ ngx_http_cache_purge_generation_view(ngx_http_cache_purge_namespace_t *ns,
     ngx_shmtx_unlock(&slab->mutex);
 }
 
-
 ngx_uint_t
 ngx_http_cache_purge_namespace_persistence(ngx_http_cache_purge_namespace_t *ns)
 {
     return ns->persistence;
 }
+
 
 
 /*
