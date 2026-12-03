@@ -6964,31 +6964,49 @@ ssize_t read(int fd, void *buf, size_t count)
     }
     return real_read(fd, buf, count);
 }
-int fstat(int fd, struct stat *sb)
+static int snapshot_stat_fault(int fd)
 {
-    if (!real_fstat) { real_fstat = dlsym(RTLD_NEXT, "fstat"); }
     if (armed() && which() && strcmp(which(), "snap-fstat") == 0
         && fd == snap_fd)
     {
         note("snap-fstat");
         errno = EIO;
-        return -1;
+        return 1;
     }
-    return real_fstat(fd, sb);
+    return 0;
+}
+#if defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ < 33
+/*
+ * glibc before 2.33 calls fstat through __fxstat and exports no fstat of its
+ * own: a hook named fstat is never entered, and dlsym would find no real
+ * fstat to pass through to. The versioned entry points are hooked instead.
+ */
+static int (*real_fxstat)(int, int, struct stat *);
+static int (*real_fxstat64)(int, int, struct stat64 *);
+int __fxstat(int ver, int fd, struct stat *sb)
+{
+    if (!real_fxstat) { real_fxstat = dlsym(RTLD_NEXT, "__fxstat"); }
+    return snapshot_stat_fault(fd) ? -1 : real_fxstat(ver, fd, sb);
+}
+int __fxstat64(int ver, int fd, struct stat64 *sb)
+{
+    if (!real_fxstat64) { real_fxstat64 = dlsym(RTLD_NEXT, "__fxstat64"); }
+    return snapshot_stat_fault(fd) ? -1 : real_fxstat64(ver, fd, sb);
+}
+int fstat(int fd, struct stat *sb) { return __fxstat(_STAT_VER, fd, sb); }
+int fstat64(int fd, struct stat64 *sb) { return __fxstat64(_STAT_VER, fd, sb); }
+#else
+int fstat(int fd, struct stat *sb)
+{
+    if (!real_fstat) { real_fstat = dlsym(RTLD_NEXT, "fstat"); }
+    return snapshot_stat_fault(fd) ? -1 : real_fstat(fd, sb);
 }
 int fstat64(int fd, struct stat64 *sb)
 {
     if (!real_fstat64) { real_fstat64 = dlsym(RTLD_NEXT, "fstat64"); }
-    if (armed() && which() && strcmp(which(), "snap-fstat") == 0
-        && fd == snap_fd)
-    {
-        /* The LFS alias reports under the same logical hit. */
-        note("snap-fstat");
-        errno = EIO;
-        return -1;
-    }
-    return real_fstat64(fd, sb);
+    return snapshot_stat_fault(fd) ? -1 : real_fstat64(fd, sb);
 }
+#endif
 int fsync(int fd)
 {
     if (!real_fsync) { real_fsync = dlsym(RTLD_NEXT, "fsync"); }
