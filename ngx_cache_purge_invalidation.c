@@ -929,7 +929,9 @@ ngx_http_cache_purge_state_unlock(ngx_http_cache_purge_namespace_t *ns)
 /*
  * Rename over an existing destination.  POSIX renames over it; MoveFile on
  * Windows does not, so the file is replaced there the way the core renames
- * over a cache entry.  errno is left as the rename set it.
+ * over a cache entry, in two steps: if the second one fails, the old
+ * destination is already gone.  Nothing is ever restored on Windows, so no
+ * later start can pay for that.
  */
 static ngx_int_t
 ngx_http_cache_purge_replace_file(u_char *from, u_char *to, ngx_log_t *log)
@@ -957,7 +959,9 @@ ngx_http_cache_purge_replace_file(u_char *from, u_char *to, ngx_log_t *log)
     to_s.data = to;
     to_s.len = ngx_strlen(to);
 
-    if (ngx_win32_rename_file(&from_s, &to_s, log) != 0) {
+    /* The first error is the expected one; the second names the failure. */
+    err = ngx_win32_rename_file(&from_s, &to_s, log);
+    if (err != 0) {
         ngx_set_errno(err);
         return NGX_ERROR;
     }
@@ -4317,9 +4321,9 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
     }
 
     /*
-     * A dirty boot recreated the current marker before the sweep; a clean
-     * one creates it here.  The two paths create it exactly once: Windows
-     * cannot rename a file over an existing one.
+     * A dirty boot recreated the current marker before the sweep of the
+     * legacy markers; a clean one creates it here.  Either way it exists
+     * exactly once per boot.
      */
     if (!registry->boot_dirty
         && ngx_http_cache_purge_running_create(ns) != NGX_OK)
