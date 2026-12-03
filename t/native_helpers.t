@@ -579,11 +579,13 @@ subtest 'snapshot load under fstat and read faults' => sub {
     write_file("$tmp/snapshot-load.c", $code);
     # Ubuntu's default fortify level redirects read/fstat to checked
     # aliases that --wrap cannot intercept; disable it for this driver.
+    # glibc before 2.33 calls fstat through __fxstat, so both are wrapped.
     run(@cc, @asan, '-U_FORTIFY_SOURCE', '-DNGX_HAVE_OPENAT=1',
         '-DNGX_CACHE_PURGE_HAVE_AT=1',
         "$tmp/snapshot-load.c",
         '-Wl,--wrap=openat', '-Wl,--wrap=read', '-Wl,--wrap=fstat',
-        '-Wl,--wrap=fstat64', '-Wl,--wrap=close', '-o', "$tmp/snapshot-load");
+        '-Wl,--wrap=fstat64', '-Wl,--wrap=__fxstat', '-Wl,--wrap=__fxstat64',
+        '-Wl,--wrap=close', '-o', "$tmp/snapshot-load");
     run("$tmp/snapshot-load", $tmp);
 };
 

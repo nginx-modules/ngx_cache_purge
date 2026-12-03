@@ -17,6 +17,10 @@ int __real_fstat(int, struct stat *);
 int __real_fstat64(int, struct stat64 *);
 int __real_close(int);
 int __real_openat(int, const char *, int, ...);
+#if defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ < 33
+int __real___fxstat(int, int, struct stat *);
+int __real___fxstat64(int, int, struct stat64 *);
+#endif
 
 ssize_t
 __wrap_read(int fd, void *buf, size_t count)
@@ -38,27 +42,55 @@ __wrap_read(int fd, void *buf, size_t count)
     return __real_read(fd, buf, count);
 }
 
+/* One decision for every fstat entry point: fail the tracked descriptor
+ * in the armed mode, pass everything else through. */
+static int
+fstat_armed(int fd)
+{
+    if (fd == tracked_fd && inject_mode == 1) {
+        errno = EIO;
+        return 1;
+    }
+    return 0;
+}
+
 int
 __wrap_fstat(int fd, struct stat *sb)
 {
     count_fstat++;
-    if (fd == tracked_fd && inject_mode == 1) {
-        errno = EIO;
-        return -1;
-    }
-    return __real_fstat(fd, sb);
+    return fstat_armed(fd) ? -1 : __real_fstat(fd, sb);
 }
 
 int
 __wrap_fstat64(int fd, struct stat64 *sb)
 {
     count_fstat64++;
-    if (fd == tracked_fd && inject_mode == 1) {
-        errno = EIO;
-        return -1;
-    }
-    return __real_fstat64(fd, sb);
+    return fstat_armed(fd) ? -1 : __real_fstat64(fd, sb);
 }
+
+#if defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ < 33
+/*
+ * glibc before 2.33 defines fstat and fstat64 as inline wrappers around the
+ * versioned __fxstat entry points and exports no fstat of its own, so a build
+ * there never references fstat and --wrap=fstat sees nothing. These wrappers
+ * are its way in. They must not go back through __real_fstat: on such a glibc
+ * that is the compiler's copy of the inline wrapper, which calls __fxstat
+ * again and would re-enter this wrapper without end.
+ */
+int
+__wrap___fxstat(int ver, int fd, struct stat *sb)
+{
+    count_fstat++;
+    return fstat_armed(fd) ? -1 : __real___fxstat(ver, fd, sb);
+}
+
+int
+__wrap___fxstat64(int ver, int fd, struct stat64 *sb)
+{
+    count_fstat64++;
+    return fstat_armed(fd) ? -1 : __real___fxstat64(ver, fd, sb);
+}
+#endif
 
 int
 __wrap_close(int fd)
