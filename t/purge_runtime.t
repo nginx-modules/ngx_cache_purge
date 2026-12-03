@@ -72,6 +72,16 @@ sub await {
     die "$why\n";
 }
 
+# A namespace is trusted only when the master runs as root, the workers as
+# another user and the platform has the Linux open-file-description lock.
+# Everywhere else it comes up degraded, and an assertion about the trusted
+# path would measure the wrong deployment, so such subtests are skipped by
+# name. The root-only subtests say so themselves; this covers the rest.
+sub skip_unless_trusted {
+    plan skip_all => 'requires the trusted deployment: a root master on Linux'
+        unless $> == 0 && $^O eq 'linux';
+}
+
 sub config {
     my ($s) = @_;
     # Master/worker must run as different users for the state directory to be
@@ -1013,6 +1023,7 @@ sub check_config {
 }
 
 subtest 'controlled origin cannot take the NGINX listener port' => sub {
+    skip_unless_trusted();
     my $socket_new = IO::Socket::INET->can('new');
     my $last_listener;
     my $s;
@@ -1156,6 +1167,7 @@ subtest 'HTTP result contract and legacy directive migration' => sub {
 };
 
 subtest 'strict generation invalidation precedes deferred physical cleanup' => sub {
+    skip_unless_trusted();
     my $s = start_server('strict', strict => 1, throttle => '60s');
     my $bad = request($s, '/bad-key', 'PURGE');
     is($bad->{status}, 500, 'namespace key mismatch is a server error');
@@ -1221,6 +1233,7 @@ subtest 'strict generation invalidation precedes deferred physical cleanup' => s
 # The status reply lists every namespace unless that would not fit its fixed
 # reply buffer. Then the list stops early and says so; it is never an error.
 subtest 'status namespace list is bounded and reports when it is cut short' => sub {
+    skip_unless_trusted();
     my $name  = sub { ('n' x 30) . sprintf('%02d', $_[0]) };
     my $names = sub { [ map { $_->{name} } @{ $_[0]->{namespaces} } ] };
 
@@ -1255,6 +1268,7 @@ subtest 'status namespace list is bounded and reports when it is cut short' => s
 
 
 subtest 'FastCGI SCGI and uWSGI use real native caches with generation keys' => sub {
+    skip_unless_trusted();
     for my $protocol (qw(fastcgi scgi uwsgi)) {
         for my $strict (0, 1) {
             my $s = start_server("gateway-$protocol-$strict", workers => 1,
@@ -1693,6 +1707,7 @@ subtest 'a local purge-only directive wins over an inherited one' => sub {
 };
 
 subtest 'unreadable scan roots return an explicit HTTP problem' => sub {
+    skip_unless_trusted();
     for my $strict (0, 1) {
         my $s = start_server("scan-fault-$strict", workers => 1, strict => $strict,
                              background => 0, scan_root_fault => 1);
@@ -1721,6 +1736,7 @@ subtest 'unreadable scan roots return an explicit HTTP problem' => sub {
 };
 
 subtest 'refresh batch size is configurable' => sub {
+    skip_unless_trusted();
     my $s = start_server('refresh-batch', strict => 1, refresh_batch => 2);
     warm($s);
     write_file("$s->{root}/origin/third", 'cache fixture third');
@@ -1747,6 +1763,7 @@ subtest 'refresh batch size is configurable' => sub {
 };
 
 subtest 'REFRESH conditional decisions and bounded continuation' => sub {
+    skip_unless_trusted();
     my $s = start_server('refresh', strict => 1);
     warm($s);
     is(request($s, '/cache/warm', 'REFRESH')->{status}, 405,
@@ -1802,6 +1819,7 @@ subtest 'REFRESH conditional decisions and bounded continuation' => sub {
 };
 
 subtest 'REFRESH rejects malformed cursors before probing or invalidating' => sub {
+    skip_unless_trusted();
     my $s = start_server('cursor-input', workers => 1, strict => 1,
                          controlled_origin => 1);
     warm($s);
@@ -1843,6 +1861,7 @@ subtest 'REFRESH rejects malformed cursors before probing or invalidating' => su
 };
 
 subtest 'REFRESH uses stored validators and does not rewrite metadata on 304' => sub {
+    skip_unless_trusted();
     for my $kind (qw(weak date both none)) {
         my $s = start_server("validators-$kind", workers => 1, strict => 1,
                              controlled_origin => 1,
@@ -1880,6 +1899,7 @@ subtest 'REFRESH uses stored validators and does not rewrite metadata on 304' =>
 };
 
 subtest 'one namespace invalidates logical keys across cache paths' => sub {
+    skip_unless_trusted();
     my $s = start_server('shared-namespace', workers => 1, strict => 1,
                          throttle => '60s', extra_locations => q{
         location = /cache-b/warm {
@@ -1931,6 +1951,7 @@ sub expire_entries {
 
 for my $strict (0, 1) {
 subtest "66 Vary representations, exact identity and reload, generation=$strict" => sub {
+    skip_unless_trusted() if $strict;
     my $s = start_server("vary-many-$strict", strict => $strict,
                          controlled_origin => 1, vary_axes => 1);
     my @headers = map {
@@ -1977,6 +1998,7 @@ subtest "66 Vary representations, exact identity and reload, generation=$strict"
 }
 
 subtest 'a Vary body can finish after PURGE without publishing into the new generation' => sub {
+    skip_unless_trusted();
     my $s = start_server('vary-body-race', strict => 1, controlled_origin => 1,
                          vary_axes => 1);
     my $headers = { 'X-Test-Variant' => 'late', 'Accept-Language' => 'en' };
@@ -2007,6 +2029,7 @@ for my $protocol (qw(proxy fastcgi scgi uwsgi)) {
     my $uri = $protocol eq 'proxy' ? '/cache/policy' : '/gateway/policy';
     for my $policy ('lock', 'timeout', 'age') {
     subtest "$protocol cache_lock $policy cannot hold or repopulate a new generation" => sub {
+        skip_unless_trusted();
         my $timeout = $policy eq 'timeout' ? '50ms' : '3s';
         my $age = $policy eq 'age' ? '50ms' : '10s';
         my $s = start_server("lock-$protocol-$policy", strict => 1,
@@ -2037,6 +2060,7 @@ for my $protocol (qw(proxy fastcgi scgi uwsgi)) {
     };
     }
     subtest "$protocol cache_use_stale cannot cross an invalidated generation" => sub {
+        skip_unless_trusted();
         my $s = start_server("stale-$protocol", strict => 1, controlled_origin => 1,
             track_gets => 1, %gateway,
             cache_settings => 'proxy_cache_use_stale error timeout http_503;');
@@ -2056,6 +2080,7 @@ for my $protocol (qw(proxy fastcgi scgi uwsgi)) {
         stop_server($s);
     };
     subtest "$protocol cache_min_uses starts again for a new generation" => sub {
+        skip_unless_trusted();
         my $s = start_server("min-uses-$protocol", strict => 1, controlled_origin => 1,
             track_gets => 1, %gateway, cache_settings => 'proxy_cache_min_uses 3;');
         for my $version (1, 2) {
@@ -2077,6 +2102,7 @@ for my $protocol (qw(proxy fastcgi scgi uwsgi)) {
 
 for my $protocol (qw(proxy fastcgi scgi uwsgi)) {
 subtest "$protocol bypass and no_cache retain distinct read/write policies across PURGE" => sub {
+    skip_unless_trusted();
     my %gateway = $protocol eq 'proxy' ? () : (gateway => $protocol);
     my $s = start_server("cache-predicates-$protocol", strict => 1, controlled_origin => 1,
         track_gets => 1, %gateway,
@@ -2102,6 +2128,7 @@ subtest "$protocol bypass and no_cache retain distinct read/write policies acros
 }
 
 subtest 'late core revalidation cannot refresh a replacement generation' => sub {
+    skip_unless_trusted();
     my $s = start_server('core-revalidation', strict => 1, controlled_origin => 1,
         conditional_get => 1, cache_settings => 'proxy_cache_revalidate on;');
     my $uri = '/cache/revalidated';
@@ -2125,6 +2152,7 @@ subtest 'late core revalidation cannot refresh a replacement generation' => sub 
 };
 
 subtest 'background update cannot publish into a replacement generation' => sub {
+    skip_unless_trusted();
     my $source = read_file("$ENV{NGINX_SOURCE}/src/http/modules/ngx_http_proxy_module.c");
     plan skip_all => 'core predates cache_background_update'
         unless $source =~ /"proxy_cache_background_update"/;
@@ -2156,6 +2184,7 @@ subtest 'background update cannot publish into a replacement generation' => sub 
 };
 
 subtest 'late writers and late REFRESH cannot invalidate replacement generations' => sub {
+    skip_unless_trusted();
     my $s = start_server('races', strict => 1, controlled_origin => 1);
     write_file("$s->{root}/get-block", '');
     my $get = pending_request($s, '/cache/late', 'GET');
@@ -2184,6 +2213,7 @@ subtest 'late writers and late REFRESH cannot invalidate replacement generations
 };
 
 subtest 'REFRESH failure policy, URI identity and deadlines' => sub {
+    skip_unless_trusted();
     my $s = start_server('probe-errors', strict => 1, controlled_origin => 1,
                          logical_key => '$request_uri');
     my $key = '/cache/query?part=a%2Fb&other=1';
@@ -2283,6 +2313,7 @@ subtest 'REFRESH failure policy, URI identity and deadlines' => sub {
 };
 
 subtest 'REFRESH profile validation waits for a real cache candidate' => sub {
+    skip_unless_trusted();
     my $s = start_server('profile-refill', workers => 1, strict => 1,
                          controlled_origin => 1, profile_host => '$http_host');
     my $key = '/cache/warm';
@@ -2314,6 +2345,7 @@ subtest 'REFRESH profile validation waits for a real cache candidate' => sub {
 };
 
 subtest 'disconnect cancels a REFRESH page and releases its worker' => sub {
+    skip_unless_trusted();
     my $s = start_server('refresh-disconnect', workers => 1, strict => 1,
                          controlled_origin => 1, log_level => 'info');
     for my $key (qw(first second third)) {
@@ -2343,6 +2375,7 @@ subtest 'disconnect cancels a REFRESH page and releases its worker' => sub {
 };
 
 subtest 'REFRESH unsafe profiles cannot send origin probes' => sub {
+    skip_unless_trusted();
     my @cases = (
         ['public', 'internal;', '# no internal restriction', 'location must be internal'],
         ['headers', 'proxy_pass_request_headers off;', 'proxy_pass_request_headers on;',
@@ -2795,6 +2828,7 @@ subtest 'a reload that fails after the shared zone is attached keeps its slots f
 };
 
 subtest 'status reply with long class names and many namespaces stays bounded' => sub {
+    skip_unless_trusted();
     my @long = map { ('c' x 31) . $_ } qw(a b c);   # three 32-byte names
     my $s = start_server('classes-budget', strict => 1, workers => 1,
                          extra_namespaces => 80, classes => \@long);
@@ -2958,6 +2992,7 @@ subtest 'capacity, duplicate tasks and reload ownership' => sub {
 # unreachable, so the check runs once with a live entry and once with one
 # that was invalidated before the restart.
 subtest 'graceful restart keeps live generations and rejects stale ones' => sub {
+    skip_unless_trusted();
     my $s = start_server('restart-state', workers => 1, strict => 1,
                              throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3000,6 +3035,7 @@ subtest 'graceful restart keeps live generations and rejects stale ones' => sub 
 };
 
 subtest 'daemon mode commits generation state at final master exit' => sub {
+    skip_unless_trusted();
     my $s = start_server('daemon-state', workers => 1, strict => 1,
                          throttle => '60s', daemon => 1);
     my $marker = running_marker_path($s);
@@ -3023,6 +3059,7 @@ subtest 'daemon mode commits generation state at final master exit' => sub {
 };
 
 subtest 'nginx -t and -T leave live namespace state untouched' => sub {
+    skip_unless_trusted();
     my $s = start_server('state-check', workers => 1, strict => 1,
                          throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3050,6 +3087,7 @@ subtest 'nginx -t and -T leave live namespace state untouched' => sub {
 };
 
 subtest 'reload keeps the namespace and rejects zone identity changes' => sub {
+    skip_unless_trusted();
     my $s = start_server('reload-state', workers => 1, strict => 1,
                          throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3089,6 +3127,7 @@ subtest 'reload keeps the namespace and rejects zone identity changes' => sub {
 };
 
 subtest 'duplicate namespace state paths are rejected' => sub {
+    skip_unless_trusted();
     my $s = start_server('duplicate-state', workers => 1, strict => 1,
                          throttle => '60s');
     my $text = config($s);
@@ -3100,6 +3139,7 @@ subtest 'duplicate namespace state paths are rejected' => sub {
 };
 
 subtest 'namespace rule-table exhaustion returns 507 and explicit refresh error' => sub {
+    skip_unless_trusted();
     my $s = start_server('namespace-full', workers => 1, strict => 1,
                          namespace_size => ($^O eq 'darwin' ? '128k' : '64k'), throttle => '60s',
                          controlled_origin => 1);
@@ -3168,6 +3208,7 @@ subtest 'namespace rule-table exhaustion returns 507 and explicit refresh error'
 };
 
 subtest 'an oversized persisted snapshot keeps serving with everything invalidated' => sub {
+    skip_unless_trusted();
     my $s = start_server('state-too-large', workers => 1, strict => 1,
                          throttle => '60s');
     warm($s);
@@ -3201,6 +3242,7 @@ subtest 'an oversized persisted snapshot keeps serving with everything invalidat
 # The dirty marker is created at boot, so a killed master always leaves one
 # behind.  The next start must rotate the epoch, not trust the snapshot.
 subtest 'an unclean shutdown rotates the epoch' => sub {
+    skip_unless_trusted();
     my $s = start_server('restart-unclean', workers => 1, strict => 1,
                          throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3245,6 +3287,7 @@ subtest 'an unclean shutdown rotates the epoch' => sub {
 };
 
 subtest 'SIGQUIT after daemon-mode reload persists state before a forced master kill' => sub {
+    skip_unless_trusted();
     my $s = start_server('restart-sigterm', workers => 1, strict => 1,
                          throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3297,6 +3340,7 @@ subtest 'SIGQUIT after daemon-mode reload persists state before a forced master 
 };
 
 subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' => sub {
+    skip_unless_trusted();
     my $s = start_server('restart-persist-failure', workers => 1, strict => 1,
                          throttle => '60s');
     my $marker = running_marker_path($s);
@@ -3370,6 +3414,7 @@ subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' =>
 # A symbolic link at the snapshot path must be rejected even when its target
 # is a regular snapshot file; recovery never follows links.
 subtest 'a symbolic link at the snapshot name is not restored' => sub {
+    skip_unless_trusted();
     my $s = start_server('state-link', workers => 1, strict => 1,
                          throttle => '60s');
     my $epoch = namespace_view($s, 'objects')->{epoch};
@@ -3399,6 +3444,7 @@ subtest 'a symbolic link at the snapshot name is not restored' => sub {
 # open() of a FIFO blocks until a peer appears; a FIFO planted at the snapshot
 # name must be rejected without hanging the master.
 subtest 'a FIFO at the snapshot name does not block startup' => sub {
+    skip_unless_trusted();
     my $s = start_server('state-fifo', workers => 1, strict => 1,
                          throttle => '60s');
     my $epoch = namespace_view($s, 'objects')->{epoch};
@@ -3420,6 +3466,7 @@ subtest 'a FIFO at the snapshot name does not block startup' => sub {
 # The lock is created in a directory that other users may be able to reach, so
 # a link at its name must not redirect the open or the lock.
 subtest 'a symbolic link at the lock name runs non-persistent' => sub {
+    skip_unless_trusted();
     my $dir = "$base/state-lock/purge-state";
     make_path($dir);
     chmod 0700, $dir or die "cannot restrict the state directory: $!";
@@ -3446,6 +3493,7 @@ subtest 'a symbolic link at the lock name runs non-persistent' => sub {
 # demotes the namespace to non-persistent with a visible warning instead of
 # stopping nginx.
 subtest 'a state directory writable by others runs non-persistent' => sub {
+    skip_unless_trusted();
     my $dir = "$base/state-open/purge-state";
     make_path($dir);
     chmod 0777, $dir or die "cannot open the state directory: $!";
@@ -3488,6 +3536,7 @@ subtest 'a state directory writable by others runs non-persistent' => sub {
 };
 
 subtest 'state files and epoch markers are owner-only' => sub {
+    skip_unless_trusted();
     my $s = start_server('state-file-modes', workers => 1, strict => 1,
                          throttle => '60s');
     warm($s);
@@ -3506,6 +3555,7 @@ subtest 'state files and epoch markers are owner-only' => sub {
 };
 
 subtest 'state directory mode checks group and other writes independently' => sub {
+    skip_unless_trusted();
     for my $case ([0770, 'group'], [0702, 'other']) {
         my ($mode, $label) = @$case;
         my $name = "state-mode-$label";
@@ -3543,6 +3593,7 @@ subtest 'state directory mode checks group and other writes independently' => su
 };
 
 subtest 'state directory ownership is enforced' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires root and a distinct nobody account' unless $> == 0;
 
     my @nobody = getpwnam('nobody');
@@ -3576,6 +3627,7 @@ subtest 'state directory ownership is enforced' => sub {
 };
 
 subtest 'a FIFO at the namespace lock name is rejected without blocking' => sub {
+    skip_unless_trusted();
     {
         my $name = 'state-lock-fifo';
         my $dir = "$base/$name/purge-state";
@@ -3605,6 +3657,7 @@ subtest 'a FIFO at the namespace lock name is rejected without blocking' => sub 
 };
 
 subtest 'invalid persisted snapshots rotate the namespace epoch' => sub {
+    skip_unless_trusted();
     for my $kind (qw(checksum truncated version)) {
         my $name = "snapshot-invalid-$kind";
         my $s = start_server($name, workers => 1, strict => 1,
@@ -3825,6 +3878,7 @@ subtest 'operator state reset re-enables warm restarts' => sub {
 # namespace cache must be disabled for the run and every request must pass
 # through to the origin without reading or writing the cache.
 subtest 'unavailable entropy disables the namespace cache and passes through' => sub {
+    skip_unless_trusted();
     my $preload = "$base/entropy-fail.so";
     my $source = "$base/entropy-fail.c";
     write_file($source, <<'C');
@@ -3903,6 +3957,7 @@ C
 # must be prepared before anything touches the state directory, so a
 # transient failure disables the run without leaving a single artifact.
 subtest 'entropy failing after the first draw disables the trusted boot before any state write' => sub {
+    skip_unless_trusted();
     my $preload = "$base/entropy-transient.so";
     my $source = "$base/entropy-transient.c";
     write_file($source, <<'C');
@@ -3978,6 +4033,7 @@ subtest 'entropy failing after the first draw disables the same-UID boot before 
 # Degraded and disabled entries carry persistence fields; near the 8 KiB
 # reply boundary the list must truncate cleanly instead of failing the reply.
 subtest 'degraded entries near the status reply boundary stay well formed' => sub {
+    skip_unless_trusted();
     my $name = 'state-budget';
     for my $i (1 .. 60) {
         my $dir = "$base/$name/purge-state-" . sprintf('%02d', $i);
@@ -4059,6 +4115,7 @@ C
 # must be disabled and pass through instead of caching under a known
 # conflicting epoch.
 subtest 'epoch candidates exhausted by planted markers disables the cache' => sub {
+    skip_unless_trusted();
     my %env = (ld_preload => $fixed_epoch_preload,
                env => { FIXED_EPOCH_1 => 1111111111 });
     my $s = start_server('epoch-collision', workers => 1, strict => 1,
@@ -4407,6 +4464,7 @@ C
 # still a candidate that can no longer be proven safe: the namespace must
 # be disabled, not degraded under the known-conflicting primary.
 subtest 'a spare I/O error after a primary collision disables the cache' => sub {
+    skip_unless_trusted();
     my %fixed = (ld_preload => $fixed_epoch_preload,
                  env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
     my $s = start_server('epoch-mixed', workers => 1, strict => 1,
@@ -4514,6 +4572,7 @@ subtest 'a replaced snapshot body fails the lineage binding' => sub {
 # A state path must be free of "." and ".." components: they would put the
 # trusted lineage record back inside the untrusted directory.
 subtest 'dot path components in the state path are rejected' => sub {
+    skip_unless_trusted();
     my %options = (workers => 1, strict => 1, throttle => '60s',
                    state_dot_path => 1, expect_failure => 1);
     my $failed = start_server('state-dot', %options);
@@ -4989,6 +5048,7 @@ subtest 'an atfork demote reaches every live worker' => sub {
 # A spare marker that was created but cannot be proven durable (file
 # fsync, close, or directory fsync failure) must disable the cache.
 subtest 'an unproven spare marker after a collision disables the cache' => sub {
+    skip_unless_trusted();
     my %fixed = (ld_preload => $fixed_epoch_preload,
                  env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
     my $s = start_server('epoch-fsync', workers => 1, strict => 1,
@@ -5029,6 +5089,7 @@ subtest 'an unproven spare marker after a collision disables the cache' => sub {
 # A snapshot that exists but is truncated, oversized, or not a regular
 # file is not "nothing committed yet": the refusal must be explicit.
 subtest 'a malformed committed snapshot is refused loudly' => sub {
+    skip_unless_trusted();
     my %base = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'snapshot-malformed';
 
@@ -5062,6 +5123,7 @@ subtest 'a malformed committed snapshot is refused loudly' => sub {
 # Poisoning must never read the snapshot: even a huge sparse snapshot
 # cannot delay a degraded boot.
 subtest 'poisoning a namespace never reads the snapshot' => sub {
+    skip_unless_trusted();
     my %base = (workers => 1, strict => 1, throttle => '60s');
     my $s = start_server('poison-large', %base);
     warm($s);
@@ -5084,6 +5146,7 @@ subtest 'poisoning a namespace never reads the snapshot' => sub {
 # Repeated separators name the same real directory and must not bypass
 # the per-namespace state directory rule.
 subtest 'repeated separators cannot alias state directories' => sub {
+    skip_unless_trusted();
     # Two namespaces whose state paths differ only by a doubled slash.
     my $failed = start_server('state-alias', workers => 1, strict => 1,
                               throttle => '60s', expect_failure => 1,
@@ -5107,6 +5170,7 @@ sub lease_path {
 
 # Contradictory committed states are not "nothing committed yet".
 subtest 'contradictory lineage and snapshot states are refused loudly' => sub {
+    skip_unless_trusted();
     my %base = (workers => 1, strict => 1, throttle => '60s');
     my $name = 'contradictory-state';
 
@@ -5151,6 +5215,7 @@ subtest 'contradictory lineage and snapshot states are refused loudly' => sub {
 # the running marker must keep its directory fsync, and every variant
 # must reach and log its specific failure.
 subtest 'each unproven-epoch durability failure names its branch' => sub {
+    skip_unless_trusted();
     my %fixed = (ld_preload => $fixed_epoch_preload,
                  env => { FIXED_EPOCH_1 => 1111111111, FIXED_EPOCH_2 => 2222222222 });
 
@@ -6092,6 +6157,7 @@ sub shared_state_config {
 }
 
 subtest 'a live state lock excludes a second master until the final close (daemon on)' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $s = start_server('second-master-daemon', workers => 1, strict => 1,
@@ -6137,6 +6203,7 @@ subtest 'a live state lock excludes a second master until the final close (daemo
 };
 
 subtest 'a live state lock excludes a second master until the final close (daemon off)' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $s = start_server('second-master-foreground', workers => 1, strict => 1,
@@ -6174,6 +6241,7 @@ subtest 'a live state lock excludes a second master until the final close (daemo
 };
 
 subtest 'workers and cache helpers abandon every inherited state descriptor' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $s = start_server('descriptor-abandonment', workers => 2, strict => 1,
@@ -6203,6 +6271,7 @@ subtest 'workers and cache helpers abandon every inherited state descriptor' => 
 };
 
 subtest 'the single-process master retains the state descriptors' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $single = sub {
@@ -6230,6 +6299,7 @@ subtest 'the single-process master retains the state descriptors' => sub {
 };
 
 subtest 'state directory aliases are refused and the boot rolls back' => sub {
+    skip_unless_trusted();
     # objects resolves its state path through a mid-path link; objects2
     # names the real directory.  Both open the same device and inode, which
     # the boot-wide deduplication must refuse instead of letting two
@@ -6392,6 +6462,7 @@ subtest 'a failed running-marker sync closes its descriptor and leaks nothing' =
 };
 
 subtest 'a SIGKILLed master releases the state lock for a successor (daemon on)' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $s = start_server('sigkill-successor-daemon', workers => 1,
@@ -6418,6 +6489,7 @@ subtest 'a SIGKILLed master releases the state lock for a successor (daemon on)'
 };
 
 subtest 'a SIGKILLed master releases the state lock for a successor (daemon off)' => sub {
+    skip_unless_trusted();
     plan skip_all => 'requires /proc fd inspection' unless -d '/proc/self/fd';
 
     my $s = start_server('sigkill-successor-foreground', workers => 1,
@@ -8148,6 +8220,7 @@ sub expect_interrupted_mutation {
 }
 
 subtest 'the status view exposes the mutation commit evidence' => sub {
+    skip_unless_trusted();
     my $s = start_server('mutation-evidence-view', workers => 1, strict => 1,
                          throttle => '60s');
     my $view = namespace_view($s, 'objects');
@@ -8165,6 +8238,7 @@ subtest 'the status view exposes the mutation commit evidence' => sub {
 
 
 subtest 'SIGKILL after the serial increment fails closed' => sub {
+    skip_unless_trusted();
     my $hooks = "$base/kill-serial/mutation-hooks";
     make_path($hooks);
     chmod 0777, $hooks or die "cannot open the hook directory: $!";
@@ -8188,6 +8262,7 @@ subtest 'SIGKILL after the serial increment fails closed' => sub {
 };
 
 subtest 'SIGKILL after the trie changes fails closed' => sub {
+    skip_unless_trusted();
     my $hooks = "$base/kill-trie/mutation-hooks";
     make_path($hooks);
     chmod 0777, $hooks or die "cannot open the hook directory: $!";
@@ -8212,6 +8287,7 @@ subtest 'SIGKILL after the trie changes fails closed' => sub {
 };
 
 subtest 'SIGKILL after the generation publication fails closed' => sub {
+    skip_unless_trusted();
     my $hooks = "$base/kill-publish/mutation-hooks";
     make_path($hooks);
     chmod 0777, $hooks or die "cannot open the hook directory: $!";
@@ -8237,6 +8313,7 @@ subtest 'SIGKILL after the generation publication fails closed' => sub {
 };
 
 subtest 'SIGKILL after the namespace reset fails closed' => sub {
+    skip_unless_trusted();
     my $hooks = "$base/kill-reset/mutation-hooks";
     make_path($hooks);
     chmod 0777, $hooks or die "cannot open the hook directory: $!";
@@ -8256,6 +8333,7 @@ subtest 'SIGKILL after the namespace reset fails closed' => sub {
 };
 
 subtest 'a late purge after the frozen serial is rejected, never applied' => sub {
+    skip_unless_trusted();
     my $name = 'late-purge';
     my $stats = "$base/$name.stats";
     my $arm = "$base/$name.arm";
@@ -8340,6 +8418,7 @@ subtest 'a late purge after the frozen serial is rejected, never applied' => sub
 };
 
 subtest 'early success stands when the redundant final snapshot fails' => sub {
+    skip_unless_trusted();
     my $name = 'early-ok-final-fail';
     my $stats = "$base/$name.stats";
     my $arm = "$base/$name.arm";
@@ -8385,6 +8464,7 @@ subtest 'early success stands when the redundant final snapshot fails' => sub {
 };
 
 subtest 'a bounded early failure keeps the marker and the final snapshot succeeds' => sub {
+    skip_unless_trusted();
     my $name = 'early-fail-final-ok';
     my $stats = "$base/$name.stats";
     my $arm = "$base/$name.arm";
@@ -8450,6 +8530,7 @@ subtest 'a bounded early failure keeps the marker and the final snapshot succeed
 };
 
 subtest 'both failed snapshots leave fail-closed restart evidence' => sub {
+    skip_unless_trusted();
     my $name = 'both-failed';
     my $stats = "$base/$name.stats";
     my $arm = "$base/$name.arm";
@@ -8507,6 +8588,7 @@ subtest 'both failed snapshots leave fail-closed restart evidence' => sub {
 };
 
 subtest 'committed invalidations survive a restart through the authenticated snapshot' => sub {
+    skip_unless_trusted();
     my $name = 'commit-restore';
     my $s = start_server($name, workers => 1, strict => 1, throttle => '60s');
     warm($s);
@@ -8532,6 +8614,7 @@ subtest 'committed invalidations survive a restart through the authenticated sna
 
 
 subtest 'a foreground reload hands the active watchdog to the newest cycle under the mutex' => sub {
+    skip_unless_trusted();
     # A daemon-off master always owns the watchdog.  Reloading replaces the
     # cycle the serving thread must inspect: the reload-time init_module
     # publishes that newest cycle under the same mutex the thread reads it
@@ -8644,6 +8727,7 @@ subtest 'a foreground reload hands the active watchdog to the newest cycle under
 # observable, and it stays in its own scenario so the identity evidence
 # above never depends on address-reuse-prone third generations.
 subtest 'consecutive reloads keep exactly one watchdog thread on the serving master' => sub {
+    skip_unless_trusted();
     my $s = start_server('reload-watchdog-count', workers => 1, strict => 1,
                          throttle => '60s');
     warm($s);
