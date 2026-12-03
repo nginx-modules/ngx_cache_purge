@@ -468,7 +468,9 @@ subtest 'generation rules and conditional invalidation' => sub {
     run('timeout', '20', "$tmp/generation", $tmp);
 };
 
-subtest 'restorable snapshot validation through a temporary model' => sub {
+# The snapshot validator with everything it needs: the shim, the types, the
+# defines and the extracted production bodies. The caller appends a main.
+sub snapshot_validator_code {
     my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
     $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
         or die 'missing generation state';
@@ -491,20 +493,32 @@ subtest 'restorable snapshot validation through a temporary model' => sub {
     my ($cmp) = $generation
         =~ /(static int\nngx_http_cache_purge_snapshot_entry_cmp\(.*?\n\})/s
         or die 'missing snapshot entry comparator';
-    my $code = fixture('snapshot_validate_shim')
-               . "\n$namespace\n\n$generation_types\n\n$entry_and_model\n\n"
-               . "$defines\n$cmp\n"
-               . join("\n", map { function($_, $generation) }
-                      qw(get32 get64 put32 put64 insert_rule
-                         generation_lookup snapshot_model_free
-                         snapshot_validate_model snapshot_validate
-                         snapshot_commit))
-               . "\n"
-               . fixture('snapshot_validate_main');
+    return fixture('snapshot_validate_shim')
+           . "\n$namespace\n\n$generation_types\n\n$entry_and_model\n\n"
+           . "$defines\n$cmp\n"
+           . join("\n", map { function($_, $generation) }
+                  qw(get32 get64 put32 put64 insert_rule
+                     generation_lookup snapshot_model_free
+                     snapshot_validate_model snapshot_validate
+                     snapshot_commit))
+           . "\n" . fixture('snapshot_image');
+}
+
+subtest 'restorable snapshot validation through a temporary model' => sub {
+    my $code = snapshot_validator_code() . fixture('snapshot_validate_main');
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/snapshot-validate.c", $code);
     run(@cc, @asan, "$tmp/snapshot-validate.c", '-o', "$tmp/snapshot-validate");
     run("$tmp/snapshot-validate");
+};
+
+subtest 'snapshot validator under a seeded mutation fuzz' => sub {
+    my $code = snapshot_validator_code() . fixture('snapshot_fuzz_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-fuzz.c", $code);
+    run(@cc, @asan, "$tmp/snapshot-fuzz.c", '-o', "$tmp/snapshot-fuzz");
+    # The hard timeout bounds a validator that ever stops making progress.
+    run('timeout', '120', "$tmp/snapshot-fuzz");
 };
 
 subtest 'snapshot publication windows under syscall fault injection' => sub {

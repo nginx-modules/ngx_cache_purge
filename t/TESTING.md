@@ -51,7 +51,7 @@ services concurrently against the same mounted work directory.
 | `test-config` | `config.t` | Directive contexts, parsing, defaults and validation |
 | `test-memory` | `memory.t` | Repeated purge submission and allocation workload smoke tests |
 | `test-performance` | `performance.t` | Directory-walk and request-load smoke tests, not a latency benchmark |
-| `test-native` | `native_helpers.t` | C helper boundaries, scheduler state, cleanup, diagnostics, access matching, structure layouts, the persistence registry, the shutdown watchdog lifecycle and snapshot validation/publication |
+| `test-native` | `native_helpers.t` | C helper boundaries, scheduler state, cleanup, diagnostics, access matching, structure layouts, the persistence registry, the shutdown watchdog lifecycle and snapshot validation/publication, including a seeded mutation fuzz of the snapshot validator |
 | `test-runtime` | `purge_runtime.t` | Real cache files, HTTP/status, traversal, batching, admission, metrics, reload, shutdown, namespace persistence and the shutdown snapshot outcomes |
 
 `nginx-test` runs `sh t/run_tests.sh`, which invokes `prove -v t/` and
