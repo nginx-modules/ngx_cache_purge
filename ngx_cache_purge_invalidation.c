@@ -930,8 +930,9 @@ ngx_http_cache_purge_state_unlock(ngx_http_cache_purge_namespace_t *ns)
  * Rename over an existing destination.  POSIX renames over it; MoveFile on
  * Windows does not, so the file is replaced there the way the core renames
  * over a cache entry, in two steps: if the second one fails, the old
- * destination is already gone.  Nothing is ever restored on Windows, so no
- * later start can pay for that.
+ * destination is already gone.  Nothing is ever restored on Windows (see
+ * boot_plan, which needs the trusted lease), so no later start can pay for
+ * that.
  */
 static ngx_int_t
 ngx_http_cache_purge_replace_file(u_char *from, u_char *to, ngx_log_t *log)
@@ -3169,10 +3170,11 @@ ngx_http_cache_purge_generation_persist_locked(
     return NGX_OK;
 #else
     /*
-     * Without the anchored descriptor backend no namespace is ever
-     * persistent (boot preflight degrades every one), so this publication
-     * path cannot run; it remains only so the translation unit compiles on
-     * such platforms.
+     * Without the anchored descriptor backend no POSIX namespace is ever
+     * persistent (the boot preflight degrades every one), so on POSIX this
+     * path only keeps the translation unit compiling. Windows takes no
+     * state lock, comes up as active and publishes here at every graceful
+     * shutdown. Nothing is ever restored there.
      */
     if (ngx_http_cache_purge_state_path(ns, NGX_CACHE_PURGE_STATE_SUFFIX,
                                         0, path, sizeof(path) - 1)
