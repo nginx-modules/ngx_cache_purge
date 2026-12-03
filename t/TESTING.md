@@ -377,16 +377,19 @@ The 1.7.x entries do not build the module on the persistence code: it uses the b
 
 Linux jobs use the same Docker images and test entry point as local runs. Native
 macOS and Windows jobs exercise their own filesystem and process APIs; Windows
-builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX
-process/signal fixtures run on Linux and on macOS, except the one that needs
-GNU ld `--wrap`. Windows does not run those fixtures or the optional NGINX
-thread-pool path. The real-process persistence path needs Linux OFD locks and
-the descriptor-relative backend; only the Linux container suites exercise it. The macOS job runs the native fixtures that
-need neither GNU ld `--wrap` nor the Linux lock backend. Its runner is not
-root, so a namespace there comes up degraded, and every runtime subtest that
-declares one skips by name (`requires the trusted deployment`), exactly as it
-does for any unprivileged local run. Neither macOS nor Windows is part of the
-verification record for this design.
+builds with MSVC and runs `nginx.exe` HTTP, path, junction, reload and
+forced-stop checks. The POSIX process/signal fixtures run on Linux and on
+macOS, except the one that needs GNU ld `--wrap`. Windows does not run those
+fixtures or the optional NGINX thread-pool path. The real-process persistence
+path needs Linux OFD locks and the descriptor-relative backend; only the Linux
+container suites exercise it.
+
+The macOS job runs the native fixtures that need neither GNU ld `--wrap` nor
+the Linux lock backend. Its runner is not root, so a namespace there comes up
+degraded: a runtime subtest that needs a trusted namespace skips by name
+(`requires the trusted deployment`) or runs only the part that needs none,
+exactly as in any unprivileged local run. Neither macOS nor Windows is part of
+the verification record for this design.
 
 Thread support is optional. Builds without `--with-threads` use incremental
 traversal; epoll builds before 1.7.12 also use that fallback to avoid a core
