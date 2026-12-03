@@ -267,6 +267,10 @@ subtest 'generation mutation evidence gate' => sub {
 };
 
 subtest 'master persistence registry identity, phases, close-only abandon and staged rollback' => sub {
+    # The registry is driven through real open-file-description locks,
+    # the only lock backend the module accepts, and it exists on Linux alone.
+    plan skip_all => 'requires the Linux open-file-description lock backend'
+        unless $^O eq 'linux';
     my $header = read_file("$root/ngx_cache_purge_persistence.h");
     $header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
         or die 'missing persistence phase enum';
