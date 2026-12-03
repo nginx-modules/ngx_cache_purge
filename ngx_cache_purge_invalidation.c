@@ -925,6 +925,49 @@ ngx_http_cache_purge_state_unlock(ngx_http_cache_purge_namespace_t *ns)
 }
 
 
+#if !(NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+/*
+ * Rename over an existing destination.  POSIX renames over it; MoveFile on
+ * Windows does not, so the file is replaced there the way the core renames
+ * over a cache entry.  errno is left as the rename set it.
+ */
+static ngx_int_t
+ngx_http_cache_purge_replace_file(u_char *from, u_char *to, ngx_log_t *log)
+{
+#if (NGX_WIN32)
+    ngx_str_t   from_s, to_s;
+    ngx_err_t   err;
+#endif
+
+    if (ngx_rename_file(from, to) != NGX_FILE_ERROR) {
+        return NGX_OK;
+    }
+
+#if !(NGX_WIN32)
+    (void) log;
+    return NGX_ERROR;
+#else
+    err = ngx_errno;
+    if (err != NGX_EEXIST && err != NGX_EEXIST_FILE) {
+        return NGX_ERROR;
+    }
+
+    from_s.data = from;
+    from_s.len = ngx_strlen(from);
+    to_s.data = to;
+    to_s.len = ngx_strlen(to);
+
+    if (ngx_win32_rename_file(&from_s, &to_s, log) != 0) {
+        ngx_set_errno(err);
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+#endif
+}
+#endif
+
+
 static ngx_int_t
 ngx_http_cache_purge_running_create(ngx_http_cache_purge_namespace_t *ns)
 {
@@ -1047,28 +1090,9 @@ ngx_http_cache_purge_running_create(ngx_http_cache_purge_namespace_t *ns)
     ngx_pool_run_cleanup_file(ns->pool, file.fd);
     file.fd = NGX_INVALID_FILE;
 
-    if (ngx_rename_file(file.name.data, path) == NGX_FILE_ERROR) {
-#if (NGX_WIN32)
-        ngx_err_t   err;
-        ngx_str_t   from, to;
-
-        /*
-         * MoveFile does not replace an existing file, and a dirty boot
-         * finds the marker of the run that was killed. The core renames
-         * over a cache entry the same way.
-         */
-        err = ngx_errno;
-        from.data = file.name.data;
-        from.len = file.name.len;
-        to.data = path;
-        to.len = ngx_strlen(path);
-        if ((err == NGX_EEXIST || err == NGX_EEXIST_FILE)
-            && ngx_win32_rename_file(&from, &to, ns->pool->log) == 0)
-        {
-            return ngx_http_cache_purge_sync_state_dir(ns);
-        }
-        ngx_set_errno(err);
-#endif
+    if (ngx_http_cache_purge_replace_file(file.name.data, path,
+                                          ns->pool->log) != NGX_OK)
+    {
         ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot replace \"%s\"", path);
         goto failed;
@@ -3225,7 +3249,7 @@ ngx_http_cache_purge_generation_persist_locked(
         return trylock ? NGX_AGAIN : NGX_OK;
     }
 
-    rc = ngx_rename_file(tmp, path) != NGX_FILE_ERROR ? NGX_OK : NGX_ERROR;
+    rc = ngx_http_cache_purge_replace_file(tmp, path, ns->pool->log);
 
     ngx_shmtx_unlock(&slab->mutex);
 
