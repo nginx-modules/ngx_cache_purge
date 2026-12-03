@@ -714,15 +714,14 @@ ngx_http_cache_purge_state_tmp_clear_all(ngx_http_cache_purge_namespace_t *ns)
 
     for ( ;; ) {
         /*
-         * ngx_read_dir returns NGX_ERROR for both end-of-directory and a
-         * real readdir(2) failure without recording errno, so the caller
-         * must clear errno first: zero marks a normal end, anything else
-         * is an iteration error that must never be mistaken for a
-         * completed sweep.
+         * The end of a directory is told through errno, which is left
+         * untouched by readdir(2) and set to NGX_ENOMOREFILES on Windows;
+         * errno is cleared first so that any other value is an iteration
+         * error that must never be mistaken for a completed sweep.
          */
         ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
-            if (ngx_errno != 0) {
+            if (ngx_errno != NGX_ENOMOREFILES) {
                 ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
                               "ngx_cache_purge: cannot iterate the state "
                               "directory while sweeping stale snapshot "
@@ -1177,14 +1176,15 @@ ngx_http_cache_purge_running_exists(ngx_http_cache_purge_namespace_t *ns)
 
     for ( ;; ) {
         /*
-         * ngx_read_dir cannot distinguish end-of-directory from a real
-         * readdir(2) failure, so errno is cleared first: a nonzero value
-         * means the scan is incomplete, which must read as dirty -- never
-         * as a clean namespace -- and is reported loudly.
+         * The end of a directory is told through errno, which is left
+         * untouched by readdir(2) and set to NGX_ENOMOREFILES on Windows;
+         * errno is cleared first so that any other value means the scan is
+         * incomplete, which must read as dirty -- never as a clean
+         * namespace -- and is reported loudly.
          */
         ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
-            if (ngx_errno != 0) {
+            if (ngx_errno != NGX_ENOMOREFILES) {
                 ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
                               "ngx_cache_purge: cannot iterate the state "
                               "directory while checking the running marker "
@@ -1249,15 +1249,16 @@ ngx_http_cache_purge_running_clear_all(ngx_http_cache_purge_namespace_t *ns)
 
     for ( ;; ) {
         /*
-         * ngx_read_dir cannot distinguish end-of-directory from a real
-         * readdir(2) failure, so errno is cleared first: a nonzero value
-         * is an iteration error.  It is reported loudly; the legacy
-         * markers not yet scanned simply stay for the next boot, which
-         * recreates the current marker before sweeping again anyway.
+         * The end of a directory is told through errno, which is left
+         * untouched by readdir(2) and set to NGX_ENOMOREFILES on Windows;
+         * errno is cleared first so that any other value is an iteration
+         * error.  It is reported loudly; the legacy markers not yet scanned
+         * simply stay for the next boot, which recreates the current marker
+         * before sweeping again anyway.
          */
         ngx_set_errno(0);
         if (ngx_read_dir(&dir) == NGX_ERROR) {
-            if (ngx_errno != 0) {
+            if (ngx_errno != NGX_ENOMOREFILES) {
                 ngx_log_error(NGX_LOG_WARN, ns->zone->shm.log, ngx_errno,
                               "ngx_cache_purge: cannot iterate the state "
                               "directory while clearing running markers "
@@ -4270,7 +4271,14 @@ ngx_http_cache_purge_boot_finalize(ngx_http_cache_purge_namespace_t *ns)
         }
     }
 
-    if (ngx_http_cache_purge_running_create(ns) != NGX_OK) {
+    /*
+     * A dirty boot recreated the current marker before the sweep; a clean
+     * one creates it here.  The two paths create it exactly once: Windows
+     * cannot rename a file over an existing one.
+     */
+    if (!registry->boot_dirty
+        && ngx_http_cache_purge_running_create(ns) != NGX_OK)
+    {
         ngx_http_cache_purge_boot_release(ns);
         plan->outcome = NGX_CACHE_PURGE_BOOT_DISABLED;
         plan->reason = NGX_CACHE_PURGE_DEGRADED_STATE_DIRECTORY;
