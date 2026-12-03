@@ -749,13 +749,19 @@ sub stop_server {
     my ($s) = @_;
     return unless my $pid = delete $s->{pid};
     kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
+    # A daemonized master cannot be reaped here. Its exit status is the final
+    # "exit" notice nginx writes after the exit hooks ran; a master that died
+    # before that point leaves no such line.
+    my $log = "$s->{root}/error.log";
+    my $mark = -f $log ? length(read_file($log)) : 0;
     kill 'QUIT', $pid;
     my $rc;
     my $ok = eval {
         await(sub {
             if ($s->{daemon}) {
                 return 0 if pid_running($pid);
-                $rc = 0;
+                $rc = substr(read_file($log), $mark) =~ /\[notice\] \d+#\d+: exit$/m
+                     ? 0 : 1;
                 return 1;
             }
             return 0 unless waitpid($pid, WNOHANG) == $pid;
