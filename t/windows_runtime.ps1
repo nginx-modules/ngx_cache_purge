@@ -243,7 +243,8 @@ http {
 
     # A master that is killed leaves its running marker behind. The next start
     # has to replace that marker instead of failing on it: unlike POSIX,
-    # Windows cannot rename a file over an existing one.
+    # Windows cannot rename a file over an existing one. The same holds for
+    # the snapshot: a second graceful shutdown publishes over the first one.
     $markerName = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes('objects')).ToLowerInvariant()
     $marker = Join-Path $root "purge-state/$markerName.running"
     Assert-True (-not (Test-Path $marker)) 'Graceful shutdown removes the running marker'
@@ -255,7 +256,18 @@ http {
     } 'nginx did not become ready after the restart'
     Request '/strict/item' | Out-Null
     Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') 'The restarted master serves from the cache'
+    Nginx-Signal 'quit'
+    Assert-True ($process.WaitForExit(15000)) 'The second graceful shutdown completes'
+    Assert-True (-not (Test-Path $marker)) 'The second graceful shutdown removes the running marker'
+    $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
+    Assert-True ($log.Substring($mark) -notmatch 'cannot replace') `
+        'The second graceful shutdown replaces the previous snapshot'
 
+    $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
+        -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
+    Wait-Until {
+        try { (Request '/origin/item').StatusCode -eq 200 } catch { $false }
+    } 'nginx did not become ready before the forced stop'
     & taskkill.exe /PID $process.Id /T /F | Out-Null
     Assert-True ($process.WaitForExit(15000)) 'Forced stop completes'
     Assert-True (Test-Path $marker) 'A killed master leaves its running marker'
