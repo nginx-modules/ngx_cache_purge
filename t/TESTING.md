@@ -222,10 +222,12 @@ tests cover 304/200/404/410, origin and transport failures, escaped URI/query
 identity, profile isolation, deadline results, a late probe racing with PURGE,
 Vary rejection and continuation beyond a 32-entry page. A forked local origin
 uses explicit handshake files to order races. Linux runs it only in Docker;
-native macOS runs it in its dedicated platform job without its namespace
-subtests, which need the trusted deployment described below. Windows HTTP tests also
-cover generation invalidation, REFRESH and namespace reuse on reload; namespace
-persistence is not part of the Windows job's coverage.
+native macOS runs it in its dedicated platform job, where a subtest that needs
+a trusted namespace skips by name or runs only the part that needs none (see
+below). Windows HTTP tests also cover generation invalidation, REFRESH,
+namespace reuse on reload, and the shutdown and boot markers around a second
+graceful shutdown and a forced stop. The trusted restore path is not part of
+the Windows job's coverage.
 
 Profile tests use a confirmed cache HIT before testing a probe. A separate
 blocked-refill scenario checks that a completed empty scan does not stand in
@@ -409,7 +411,7 @@ Build, runtime and release jobs live in `.github/workflows/build-test-release.ym
 | `sanitizer` | Docker, NGINX 1.31.10 | ASan/UBSan, pooled and incremental modes, 16 workers/16384 files |
 | `memory-leak-test` | Docker, NGINX 1.31.10 | Valgrind-instrumented memory suite, code PRs and extended runs |
 | `native-macos` | macOS 15, NGINX 1.31.10 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
-| `native-windows` | Windows 2022, MSVC x64/x86, NGINX 1.31.10 | Native build and `windows_runtime.ps1` HTTP/filesystem/lifecycle checks |
+| `native-windows` | Windows 2022, MSVC x64/x86, NGINX 1.31.10 | Native build and `windows_runtime.ps1` HTTP/filesystem checks, graceful reload, second shutdown and forced-stop restart |
 | `static-analysis` | Docker | Cppcheck |
 | `semgrep-analysis` | Container | C/security/secrets rules |
 
