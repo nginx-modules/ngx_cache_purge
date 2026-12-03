@@ -4,6 +4,7 @@ use Test::More;
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Temp qw(tempdir);
+use POSIX ();
 use Text::ParseWords qw(shellwords);
 
 my $root = dirname(abs_path(__FILE__)) . '/..';
@@ -34,6 +35,32 @@ sub run {
     is($?, 0, join(' ', @_)) or BAIL_OUT('native check failed');
 }
 
+# A wall-clock limit for the fixtures that must not be able to hang, applied
+# in Perl so that the bound also holds where no coreutils timeout binary
+# exists, as on macOS.
+sub run_bounded {
+    my ($seconds, @command) = @_;
+    my ($pid, $wait, $timed_out);
+
+    $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        exec @command or POSIX::_exit(127);
+    }
+
+    $timed_out = 0;
+    local $SIG{ALRM} = sub { $timed_out = 1; kill 'KILL', $pid; };
+    alarm $seconds;
+    do { $wait = waitpid($pid, 0); } while ($wait == -1 && $!{EINTR});
+    $wait == $pid or die "waitpid: $!";
+    my $status = $?;
+    alarm 0;
+
+    is($timed_out, 0, "@command ended within $seconds seconds")
+        or BAIL_OUT('native check failed');
+    is($status, 0, "@command") or BAIL_OUT('native check failed');
+}
+
 sub capture {
     my ($log, @command) = @_;
     my $pid = fork();
@@ -49,9 +76,9 @@ sub capture {
     return ($result, read_file($log));
 }
 
-# GNU ld --wrap and the coreutils timeout utility are the only handles the
-# fault-injecting and thread-bounded fixtures have. Where one is missing the
-# fixture is skipped by name; it is never weakened to make do without it.
+# GNU ld --wrap is the only handle the fault-injecting fixtures have. Where
+# the linker does not provide it the fixture is skipped by name; it is never
+# weakened to make do without it.
 my %tool_ok;
 
 sub skip_without_tools {
@@ -71,11 +98,6 @@ END
         $tool_ok{wrap} = $status == 0;
     }
     push @missing, 'GNU ld --wrap' if $need{wrap} && !$tool_ok{wrap};
-    if ($need{timeout}
-        && !grep { -x "$_/timeout" } split /:/, $ENV{PATH} || '')
-    {
-        push @missing, 'the timeout utility';
-    }
     plan skip_all => 'requires ' . join(' and ', @missing) if @missing;
 }
 
@@ -214,7 +236,7 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
 };
 
 subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under the mutex' => sub {
-    skip_without_tools('wrap', 'timeout');
+    skip_without_tools('wrap');
     my $module = read_file("$root/ngx_cache_purge_module.c");
     my ($watchdog_types) = $module
         =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS\s+\d+\n)/s
@@ -250,7 +272,7 @@ subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under
         '-Wl,--wrap=pthread_atfork', '-lpthread');
     # The hard timeout proves the restore-failure paths cannot hang: on the
     # reviewed tip the mutex-held join deadlocked the master here.
-    run('timeout', '20', "$tmp/watchdog-real");
+    run_bounded(20, "$tmp/watchdog-real");
 };
 
 subtest 'generation mutation evidence gate' => sub {
@@ -500,7 +522,7 @@ subtest 'generation rules and conditional invalidation' => sub {
     run(@cc, @asan, '-Wno-unused-parameter', @inc, "$tmp/generation.c", '-o', "$tmp/generation");
     # The hard timeout proves that a cycle planted in a rule trie cannot
     # spin the snapshot walk forever: before the walk bound it never returned.
-    run('timeout', '20', "$tmp/generation", $tmp);
+    run_bounded(20, "$tmp/generation", $tmp);
 };
 
 # The snapshot validator with everything it needs: the shim, the types, the
@@ -553,7 +575,7 @@ subtest 'snapshot validator under a seeded mutation fuzz' => sub {
     write_file("$tmp/snapshot-fuzz.c", $code);
     run(@cc, @asan, "$tmp/snapshot-fuzz.c", '-o', "$tmp/snapshot-fuzz");
     # The hard timeout bounds a validator that ever stops making progress.
-    run('timeout', '120', "$tmp/snapshot-fuzz");
+    run_bounded(120, "$tmp/snapshot-fuzz");
 };
 
 subtest 'snapshot publication windows under syscall fault injection' => sub {
