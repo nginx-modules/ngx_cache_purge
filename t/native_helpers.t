@@ -49,6 +49,36 @@ sub capture {
     return ($result, read_file($log));
 }
 
+# GNU ld --wrap and the coreutils timeout utility are the only handles the
+# fault-injecting and thread-bounded fixtures have. Where one is missing the
+# fixture is skipped by name; it is never weakened to make do without it.
+my %tool_ok;
+
+sub skip_without_tools {
+    my (%need) = map { $_ => 1 } @_;
+    my @missing;
+
+    if ($need{wrap} && !exists $tool_ok{wrap}) {
+        write_file("$tmp/wrap-probe.c", <<"END");
+#include <stdlib.h>
+int __real_abs(int);
+int __wrap_abs(int v) { return __real_abs(v); }
+int main(void) { return abs(-1) == 1 ? 0 : 1; }
+END
+        my ($status) = capture("$tmp/wrap-probe.log", @cc,
+                               "$tmp/wrap-probe.c", '-Wl,--wrap=abs',
+                               '-o', "$tmp/wrap-probe");
+        $tool_ok{wrap} = $status == 0;
+    }
+    push @missing, 'GNU ld --wrap' if $need{wrap} && !$tool_ok{wrap};
+    if ($need{timeout}
+        && !grep { -x "$_/timeout" } split /:/, $ENV{PATH} || '')
+    {
+        push @missing, 'the timeout utility';
+    }
+    plan skip_all => 'requires ' . join(' and ', @missing) if @missing;
+}
+
 my ($sources) = read_file("$root/config") =~ /CACHE_PURGE_SRCS="([^"]+)"/s;
 die "missing module source list" unless defined $sources;
 my $source = read_file("$root/ngx_cache_purge.h")
@@ -184,6 +214,7 @@ subtest 'daemonized master does not start the early shutdown watchdog' => sub {
 };
 
 subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under the mutex' => sub {
+    skip_without_tools('wrap', 'timeout');
     my $module = read_file("$root/ngx_cache_purge_module.c");
     my ($watchdog_types) = $module
         =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS\s+\d+\n)/s
@@ -522,6 +553,7 @@ subtest 'snapshot validator under a seeded mutation fuzz' => sub {
 };
 
 subtest 'snapshot publication windows under syscall fault injection' => sub {
+    skip_without_tools('wrap');
     my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
     my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
     $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
@@ -562,6 +594,7 @@ subtest 'snapshot publication windows under syscall fault injection' => sub {
 };
 
 subtest 'snapshot load under fstat and read faults' => sub {
+    skip_without_tools('wrap');
     my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
     my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
     $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
