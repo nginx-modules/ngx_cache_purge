@@ -49,7 +49,11 @@ sub run_bounded {
     }
 
     $timed_out = 0;
-    local $SIG{ALRM} = sub { $timed_out = 1; kill 'KILL', $pid; };
+    local $SIG{ALRM} = sub {
+        return if defined $wait && $wait == $pid;
+        $timed_out = 1;
+        kill 'KILL', $pid;
+    };
     alarm $seconds;
     do { $wait = waitpid($pid, 0); } while ($wait == -1 && $!{EINTR});
     # The alarm is useless from here on; ignore it before it is cancelled, so
