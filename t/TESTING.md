@@ -378,10 +378,10 @@ The 1.7.x entries do not build the module on the persistence code: it uses the b
 Linux jobs use the same Docker images and test entry point as local runs. Native
 macOS and Windows jobs exercise their own filesystem and process APIs; Windows
 builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX
-process/signal fixtures run on Linux and macOS. Windows does not run those
-fixtures or the optional NGINX thread-pool path. The real-process persistence
-path needs Linux OFD locks and the descriptor-relative backend; only the Linux
-container suites exercise it. The macOS job runs the native fixtures that
+process/signal fixtures run on Linux and on macOS, except the one that needs
+GNU ld `--wrap`. Windows does not run those fixtures or the optional NGINX
+thread-pool path. The real-process persistence path needs Linux OFD locks and
+the descriptor-relative backend; only the Linux container suites exercise it. The macOS job runs the native fixtures that
 need neither GNU ld `--wrap` nor the Linux lock backend. Its runner is not
 root, so a namespace there comes up degraded, and every runtime subtest that
 declares one skips by name (`requires the trusted deployment`), exactly as it
@@ -405,7 +405,7 @@ Build, runtime and release jobs live in `.github/workflows/build-test-release.ym
 | `build-compatibility` | Docker, Ubuntu 24.04 | GCC/Clang, strict debug/release compilation, native and runtime suites, selected thread builds |
 | `sanitizer` | Docker, NGINX 1.31.10 | ASan/UBSan, pooled and incremental modes, 16 workers/16384 files |
 | `memory-leak-test` | Docker, NGINX 1.31.10 | Valgrind-instrumented memory suite, code PRs and extended runs |
-| `native-macos` | macOS 14, NGINX 1.31.10 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
+| `native-macos` | macOS 15, NGINX 1.31.10 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
 | `native-windows` | Windows 2022, MSVC x64/x86, NGINX 1.31.10 | Native build and `windows_runtime.ps1` HTTP/filesystem/lifecycle checks |
 | `static-analysis` | Docker | Cppcheck |
 | `semgrep-analysis` | Container | C/security/secrets rules |
