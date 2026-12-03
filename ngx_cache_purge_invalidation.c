@@ -2501,10 +2501,18 @@ ngx_http_cache_purge_snapshot_model_free(
 }
 
 
+/*
+ * Order by (kind, key), so equal neighbours expose duplicates exactly. A
+ * prefix rule is matched without regard to letter case: two prefix rules that
+ * differ only in case are one selector, and the trie keeps one generation for
+ * it, so committing both would silently drop one. They must compare equal.
+ */
 static int
 ngx_http_cache_purge_snapshot_entry_cmp(const void *a, const void *b)
 {
     const ngx_http_cache_purge_snapshot_entry_t  *ea = a, *eb = b;
+    size_t                                        i;
+    u_char                                        ca, cb;
 
     if (ea->kind != eb->kind) {
         return ea->kind < eb->kind ? -1 : 1;
@@ -2514,7 +2522,19 @@ ngx_http_cache_purge_snapshot_entry_cmp(const void *a, const void *b)
         return ea->len < eb->len ? -1 : 1;
     }
 
-    return ngx_memcmp(ea->key, eb->key, ea->len);
+    for (i = 0; i < ea->len; i++) {
+        ca = ea->key[i];
+        cb = eb->key[i];
+        if (ea->kind == 1) {
+            ca = ngx_tolower(ca);
+            cb = ngx_tolower(cb);
+        }
+        if (ca != cb) {
+            return ca < cb ? -1 : 1;
+        }
+    }
+
+    return 0;
 }
 
 

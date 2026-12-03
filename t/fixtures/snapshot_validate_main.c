@@ -80,6 +80,15 @@ static void mutate_duplicate(void)
     image_fix_crc();
 }
 
+static void mutate_case_collision(void)
+{
+    /* Two prefix rules that differ only in letter case are one selector. */
+    image_build(2, "0000000001", 1, 2, "images");
+    image_rule(1, "/A", 2);
+    image_rule(1, "/a", 2);
+    image_fix_crc();
+}
+
 int main(void)
 {
     ngx_http_cache_purge_snapshot_model_t  model;
@@ -188,6 +197,22 @@ int main(void)
                    mutate_trailing, 1);
     expect_refusal("duplicate rule refused", "snapshot has duplicate rules",
                    mutate_duplicate, 0);
+    expect_refusal("case-colliding prefix rules refused",
+                   "snapshot has duplicate rules",
+                   mutate_case_collision, 0);
+
+    /* An exact rule is a case-sensitive selector: "/A" and "/a" are two. */
+    image_build(2, "0000000001", 1, 2, "images");
+    image_rule(0, "/A", 2);
+    image_rule(0, "/a", 2);
+    image_fix_crc();
+    memset(&model, 0, sizeof(model));
+    refusal = NULL;
+    rc = ngx_http_cache_purge_snapshot_validate(&fixture_ns, image, image_len,
+                                                &model, &refusal);
+    assert(rc == NGX_OK && refusal == NULL && model.count == 2);
+    ngx_http_cache_purge_snapshot_model_free(&model, NULL);
+    puts("exact rules that differ only in case stay two rules");
 
     /* Boundaries that must stay valid: maximum key length and the exact
      * prefix/exact split of one selector. */
