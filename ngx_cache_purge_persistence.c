@@ -77,9 +77,6 @@ ngx_http_cache_purge_persistence_acquire(
      * attachment can tell inherited ownership from a recycled address.
      */
     persistence->cookie = (uint64_t) (uintptr_t) persistence;
-    if (persistence->cookie == 0) {
-        persistence->cookie = 1;
-    }
 
     persistence->next = ngx_cache_purge_persistence;
     ngx_cache_purge_persistence = persistence;

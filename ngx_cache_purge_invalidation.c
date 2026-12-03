@@ -1668,7 +1668,8 @@ ngx_http_cache_purge_lineage_digest(ngx_http_cache_purge_namespace_t *ns,
 
 static ngx_int_t
 ngx_http_cache_purge_lineage_publish(ngx_http_cache_purge_namespace_t *ns,
-    u_char epoch[10], uint64_t serial, uint64_t baseline, u_char digest[20])
+    const u_char epoch[10], uint64_t serial, uint64_t baseline,
+    const u_char digest[20])
 {
     u_char      path[NGX_MAX_PATH + 1];
     u_char      tmp[NGX_MAX_PATH + 1];
@@ -2020,7 +2021,8 @@ ngx_http_cache_purge_lease_path(ngx_http_cache_purge_namespace_t *ns,
  */
 static ngx_int_t
 ngx_http_cache_purge_lease_publish(ngx_http_cache_purge_namespace_t *ns,
-    uint32_t status, u_char epoch[10], uint64_t serial, uint64_t baseline)
+    uint32_t status, const u_char epoch[10], uint64_t serial,
+    uint64_t baseline)
 {
     u_char      path[NGX_MAX_PATH + 1];
     u_char      tmp[NGX_MAX_PATH + 1];
@@ -3354,8 +3356,8 @@ ngx_http_cache_purge_epoch_digits(u_char epoch[10], ngx_log_t *log)
 
 static ngx_int_t
 ngx_http_cache_purge_generation_new_epoch(
-    ngx_http_cache_purge_namespace_t *ns, u_char epoch[10], u_char spare[10],
-    ngx_http_cache_purge_generation_t *target)
+    ngx_http_cache_purge_namespace_t *ns, u_char epoch[10],
+    const u_char spare[10], ngx_http_cache_purge_generation_t *target)
 {
 #if (NGX_WIN32)
     ngx_file_t  file;
@@ -3957,7 +3959,7 @@ static ngx_int_t
 ngx_http_cache_purge_boot_lock(ngx_http_cache_purge_namespace_t *ns)
 {
     ngx_http_cache_purge_boot_plan_t  *plan = ns->registry->plan;
-    ngx_uint_t                         reason;
+    ngx_uint_t                         reason = 0;
 
     if (plan->outcome != NGX_CACHE_PURGE_BOOT_PERSISTENT) {
         return NGX_OK;
@@ -5776,13 +5778,6 @@ ngx_http_cache_purge_generation_view(ngx_http_cache_purge_namespace_t *ns,
     view->degraded_reason = ns->shared->degraded_reason;
     ngx_shmtx_unlock(&slab->mutex);
 }
-
-ngx_uint_t
-ngx_http_cache_purge_namespace_persistence(ngx_http_cache_purge_namespace_t *ns)
-{
-    return ns->persistence;
-}
-
 
 
 /*

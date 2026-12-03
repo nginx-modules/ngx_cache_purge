@@ -149,8 +149,6 @@ void ngx_http_cache_purge_generation_view(
 #define NGX_CACHE_PURGE_DEGRADED_PARENT_DIRECTORY  8
 #define NGX_CACHE_PURGE_DEGRADED_CONTROL_DIRECTORY 9
 
-ngx_uint_t ngx_http_cache_purge_namespace_persistence(
-    ngx_http_cache_purge_namespace_t *ns);
 ngx_flag_t ngx_http_cache_purge_namespace_bypassed(
     ngx_http_cache_purge_namespace_t *ns);
 void ngx_http_cache_purge_namespace_demote(
