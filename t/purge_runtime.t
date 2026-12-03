@@ -3265,9 +3265,13 @@ subtest 'SIGQUIT after daemon-mode reload persists state before a forced master 
 
     # The paused worker keeps the master alive.  The watchdog, rather than
     # exit_master, must therefore commit the snapshot and clear the marker.
+    # The watchdog polls every 100ms and the publication syncs several
+    # files, so a slow runner needs more than half a second; the wait matches
+    # the watchdog's own budget, and the paused worker cannot let the master
+    # exit and take the credit in the meantime.
     $early = eval {
         await(sub { -f $state && !-e $marker },
-              'SIGQUIT did not persist state before master exit', 0.5);
+              'SIGQUIT did not persist state before master exit', 5);
         1;
     };
     ok($early, 'the reloaded watchdog commits state while workers drain')
