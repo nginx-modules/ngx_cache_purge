@@ -222,7 +222,8 @@ tests cover 304/200/404/410, origin and transport failures, escaped URI/query
 identity, profile isolation, deadline results, a late probe racing with PURGE,
 Vary rejection and continuation beyond a 32-entry page. A forked local origin
 uses explicit handshake files to order races. Linux runs it only in Docker;
-native macOS runs it in its dedicated platform job. Windows HTTP tests also
+native macOS runs it in its dedicated platform job without its namespace
+subtests, which need the trusted deployment described below. Windows HTTP tests also
 cover generation invalidation, REFRESH and namespace reuse on reload; namespace
 persistence is not part of the Windows job's coverage.
 
@@ -380,9 +381,12 @@ builds with MSVC and runs `nginx.exe` HTTP, path and reload checks. The POSIX
 process/signal fixtures run on Linux and macOS. Windows does not run those
 fixtures or the optional NGINX thread-pool path. The real-process persistence
 path needs Linux OFD locks and the descriptor-relative backend; only the Linux
-container suites exercise it. The macOS job also runs the persistence native
-fixtures, and neither macOS nor Windows is part of the verification record for
-this design.
+container suites exercise it. The macOS job runs the native fixtures that
+need neither GNU ld `--wrap` nor the Linux lock backend. Its runner is not
+root, so a namespace there comes up degraded, and every runtime subtest that
+declares one skips by name (`requires the trusted deployment`), exactly as it
+does for any unprivileged local run. Neither macOS nor Windows is part of the
+verification record for this design.
 
 Thread support is optional. Builds without `--with-threads` use incremental
 traversal; epoll builds before 1.7.12 also use that fallback to avoid a core
@@ -401,7 +405,7 @@ Build, runtime and release jobs live in `.github/workflows/build-test-release.ym
 | `build-compatibility` | Docker, Ubuntu 24.04 | GCC/Clang, strict debug/release compilation, native and runtime suites, selected thread builds |
 | `sanitizer` | Docker, NGINX 1.31.10 | ASan/UBSan, pooled and incremental modes, 16 workers/16384 files |
 | `memory-leak-test` | Docker, NGINX 1.31.10 | Valgrind-instrumented memory suite, code PRs and extended runs |
-| `native-macos` | macOS 14, NGINX 1.31.10 | Clang build, native helpers and POSIX runtime suite |
+| `native-macos` | macOS 14, NGINX 1.31.10 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
 | `native-windows` | Windows 2022, MSVC x64/x86, NGINX 1.31.10 | Native build and `windows_runtime.ps1` HTTP/filesystem/lifecycle checks |
 | `static-analysis` | Docker | Cppcheck |
 | `semgrep-analysis` | Container | C/security/secrets rules |
