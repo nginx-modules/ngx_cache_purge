@@ -9,7 +9,7 @@
 
 #if !(NGX_WIN32)
 #include <unistd.h>
-/* getrandom and getentropy are declared here on Linux and macOS. */
+/* getrandom and getentropy are declared here on Linux, macOS and FreeBSD. */
 #if (NGX_LINUX) || defined(__linux__) || defined(__APPLE__) \
     || (defined(__FreeBSD__) && __FreeBSD_version >= 1200000)
 #include <sys/random.h>
@@ -515,8 +515,8 @@ ngx_http_cache_purge_sync_state_dir(ngx_http_cache_purge_namespace_t *ns)
 #endif
 
     /*
-     * No descriptor-relative backend: no namespace is ever persistent
-     * there (see the boot preflight), so there is nothing to make durable.
+     * No descriptor-relative backend: there is no directory descriptor to
+     * sync, and the Windows C library has no fsync at all.
      */
     (void) ns;
     return NGX_OK;
