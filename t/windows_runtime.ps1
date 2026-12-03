@@ -44,6 +44,18 @@ function Drain-Queue {
     } 'Queue did not drain'
 }
 
+# NGINX keeps its error log open for writing, and File.ReadAllText asks for a
+# share mode that conflicts with that writer.
+function Read-OpenLogText([string] $Path) {
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        [IO.FileShare]::ReadWrite)
+    try {
+        (New-Object IO.StreamReader($stream)).ReadToEnd()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Nginx-Signal([string] $Signal) {
     & $Nginx -p $prefix -c conf/nginx.conf -s $Signal
     if ($LASTEXITCODE -ne 0) { throw "nginx -s $Signal failed: $LASTEXITCODE" }
@@ -280,7 +292,7 @@ http {
     Request '/strict/item' | Out-Null
     Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') `
         'A start after a forced stop serves from the cache again'
-    $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
+    $log = Read-OpenLogText (Join-Path $root 'logs/error.log')
     Assert-True ($log.Substring($forcedMark) -match 'was not shut down cleanly') `
         'The start after a forced stop takes the unclean-shutdown path'
     $state = (Request '/status').Content | ConvertFrom-Json
