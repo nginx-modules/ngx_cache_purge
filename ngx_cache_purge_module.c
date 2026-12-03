@@ -634,7 +634,15 @@ ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
                           "signal mask after a bounded retry; the process "
                           "can no longer receive termination or reload "
                           "signals and exits now");
-            exit(2);
+            /*
+             * _exit, not exit: on the reload path this runs inside a fork
+             * handler. The C library's exit handlers call __cxa_finalize,
+             * which takes the fork handler lock that fork() holds until
+             * its handlers return; before glibc 2.35 that deadlocks every
+             * process that has ever had a thread. The log line above is
+             * already written and nothing here needs those handlers.
+             */
+            _exit(2);
         }
         ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
                       "ngx_cache_purge: restored the master signal mask on "
