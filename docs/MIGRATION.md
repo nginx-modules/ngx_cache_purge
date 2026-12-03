@@ -38,7 +38,7 @@ The module never deletes a snapshot or a lineage record, and it cannot detect a 
 | Action | Effect |
 |---|---|
 | Delete only the state files (`<hex(name)>.state`, markers, epoch files) or only the lease record | The old snapshot is never restored: the next start is cold, writes a fresh snapshot and lease, and warm restarts resume after its own clean commit |
-| Delete the state files and the lease record, or configure a genuinely fresh state path | Everything is reset immediately: the next start is a silent cold start |
+| Delete the state files and the lease record, or configure a genuinely fresh state path | Everything is reset immediately: the next start is a cold start |
 | Repair permissions only | Not a recovery. Automatic restore trusts a repaired path again; after any violation use one of the rows above |
 
 Use the reset when the state directory, its parent, the control directory or an ancestor was writable by an attacker or by the worker user at any time; when a worker was compromised, even if no attacker ever wrote the state directory, because the rules live in shared memory and the next clean shutdown persists whatever a hostile worker changed there; when a snapshot or lineage record was replaced outside the module; after a degraded run when no old state may remain; before upgrading back to a build with persistence after a build without it has run (see [rolling back](#rolling-back)); or when the log names a refused restore and a clean state is preferred over waiting for the next clean commit.

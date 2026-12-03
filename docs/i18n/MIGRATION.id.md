@@ -46,7 +46,7 @@ Modul tidak pernah menghapus snapshot atau catatan lineage, dan tidak dapat mend
 | Tindakan | Efek |
 |---|---|
 | Menghapus hanya file status (`<hex(name)>.state`, penanda, file epoch) atau hanya catatan lease | Snapshot lama tidak pernah dipulihkan: start berikutnya cold start, menulis snapshot dan lease baru, dan restart hangat berlanjut setelah commit bersihnya sendiri |
-| Menghapus file status dan catatan lease, atau mengonfigurasi jalur status yang benar-benar baru | Semuanya langsung direset: start berikutnya cold start senyap |
+| Menghapus file status dan catatan lease, atau mengonfigurasi jalur status yang benar-benar baru | Semuanya langsung direset: start berikutnya cold start |
 | Hanya memperbaiki izin | Bukan pemulihan. Pemulihan otomatis kembali mempercayai jalur yang diperbaiki; setelah pelanggaran apa pun gunakan salah satu baris di atas |
 
 Gunakan reset ketika direktori status, induknya, direktori kontrol, atau leluhurnya pernah dapat ditulis oleh penyerang atau pengguna worker; ketika worker terkompromi, meskipun tidak ada penyerang yang pernah menulis direktori status, karena aturan berada di memori bersama dan shutdown bersih berikutnya mempertahankan apa pun yang diubah worker jahat di sana di status persisten; ketika snapshot atau catatan lineage diganti di luar modul; setelah run degraded bila tidak boleh ada status lama yang tersisa; sebelum upgrade kembali ke versi dengan persistensi setelah versi tanpa persistensi pernah dijalankan (lihat [Rollback](#rolling-back)); atau ketika log menyebut pemulihan yang ditolak dan status bersih lebih dipilih daripada menunggu commit bersih berikutnya.
