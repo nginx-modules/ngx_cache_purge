@@ -65,16 +65,24 @@ image_rule(unsigned kind, const char *key, uint64_t generation)
     image_put(key, len);
 }
 
+/* The writer's checksum over an image: the CRC field counts as four zero
+ * bytes while it is computed. */
 static void
-image_fix_crc(void)
+image_seal_crc(u_char *buf, size_t len)
 {
     uint32_t crc;
 
-    memset(image + NGX_CACHE_PURGE_STATE_CRC, 0, 4);
+    memset(buf + NGX_CACHE_PURGE_STATE_CRC, 0, 4);
     crc = 0xffffffffu;
-    crc = fixture_crc_step(crc, image, image_len);
+    crc = fixture_crc_step(crc, buf, len);
     crc ^= 0xffffffffu;
-    (void) ngx_http_cache_purge_put32(image + NGX_CACHE_PURGE_STATE_CRC, crc);
+    (void) ngx_http_cache_purge_put32(buf + NGX_CACHE_PURGE_STATE_CRC, crc);
+}
+
+static void
+image_fix_crc(void)
+{
+    image_seal_crc(image, image_len);
 }
 
 /* The canonical restorable image: two rules, serial 2, epoch 0000000001.

@@ -39,7 +39,6 @@ static struct {
 static unsigned fuzz_reason_count;
 
 static unsigned stat_accepted, stat_refused, stat_resealed, stat_repaired;
-static unsigned stat_collisions;
 
 static ngx_http_cache_purge_namespace_t  fuzz_ns;
 static ngx_shm_zone_t                    fuzz_zone;
@@ -300,6 +299,9 @@ repair_rules(void)
 
     p = NGX_CACHE_PURGE_STATE_HEADER + ns_len;
     end = fuzz_len;
+    if (p > end) {
+        return;  /* the header is cut short: nothing parses */
+    }
     rules = 0;
 
     for ( ;; ) {
@@ -325,17 +327,9 @@ repair_rules(void)
 static void
 reseal_crc(void)
 {
-    uint32_t  crc;
-
-    if (fuzz_len < NGX_CACHE_PURGE_STATE_CRC + 4) {
-        return;
+    if (fuzz_len >= NGX_CACHE_PURGE_STATE_CRC + 4) {
+        image_seal_crc(fuzz_buf, fuzz_len);
     }
-
-    memset(fuzz_buf + NGX_CACHE_PURGE_STATE_CRC, 0, 4);
-    crc = 0xffffffffu;
-    crc = fixture_crc_step(crc, fuzz_buf, fuzz_len);
-    crc ^= 0xffffffffu;
-    (void) ngx_http_cache_purge_put32(fuzz_buf + NGX_CACHE_PURGE_STATE_CRC, crc);
 }
 
 /* --- the oracle ---------------------------------------------------------- */
@@ -366,6 +360,9 @@ image_rules_scan(void)
         return;
     }
     p = NGX_CACHE_PURGE_STATE_HEADER + ns_len;
+    if (p > fuzz_len) {
+        return;
+    }
 
     while (fuzz_len - p >= 11 && fuzz_buf[p] <= 1) {
         key_len = ((uint32_t) fuzz_buf[p + 1] << 8) | fuzz_buf[p + 2];
@@ -416,42 +413,6 @@ image_rules_all_taken(void)
         }
     }
     return 1;
-}
-
-/*
- * Prefix rules are matched without regard to letter case, so two prefix rules
- * that differ only in case share one trie node and the later one wins. The
- * writer never emits such a pair. When a mutant contains one, the lookups
- * are only checked for their range.
- */
-static int
-model_has_case_collision(const ngx_http_cache_purge_snapshot_model_t *model)
-{
-    unsigned  i, j, k;
-
-    for (i = 0; i < model->count; i++) {
-        if (model->entries[i].kind != 1) {
-            continue;
-        }
-        for (j = i + 1; j < model->count; j++) {
-            if (model->entries[j].kind != 1
-                || model->entries[j].len != model->entries[i].len)
-            {
-                continue;
-            }
-            for (k = 0; k < model->entries[i].len; k++) {
-                if (ngx_tolower(model->entries[i].key[k])
-                    != ngx_tolower(model->entries[j].key[k]))
-                {
-                    break;
-                }
-            }
-            if (k == model->entries[i].len) {
-                return 1;
-            }
-        }
-    }
-    return 0;
 }
 
 /* The lookup contract in plain terms: the highest generation among the
@@ -539,7 +500,7 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
     ngx_flag_t                                too_large;
     ngx_str_t                                 key;
     uint64_t                                  generation;
-    unsigned                                  logs, i, k, used, collisions;
+    unsigned                                  logs, i, k, used;
     int                                       free_byte;
     ngx_int_t                                 rc;
 
@@ -591,7 +552,6 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
         FUZZ_CHECK(image_rules_take(e), "a model entry is not a rule of the image");
     }
     FUZZ_CHECK(image_rules_all_taken(), "a rule of the image is missing from the model");
-    collisions = model_has_case_collision(&model);
 
     /* The model commits, and the tries answer like the reference. */
     memset(&state, 0, sizeof(state));
@@ -610,13 +570,8 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
         key.data = e->key;
         key.len = e->len;
         generation = ngx_http_cache_purge_generation_lookup(&state, &key);
-        if (collisions) {
-            FUZZ_CHECK(generation >= model.baseline && generation <= model.serial,
-                       "lookup left the persisted range");
-        } else {
-            FUZZ_CHECK(generation == reference_lookup(&model, e->key, e->len),
-                       "lookup of a rule key disagrees with the reference");
-        }
+        FUZZ_CHECK(generation == reference_lookup(&model, e->key, e->len),
+                   "lookup of a rule key disagrees with the reference");
 
         /* The same key one byte longer: exact rules stop matching here. */
         if (e->len < NGX_CACHE_PURGE_LOGICAL_KEY_MAX) {
@@ -625,13 +580,8 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
             key.data = probe;
             key.len = e->len + 1;
             generation = ngx_http_cache_purge_generation_lookup(&state, &key);
-            if (collisions) {
-                FUZZ_CHECK(generation >= model.baseline && generation <= model.serial,
-                           "lookup left the persisted range");
-            } else {
-                FUZZ_CHECK(generation == reference_lookup(&model, probe, e->len + 1),
-                           "lookup of an extended key disagrees with the reference");
-            }
+            FUZZ_CHECK(generation == reference_lookup(&model, probe, e->len + 1),
+                       "lookup of an extended key disagrees with the reference");
         }
     }
 
@@ -653,7 +603,7 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
             free_byte = (int) k;
         }
     }
-    if (free_byte >= 0 && !collisions) {
+    if (free_byte >= 0) {
         probe[0] = (u_char) free_byte;
         probe[1] = '/';
         probe[2] = 'q';
@@ -664,9 +614,6 @@ snapshot_fuzz_one(ngx_slab_pool_t *slab)
                    "lookup of a fresh key disagrees with the reference");
     }
 
-    if (collisions) {
-        stat_collisions++;
-    }
     state_free(slab, &state);
     FUZZ_CHECK(live == 0, "the commit left slab memory behind");
     ngx_http_cache_purge_snapshot_model_free(&model, NULL);
@@ -722,9 +669,9 @@ int main(void)
     }
 
     printf("snapshot fuzz: %u mutants, %u accepted, %u refused, "
-           "%u resealed, %u repaired, %u with case-colliding prefix rules\n",
+           "%u resealed, %u repaired\n",
            FUZZ_ITERATIONS, stat_accepted, stat_refused, stat_resealed,
-           stat_repaired, stat_collisions);
+           stat_repaired);
     for (i = 0; i < fuzz_reason_count; i++) {
         printf("  %7u  %s\n", fuzz_reasons[i].count, fuzz_reasons[i].reason);
     }
