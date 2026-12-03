@@ -77,9 +77,13 @@ sub await {
 # Everywhere else it comes up degraded, and an assertion about the trusted
 # path would measure the wrong deployment, so such subtests are skipped by
 # name. The root-only subtests say so themselves; this covers the rest.
+sub trusted_deployment {
+    return $> == 0 && $^O eq 'linux';
+}
+
 sub skip_unless_trusted {
     plan skip_all => 'requires the trusted deployment: a root master on Linux'
-        unless $> == 0 && $^O eq 'linux';
+        unless trusted_deployment();
 }
 
 sub config {
@@ -1023,7 +1027,6 @@ sub check_config {
 }
 
 subtest 'controlled origin cannot take the NGINX listener port' => sub {
-    skip_unless_trusted();
     my $socket_new = IO::Socket::INET->can('new');
     my $last_listener;
     my $s;
@@ -1043,7 +1046,8 @@ subtest 'controlled origin cannot take the NGINX listener port' => sub {
             }
             return $socket_new->($class, %args);
         };
-        $s = start_server('listener-reuse', workers => 1, strict => 1,
+        $s = start_server('listener-reuse', workers => 1,
+                          strict => trusted_deployment() ? 1 : 0,
                           controlled_origin => 1);
     }
     isnt($s->{port}, $s->{origin_port}, 'NGINX and origin have different listeners');
@@ -1268,9 +1272,10 @@ subtest 'status namespace list is bounded and reports when it is cut short' => s
 
 
 subtest 'FastCGI SCGI and uWSGI use real native caches with generation keys' => sub {
-    skip_unless_trusted();
     for my $protocol (qw(fastcgi scgi uwsgi)) {
         for my $strict (0, 1) {
+            # Generation keys come from a namespace.
+            next if $strict && !trusted_deployment();
             my $s = start_server("gateway-$protocol-$strict", workers => 1,
                                  gateway => $protocol, strict => $strict,
                                  controlled_origin => 1, background => 0);
@@ -1707,8 +1712,8 @@ subtest 'a local purge-only directive wins over an inherited one' => sub {
 };
 
 subtest 'unreadable scan roots return an explicit HTTP problem' => sub {
-    skip_unless_trusted();
     for my $strict (0, 1) {
+        next if $strict && !trusted_deployment();
         my $s = start_server("scan-fault-$strict", workers => 1, strict => $strict,
                              background => 0, scan_root_fault => 1);
         warm($s);
@@ -3294,7 +3299,7 @@ subtest 'SIGQUIT after daemon-mode reload persists state before a forced master 
     my $state = generation_state_path($s);
     my $epoch = namespace_view($s, 'objects')->{epoch};
     my $pid = $s->{pid};
-    my ($worker) = live_workers($s);
+    my ($worker, $mark);
     my $early;
 
     warm($s);
@@ -3304,6 +3309,8 @@ subtest 'SIGQUIT after daemon-mode reload persists state before a forced master 
     ok($worker, 'the off-to-on reload has a worker to keep draining');
     kill 'STOP', $worker or die "cannot pause worker $worker: $!";
     $s->{stopped} = [$worker];
+    $mark = -f "$s->{root}/error.log"
+        ? length read_file("$s->{root}/error.log") : 0;
     ok(kill('QUIT', $pid), 'SIGQUIT reaches the reloaded master');
 
     # The paused worker keeps the master alive.  The watchdog, rather than
@@ -3317,9 +3324,12 @@ subtest 'SIGQUIT after daemon-mode reload persists state before a forced master 
               'SIGQUIT did not persist state before master exit', 5);
         1;
     };
+    # The watchdog's own budget is spent on its retries; its log lines tell a
+    # spent budget from a commit that was merely slow.
     ok($early, 'the reloaded watchdog commits state while workers drain')
-        or diag($@);
-    ok(kill(0, $pid), 'the master is still alive before the forced kill');
+        or diag($@, substr(read_file("$s->{root}/error.log"), $mark));
+    # A dead child of this test is a zombie, and kill 0 still succeeds on it.
+    ok(pid_running($pid), 'the master is still alive before the forced kill');
     ok(-f $state, 'the snapshot exists before SIGKILL');
     ok(!-e $marker, 'the dirty marker is removed before SIGKILL');
 
@@ -4572,7 +4582,6 @@ subtest 'a replaced snapshot body fails the lineage binding' => sub {
 # A state path must be free of "." and ".." components: they would put the
 # trusted lineage record back inside the untrusted directory.
 subtest 'dot path components in the state path are rejected' => sub {
-    skip_unless_trusted();
     my %options = (workers => 1, strict => 1, throttle => '60s',
                    state_dot_path => 1, expect_failure => 1);
     my $failed = start_server('state-dot', %options);
