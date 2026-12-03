@@ -9,7 +9,9 @@
 
 #if !(NGX_WIN32)
 #include <unistd.h>
-#if (NGX_LINUX) || defined(__linux__)
+/* getrandom and getentropy are declared here on Linux and macOS. */
+#if (NGX_LINUX) || defined(__linux__) || defined(__APPLE__) \
+    || (defined(__FreeBSD__) && __FreeBSD_version >= 1200000)
 #include <sys/random.h>
 #endif
 #endif
