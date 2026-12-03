@@ -52,9 +52,12 @@ sub run_bounded {
     local $SIG{ALRM} = sub { $timed_out = 1; kill 'KILL', $pid; };
     alarm $seconds;
     do { $wait = waitpid($pid, 0); } while ($wait == -1 && $!{EINTR});
+    # The alarm is useless from here on; ignore it before it is cancelled, so
+    # that one arriving in between cannot fail a fixture that ended in time.
+    $SIG{ALRM} = 'IGNORE';
+    alarm 0;
     $wait == $pid or die "waitpid: $!";
     my $status = $?;
-    alarm 0;
 
     is($timed_out, 0, "@command ended within $seconds seconds")
         or BAIL_OUT('native check failed');
