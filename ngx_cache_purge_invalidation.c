@@ -1048,6 +1048,27 @@ ngx_http_cache_purge_running_create(ngx_http_cache_purge_namespace_t *ns)
     file.fd = NGX_INVALID_FILE;
 
     if (ngx_rename_file(file.name.data, path) == NGX_FILE_ERROR) {
+#if (NGX_WIN32)
+        ngx_err_t   err;
+        ngx_str_t   from, to;
+
+        /*
+         * MoveFile does not replace an existing file, and a dirty boot
+         * finds the marker of the run that was killed. The core renames
+         * over a cache entry the same way.
+         */
+        err = ngx_errno;
+        from.data = file.name.data;
+        from.len = file.name.len;
+        to.data = path;
+        to.len = ngx_strlen(path);
+        if ((err == NGX_EEXIST || err == NGX_EEXIST_FILE)
+            && ngx_win32_rename_file(&from, &to, ns->pool->log) == 0)
+        {
+            return ngx_http_cache_purge_sync_state_dir(ns);
+        }
+        ngx_set_errno(err);
+#endif
         ngx_log_error(NGX_LOG_EMERG, ns->pool->log, ngx_errno,
                       "ngx_cache_purge: cannot replace \"%s\"", path);
         goto failed;
