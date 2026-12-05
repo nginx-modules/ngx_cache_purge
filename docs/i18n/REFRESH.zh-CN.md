@@ -31,12 +31,25 @@ REFRESH 检查已有的代理缓存条目，并可能使其失效。它不会下
 | 页面截止时间到达 | 停止发起新工作；`refresh_incomplete` | 已在进行的 HEAD 仍受核心代理超时约束；这不是硬性响应期限 |
 | 客户端断开 | 停止分派；通过 NGINX 回调回收活动资源 | 先前的失效仍然有效；取消不是回滚 |
 | 分配或 generation 失效失败 | `invalidation_error`；条目保留 | 检查共享内存压力和模块错误日志 |
+| 命名空间正在为关闭快照排空 | 决定得到 `invalidation_error`；页面报告 `refresh_incomplete` | 快照之后不会再有变更；重启后重试 |
+| 命名空间缓存被禁用（`persistence: "disabled"`） | `500 cache_unavailable` | 请求直通源站；修正 `degraded_reason` 后重启 |
 | 仍有选中工作未分派 | 计入 `undispatched` | 续页不能跳过未完成的工作 |
 | 存储扫描失败 | 返回 `500 scan_failed` 问题响应 | 查看错误日志；这种失败不会返回续页 JSON |
 
 `complete: true` 表示本次选中的工作和页面都已处理完，而不是每个条目都被保留或成功失效。请逐条读取结果。对于 `complete: false` 的 `200` 响应，保持选择条件与探测配置不变，把 `next_cursor` 作为 `X-Cache-Purge-Cursor` 继续请求。尚未完成就超时的扫描会原样返回输入游标，并且不发起任何探测；一旦发现游标不再前进，应先解决时间或存储限制，而不是无限重试。
 
 游标不是持久任务 ID、快照令牌或授权凭证。每页都会重新扫描目录，最多收集 `cache_purge_refresh_batch` 个候选（默认 32）；并发文件变化会影响枚举结果。每个 worker 同时只有一个页面/探测，全局共享 16 个探测额度。相同的 REFRESH 调用不会去重；响应丢失后重试可能重复执行源站检查和失效，模块不承诺恰好执行一次，也不承诺结果集稳定。
+
+## REFRESH 与命名空间持久化
+
+REFRESH 的决定和 PURGE 一样是一次 generation 变更：`invalidated` 推进命名空间的 serial，受同样的提交证据约束，并且只有在缓存的键仍携带探测时检查的 generation 时才会发布（否则为 `raced_replaced`）。跨重启来看：
+
+- 在干净关闭之前发布的决定是已提交快照的一部分。暖恢复之后条目保持失效，与 PURGE 之后完全一样。冷启动（epoch 轮换）本来就会丢弃所有条目，因此没有任何决定能被重启撤销。
+- 无法提交的决定报告 `invalidation_error`，条目保留。这包括命名空间正在为关闭快照排空、或 worker 正在退出时到达的决定：页面停止分派并报告 `refresh_incomplete`，快照之后不会有任何变更。
+- 在降级的命名空间中（`persistence: "degraded"`）REFRESH 继续在内存中工作，但决定不会被持久化。下次重启是让所有条目失效的冷启动，因此在降级模式下 `kept` 决定活不过一次重启。
+- 在被禁用的命名空间中（`persistence: "disabled"`）REFRESH 端点和 PURGE 一样返回 `500 cache_unavailable`：请求直通源站，没有什么可检查。
+
+参见[干净重启契约](OPERATIONS.zh-CN.md#the-clean-restart-contract)和[降级和禁用模式](DIRECTIVES.zh-CN.md#namespace-degraded-and-disabled-modes)。
 
 ## 配置前提
 

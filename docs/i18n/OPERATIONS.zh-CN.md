@@ -8,7 +8,75 @@
 
 当 PURGE 完成后，新到达的请求必须立即停止使用旧内容时，应使用 generation 键。已经在向源站取数的请求可能稍后才结束，但它写入的旧缓存不会成为新请求的 HIT。物理文件另行删除。
 
-命名空间把共享同一套失效规则的键分组。其状态目录必须与缓存一起跨重启保留。跨多个缓存路径共享命名空间即共享失效，而清理只作用于请求所指向的那条路径。部署前请先阅读[性能调优](#performance-tuning)。
+命名空间把共享同一套失效规则的键分组。它的 epoch、generation 计数器和规则位于共享内存中。完全重启会把每个键重置到 generation 1，使所有既有缓存文件不可达，因此模块可以把它们持久化到状态目录，并在下次启动时恢复——但只有在持久化状态可证明可信时才这么做。跨多个缓存路径共享命名空间即共享失效，而清理只作用于请求所指向的那条路径。部署前请先阅读[性能调优](#performance-tuning)。
+
+<a id="the-clean-restart-contract"></a>
+
+### 干净重启契约
+
+契约是：只恢复可信的状态，否则冷启动，绝不复活。
+
+- **冷启动。** 找不到可信快照的启动会从操作系统 CSPRNG 得到一个新的 10 位 epoch。命名空间的所有既有缓存文件在被再次请求之前都不可达，因此在缓存变暖之前，源站会看到整个命名空间的 miss。已失效条目绝不会回来：它们的文件要么携带旧 epoch，要么 generation 低于恢复后的 baseline。
+- **暖恢复。** master 只有在以下条件全部成立时才恢复 `<hex(name)>.state`：不存在 `<hex(name)>.running` 脏标记；`/var/lib/ngx-cache-purge` 中的 CLEAN 恢复租约精确指向该状态路径、epoch、serial 和 baseline；状态目录的父目录归 master 所有且组和其他用户不可写；快照和 lineage 记录都是归 master 所有的单链接普通文件，组和其他用户无权限；lineage 记录中对完整快照字节的 SHA-1 摘要及其头部字段匹配；快照在触碰任何共享状态之前已通过完整格式校验并载入私有临时模型。任何失败都会带原因记录日志，命名空间冷启动；绝不部分恢复。
+- **不可信状态绝不复活。** 降级运行在提供服务前通过污染 lineage 记录来撤销自动恢复；无法在接受第一次变更前发布 RUNNING 租约的运行根本不缓存。模块从不删除快照或 lineage 记录。
+- **没有安全 epoch 就不缓存。** 当无法建立安全 epoch——操作系统没有随机数、状态目录无法可靠使用、另一个存活 master 持有锁、lineage 父目录或控制目录不可信，或本应降级却无法撤销可信 lineage 记录的运行（例如父目录非 master 私有的 `same-uid` 或 `watchdog`）——命名空间缓存被禁用，每个请求都直通源站，直到 nginx 重启。没有可预测计数器的回退。
+- **持久化绝不会让 nginx 停止。** 上述每一种情况都会记录日志，并在[状态响应](DIRECTIVES.zh-CN.md#cache_purge_queue_status)中显示为 `persistence: degraded` 或 `disabled` 以及 `degraded_reason`；参见[原因表](DIRECTIVES.zh-CN.md#namespace-degraded-and-disabled-modes)。
+
+<a id="shutdown-early-and-final-snapshots"></a>
+
+### 关闭：提前快照与最终快照
+
+| 部署方式 | SIGTERM/SIGQUIT 时的行为 | 被强杀之后 |
+|---|---|---|
+| 前台 master（`daemon off`，例如以前台方式运行 nginx 的容器）与单进程模式 | master 自有的看门狗线程观察到关闭信号，在 worker 仍在退出时进行有界、尽力的提前快照；master 最终退出时再次提交 | 已完成的提前 CLEAN 保留；否则脏标记留下，下次启动为冷启动 |
+| 默认的 `daemon on` | 模块在守护 master 中有意不启动看门狗，因此不会有提前快照；只有 master 最终退出时提交。reload 时仅当上一代运行的看门狗线程仍在运行才会附着 | 下次启动为冷启动 |
+
+提前快照是有界的：最多 50 次尝试，间隔约 100 ms（大约 5 秒），不做无上限重试，信号处理器中不做任何文件 I/O。第一次尝试会把命名空间标记为 draining：之后到达的每个 PURGE 或 REFRESH 失效都会被拒绝并记录日志，客户端得不到成功响应，因此在丢掉脏标记的快照之后不可能再有变更。
+
+两种快照使用同一发布顺序：快照 → 可信 lineage 记录 → CLEAN 租约 → 移除 running 标记并对其目录 fsync。每个窗口——写入、fsync、close、rename、目录 fsync、lineage 或租约发布、标记移除——都 fail closed：脏标记保留或被恢复，失败的发布绝不会报告干净的已提交状态。
+
+| 提前快照 | 最终快照 | 对下次启动的结果 |
+|---|---|---|
+| 成功 | 成功 | 正常的 CLEAN 重启 |
+| 成功 | 失败 | 保留提前的 CLEAN；不重新创建脏标记 |
+| 失败 | 成功 | 由最终快照覆盖 |
+| 失败 | 失败 | 没有可信的 CLEAN；下次启动轮换 epoch |
+
+崩溃遗留的 `<hex(name)>.*.tmp` 会在下次启动时于状态锁下被清扫。任意 SIGKILL 不在任何承诺之内：快照期间被杀最多留下一个临时文件和脏标记，下次启动为冷启动。只有已测试的提交点和故障时序是 fail closed 的。
+
+`nginx -t` 和 `nginx -T` 从不创建看门狗、注册 atfork 处理器或写入持久化状态。reload 保留共享内存中的命名空间状态，master 保留其描述符，新的 worker 和缓存辅助进程再次关闭继承的描述符；在带有看门狗的运行中（前台 master 或单进程模式），最新的 cycle 会被发布给它。运行时降级（例如 fork 之后无法重启看门狗）会在本次运行剩余时间内撤销恢复：它把命名空间降级，或在无法撤销 lineage 记录时禁用其缓存；两种情况下该命名空间都不再进行任何提前或最终快照。
+
+对"持久化绝不会让 nginx 停止"有一个狭窄的例外：master 只在创建看门狗线程前后屏蔽全部信号，并且总是恢复之前的信号掩码。如果经过一次有界重试后仍无法恢复掩码，进程会记录 `[emerg]` 并以状态 2 退出，因为若单进程 nginx 在 TERM/HUP 被屏蔽的状态下继续运行，它将永远无法被停止或 reload。这是不可恢复的进程控制状态，不是持久化失败的处理策略；普通的看门狗不可用仍然只是降级并继续服务。
+
+<a id="mutation-commits-and-snapshots"></a>
+
+### 变更提交与快照
+
+一次 generation 失效是一个持久化序列，而不是一次存储：它在命名空间锁内开始，推进 serial，应用规则变更（精确或前缀规则，或整个命名空间的重置），发布使规则对查找可见的 generation，然后提交。共享状态记录提交证据——`committed_serial`、`mutation_in_progress`、`poisoned`，在[状态响应](DIRECTIVES.zh-CN.md#cache_purge_queue_status)中可见——每个快照在发布前都会先查询它：只要有变更未完成，任何快照都不能发布干净状态。提前尝试只是拒绝；最终尝试会拒绝并把 `poisoned` 闩上，因为此时 worker 已经退出，未完成的证据意味着变更者已死。因此在持久步骤之间被杀的 worker 会留下证据，让脏标记保持原位，下次启动轮换 epoch，绝不会让已失效条目复活。
+
+各步骤之间会重新获取命名空间锁，因此在变更中途被杀的 worker 会释放锁，而不是把命名空间卡死。有一种卡死按设计不在范围内：nginx 共享区互斥锁不是健壮锁，持有接纳锁或命名空间锁时被杀的进程会让该锁一直保持锁定，直到完全重启。该状态不做恢复，也不声称能恢复；脏标记仍会让下次启动 fail closed。
+
+<a id="trust-model"></a>
+
+### 信任模型
+
+- **看实际权限，不看标签。** 信任由 master 的有效 UID 与核心配置中的 worker 用户决定。非 root 的 master 无法切换用户，因此其 worker 总是与它同 UID；使用 `user root` 的 root master 同样如此。同 UID 的 master 与 worker 没有独立的信任域，也没有可以选择加入的开关：这样的运行从不恢复也不发布快照。只有在 lineage 记录能够被撤销时——即状态目录的父目录归 master 所有且组和其他用户不可写时——它才以非持久方式运行（内存中的新 epoch，失效在内存中生效，不写入任何可恢复的状态）。否则缓存被禁用、请求直通，原因仍显示为 `same-uid`，`persistence: "disabled"`。被完全控制的普通 worker 得不到攻击 root master 的通道：`init_process` 之后它不持有任何通往状态目录的描述符，无法解锁它已不再持有的锁，也无法在 master 退出后让锁继续存活。
+- **受保护路径。** 状态目录、其父目录（存放 lineage 记录）、控制目录 `/var/lib/ngx-cache-purge` 及其父目录，以及所有相关祖先，在缓存的整个生命周期内都必须保持不可被攻击者写入。代码会拒绝当前不可信的路径；它不、也不能检测在假设边界之外完成的整体回滚。发生此类违规后，运维必须重置状态或改用新路径（参见[迁移](MIGRATION.zh-CN.md#resetting-and-recovering-namespace-state)）；仅修复权限不是恢复程序，不可回滚的信任锚点不在范围内。
+- **lineage 是完整性校验，不是身份认证。** lineage 记录用单缓冲 SHA-1 链绑定完整快照。它能检测从状态目录内部替换或回滚的正文；它不是针对恶意同 UID 写入者的身份认证，而这种写入者本来就不会得到可恢复的命名空间。
+- **信任边界不保护什么：规则本身。** 规则、epoch 和 generation 计数器位于每个 worker 都可写的共享内存中。干净关闭会把它们原样持久化，master 无法区分合法的 PURGE 与被攻陷的 worker 所做的修改。任何 worker 入侵之后都要重置状态（参见[迁移](MIGRATION.zh-CN.md#resetting-and-recovering-namespace-state)）；否则下一次重启会把被修改的规则当作可信状态恢复。
+- **Linux OFD 锁。** master 在 `<state-directory>/.lock` 上取得独占的 open-file-description 锁，并在整个运行期间保持状态目录描述符和锁描述符；worker、缓存管理器和缓存加载器只会关闭继承的描述符。OFD 只解决锁和打开文件描述符的生命周期，不扩大平台保证。没有旧的进程锁回退，也没有独立的锁进程：没有锚定描述符后端或 OFD 后端时，命名空间以非持久方式运行。第二个存活的 master（二进制升级、第二个容器）会让命名空间缓存在该 master 的整个生命周期内被禁用，而不是冒两个写入者的风险。运行期没有任何东西会重新启用它，即使第一个 master 已经退出并释放了锁也是如此；只有在上一个 master 退出之后才启动的 master 才会正常恢复（参见[迁移](MIGRATION.zh-CN.md#binary-upgrade)）。
+- **被保留的描述符。** 如果某个 worker 设法在 `init_process` 运行之前保留了继承的锁描述符副本，它可以让锁在 master 退出后仍然存活。锁会一直被持有到该进程消失；在此期间启动的 master 会发现锁被持有，并在自己的整个生命周期内以缓存禁用（`lock-contention`）的方式运行，因此仍需要完整重启。这个窗口位于任何请求被处理之前，容器的 cgroup 会回收残留进程；主机上的部署需要把这一点作为残余风险接受。
+- **平台范围。** 持久化面向具备描述符相对后端和 OFD 锁的 Linux 实现。在其他 POSIX 平台上，命名空间以非持久方式运行。Windows 上信任预检、锁步骤、lineage 与租约检查以及恢复都被编译掉，Windows 不在受支持的持久化契约之内。按实际构建，Windows 上的命名空间会以 active 启动，其状态条目不显示 `persistence` 字段，却从不恢复任何快照，而关闭时仍会写出快照。这是对构建的描述，不是受支持的行为。
+- **排除项。** 不同模块版本之间共享的状态和网络文件系统不在可信保证之内；reload 时遇到不同的共享状态布局或另一种格式版本的快照会被拒绝，而不是去解释它。
+
+<a id="origin-load"></a>
+
+### 源站负载
+
+- 无论出于什么原因的冷启动（首次启动、非干净关闭、失败或不可信的快照、降级运行）都会更换 epoch：命名空间的每个既有缓存文件都不可达，在缓存变暖之前每个请求对源站都是 miss。请据此安排重启，并预期与命名空间规模成正比的源站流量。
+- 被禁用的命名空间把每个请求都直通源站，直到 nginx 重启；模块从不在运行时切回，因此抖动的环境不会让缓存来回开关。
+- 暖恢复保留 epoch 和规则，但原生缓存加载器仍需从磁盘重建自己的共享内存索引，HIT 才会恢复。模块不改变也不测量这一过程；本实现没有重启 HIT/MISS 或源站放大的测量数据。
+- 关闭期间的持久化失败可能让提前快照延迟最多约 5 秒，然后才运行最终快照。请为停止超时留出余量；在任何快照完成之前到达的强杀会让下次启动为冷启动。
 
 <a id="reading-cache-files"></a>
 
@@ -133,9 +201,34 @@ rate_per_worker ~= 1000 * B / (D + T) tasks/s
 | `warn` | 键过长、任务所用池被移除，或配置值被限制 |
 | `error` | 拒绝访问、缓存查找或 REFRESH 配置失败、清理重试耗尽；核心线程池或 Windows 读取失败 |
 | `crit` | 文件打开／元数据查询／删除或目录操作失败；POSIX 核心读取失败 |
-| `alert` | 文件关闭失败 |
-| `emerg` | 无效配置、不兼容 SHM、调整共享区大小，或 reload 元数据分配失败 |
+| `alert` | 文件关闭失败；master 与 worker 同 UID（`same-uid`）；epoch 标记无法持久化；没有安全 epoch（缓存被禁用）；快照放不进共享区；看门狗不可用 |
+| `emerg` | 无效配置、不兼容 SHM、调整共享区大小，或 reload 元数据分配失败；信号掩码无法恢复，随后 `exit(2)`。命名空间持久化方面：脏标记无法创建、同步或替换，或 epoch 标记无法创建；中止的启动在回滚时有步骤失败；两个命名空间解析到同一状态目录或使用同一锁 inode；reload 时找不到可用的共享状态或命名空间身份已变更 |
 | `debug` | 额外请求和遍历上下文 |
+
+命名空间持久化诊断（均带 `ngx_cache_purge: ` 前缀；命名空间级别的消息还带命名空间名称）：
+
+| 消息主题 | 级别 | 含义 |
+|---|---|---|
+| `master and worker processes run as the same user` | `alert` | lineage 记录可撤销时的非持久运行，`same-uid`；否则随后出现 `no safe cache epoch` alert，缓存被禁用且原因不变 |
+| `cannot create state directory`、`cannot open state path`、`must be owned by the user running the nginx master`、`cannot restrict the state directory` | `warn` | 非持久运行，`state-directory`；修正属主和权限后重启 |
+| `has no fork-safe open-file-description lock backend`、`cannot open namespace lock`、`namespace lock file is not a regular file` | `warn` | 非持久运行，`state-lock` |
+| `is locked by another live nginx master` | `warn` | 缓存被禁用，`lock-contention`；不支持第二个 master |
+| `the parent directory of the state path must be owned by the user running the nginx master` | `warn` | 缓存被禁用，`parent-directory` |
+| `cannot precommit a running restore lease` | `alert` | 缓存被禁用，`control-directory` |
+| `cannot create a running marker`、`cannot sync the running marker`、`cannot replace` | `emerg` | 脏标记无法创建或无法证明持久；命名空间缓存被禁用（`state-directory`），随后出现 `no safe cache epoch` alert |
+| `cannot create a new epoch` | `emerg` | epoch 标记无法创建（I/O 错误）；运行被降级（`state-directory`），或在无法撤销 lineage 记录时被禁用 |
+| `no safe cache epoch can be established` | `alert` | 缓存被禁用：操作系统 CSPRNG 不可用时为 `no-entropy`，否则是持久状态不可用（标记无法证明持久、父目录或控制目录不可信，或降级结果无法撤销 lineage 记录）；修正原因后重启 |
+| `resolve to the same state directory`、`use the same lock inode` | `emerg` | 两个命名空间指向同一目录或同一锁 inode；整个启动带回滚中止 |
+| `has no shared state`、`has no initialized shared state`、`has no active master persistence registry`、`changes state path`、`has shared state version`、`cache purge namespace zone identity changed` | `emerg` | reload 时找不到可用的共享状态或命名空间身份已变更；需要完全重启 |
+| `cannot restore state directory mode during rollback`、`cannot remove new state directory` | `emerg` | 中止的启动在回滚时有步骤失败；重启前请检查状态目录 |
+| `refusing to restore the persisted state` | `warn` | 以新 epoch 冷启动；消息指明失败的租约、lineage 或格式契约以及运维重置方式 |
+| `was not shut down cleanly; rotating its epoch` | `warn` | 发现脏标记；冷启动 |
+| `running non-persistent for this run` | `warn` | 带原因的降级模式；失效仍在内存中生效，但该命名空间不再进行任何提前或最终快照，下次启动为冷启动 |
+| `is draining for a shutdown snapshot; the invalidation is rejected`、`nginx is shutting down; the purge request is rejected` | `warn` | 关闭期间晚到的 PURGE/REFRESH 被拒绝 |
+| `refusing to publish a clean snapshot because a generation mutation is unfinished` | `error` | 保留脏标记；下次启动轮换 |
+| `the early shutdown snapshot attempt budget is exhausted` | `warn` | 最终快照会再重试一次 |
+| `cannot restore the master signal mask ... exits now` | `emerg` | 进程以状态 2 退出；请修复导致 `pthread_sigmask` 失败的环境 |
+| `runs with its cache disabled; the purge request is refused` | `warn` | PURGE/REFRESH 返回 `500 cache_unavailable` |
 
 模块诊断使用 NGINX 原生日志函数，消息以 `ngx_cache_purge: ` 开头。严重级别、时间戳、进程／线程 ID、errno 说明及请求或配置上下文由 NGINX 按配置的输出格式添加。文件系统消息标明实际失败的操作及带引号的路径；namespace 和 REFRESH 错误标明对象与拒绝原因。日志采集应使用标准 NGINX 错误日志解析器，并按消息前缀筛选。
 
@@ -164,6 +257,16 @@ tail -f /var/log/nginx/error.log | grep 'ngx_cache_purge:'
 | 客户端仍期望旧的 `412`/`404` | 删除 `cache_purge_legacy_status`；处理 `200` 和 `Cache-Purge-Code: no_match`。 |
 | Vary 变体残留 | 启用 `cache_purge_vary_aware`，检查主文件清理结果及 511 字节变体键上限。 |
 | 已接纳工作似乎未完成 | 检查活动任务、恢复和文件错误。`202` 不是完成回执；疑似 SHM 损坏需要重启。 |
+| 状态显示 `persistence: "degraded"`、`degraded_reason: "same-uid"` | master 与 worker 同一 UID。让 worker 以其他用户运行（root master 下配置 `user ...;`）并重启；reload 不会重新评估。在此之前失效在内存中生效，每次重启都是冷启动。这种降级模式只在状态目录的父目录为 master 私有时存在；若原因相同而 `persistence: "disabled"`，说明 lineage 记录无法撤销，缓存被关闭。 |
+| `degraded_reason: "state-directory"` | 检查状态目录是否存在、是否为目录、是否归 master 用户所有、组和其他用户是否不可写（`chown`、`chmod 0700`），然后重启。 |
+| `degraded_reason: "state-lock"` | 平台没有 OFD 锁后端，或 `.lock` 不是归 master 所有、权限为 `0600` 的单链接普通文件。持久化需要 Linux。 |
+| `degraded_reason: "watchdog"` | 无法创建或重启关闭看门狗，命名空间因此在本次运行中被降级。它不再进行任何提前或最终快照：lineage 记录被污染，下次启动为冷启动，失效仍在内存中生效。查看前面关于 `pthread_create`、`pthread_atfork` 或信号掩码错误的 `alert`。 |
+| `persistence: "disabled"`，每个请求对源站都是 MISS | 阅读 `degraded_reason`：`no-entropy`（操作系统随机数）、`lock-contention`（第二个存活 master）、`parent-directory`（修正状态目录的父目录）、`control-directory`（修正 `/var/lib/ngx-cache-purge` 及其父目录）、`state-directory`（标记无法持久化），或 `same-uid` 与 `watchdog`：运行本应被降级，但因为状态目录的父目录不是 master 私有或 lineage 记录无法写入而无法撤销它，缓存因此被禁用。修正原因和该父目录后重启；运行时不会自动重新启用缓存。 |
+| 重启后所有请求都是 MISS | 冷启动的正常现象：非干净关闭、失败或不可信的快照，或上一次降级运行都会轮换 epoch。在日志中查找 `was not shut down cleanly` 或 `refusing to restore`，并在状态响应中查看降级模式。 |
+| 状态响应中 `committed_serial` 落后于 `serial` 或 `mutation_in_progress: true` | 在 active 命名空间（没有 `persistence` 字段）中表示有变更正在进行；提交后这三个字段会消失。如果持续存在，说明 worker 在变更步骤之间死亡：所有快照拒绝发布干净状态，下次启动轮换 epoch。`degraded` 或 `disabled` 条目始终带这三个字段，即使取的是健康值：它们单纯出现并不说明什么，只有 `committed_serial` 低于 `serial` 或 `mutation_in_progress: true` 才有意义。 |
+| 最终关闭时日志出现 `refusing to publish a clean snapshot because a generation mutation is unfinished` | 保留脏标记，下次启动轮换 epoch；除冷启动带来的源站负载外无需处理。`poisoned` 只由该最终快照闩上，而此时 worker 已经退出，所以状态响应通常无法显示 `poisoned: true`；不要在那里找它。 |
+| 关闭期间 PURGE 或 REFRESH 没有响应 | 正常现象：提前快照开始后，失效会被拒绝并记录日志。重启后重试。 |
+| PURGE 或 REFRESH 返回 `500 cache_unavailable` | 命名空间缓存被禁用；参见 `persistence: "disabled"` 一行。 |
 
 ---
 
@@ -220,3 +323,5 @@ docker-compose -f docker-compose.test.yml run --rm test-runtime
 - 用 `allow` / `deny` 或上游认证层限制 PURGE 端点，切勿公开暴露。
 - 按流量规模设置 `cache_purge_queue_size`，限制请求洪峰下的共享内存占用。
 - 可为清理 location 配置 `limit_req`，把清理请求的速率与普通流量分开限制。
+- 世代模式：状态目录必须归运行 nginx master 的用户所有，且组和其他用户不可写；在 Linux 上持久化还要求 master 与 worker 使用不同用户。目录违规、同 UID、第二个存活 master 或操作系统没有随机数，都会以可见的状态和日志让命名空间降级或禁用，而不是让 nginx 停止；参见[信任模型](#trust-model)和[原因表](DIRECTIVES.zh-CN.md#namespace-degraded-and-disabled-modes)。在缓存的整个生命周期内保持控制路径、状态路径及其所有祖先不可被攻击者写入，并在任何违规之后[重置状态](MIGRATION.zh-CN.md#resetting-and-recovering-namespace-state)：模块会拒绝当前不可信的路径，但无法检测历史回滚。
+- 世代模式：每个不同的清理选择器都可能新增规则，单个选择器最长 8096 字节。耗尽 `cache_purge_namespace` 会重置命名空间，使其所有条目失效，并返回 `507`。请限制 PURGE 和 REFRESH 的发送者，并对状态响应中持续增长的 `full` 计数设置告警。

@@ -45,6 +45,8 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 - **Status metrics** — per-cache queue, deletion and HIT/MISS statistics, optionally split by traffic class.
 - **Generation keys** — invalidate exact keys, prefixes or namespaces without
   synchronous deletion; late writes to old generations remain unreachable.
+  On Linux, the namespace state can optionally survive a graceful restart
+  when a real privilege boundary exists. See [generation-key operation](#generation-invalidation).
 - **REFRESH** — check cached proxy content against the origin without
   prewarming it. See [REFRESH](#conditional-refresh).
 
@@ -52,7 +54,7 @@ An NGINX module for removing entries from `FastCGI`, `proxy`, `SCGI` and `uWSGI`
 
 ## Compatibility
 
-Use a maintained NGINX release for production. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
+Use a maintained NGINX release for production. Building the module needs NGINX 1.11.2 or newer, or an older release built with OpenSSL: before 1.11.2, NGINX has no built-in SHA-1. POSIX/UNIX is the primary target; Windows is experimental. Threads are optional: without `--with-threads`, background walks run in small event-loop steps. Namespace persistence needs Linux open-file-description locks and a descriptor-relative filesystem backend; on other platforms a namespace still serves and invalidates in memory, but no snapshot is ever restored. On Windows the namespace is reported as active although the trust checks, the lock and the restore are not compiled in, and snapshots are still written at shutdown. See the [tested versions and platforms](t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -112,8 +114,57 @@ case sensitivity and selector rules.
 
 Generation keys prevent new requests from reaching invalidated entries,
 including stale files written by older in-flight requests. See
-[generation-key operation](docs/OPERATIONS.md#generation-invalidation) for
-namespace persistence and cleanup constraints.
+[generation-key operation](docs/OPERATIONS.md#generation-invalidation)
+for the full contract.
+
+A namespace's epoch and invalidation rules can survive a graceful restart.
+The master commits them to a state directory at shutdown and restores them
+at the next start, but only when the persisted state is provably trusted.
+The contract is:
+
+- **Restore only what is trusted, otherwise start cold, never resurrect.**
+  A start that finds no trusted snapshot begins with a fresh random epoch.
+  Existing cache files then stay unreachable until they are requested again,
+  so the origin sees misses until the cache is warm; invalidated entries
+  never come back.
+- **Clean shutdowns persist; a forced kill promises nothing.** In a
+  foreground master (`daemon off`) and in single-process mode, SIGTERM or
+  SIGQUIT starts a bounded, best-effort early snapshot (about five seconds
+  at most) while workers are still exiting; the final shutdown commits
+  again. With the default `daemon on`, only the final shutdown snapshot
+  runs. An interrupted or failed snapshot leaves a dirty marker and the
+  next start is cold. Recovery from an arbitrary SIGKILL is not promised.
+- **Persistence never stops nginx.** An unavailable or untrusted state
+  directory, a missing lock, a second live master or an unavailable OS
+  CSPRNG is logged and exposed in the status JSON. Most cases degrade the
+  namespace: invalidation keeps working in memory, no restorable state is
+  written, and the next start is cold. When no safe epoch can be
+  established, the namespace cache is disabled and every request passes
+  through to the origin until nginx is restarted. The one exception is not
+  a persistence problem: when the master signal mask cannot be restored
+  after signals were blocked for the watchdog, the process exits with
+  status 2 (see the [operations guide](docs/OPERATIONS.md#shutdown-early-and-final-snapshots)).
+- **Trust is decided by actual privileges, on Linux.** Persistence requires
+  the master and its workers to run as different users, a master-owned
+  state directory whose parent is not writable by others, and Linux
+  open-file-description locks. A master that shares its UID with its
+  workers (rootless nginx, `user root`, or any non-root master) never
+  restores or publishes a snapshot; there is no opt-in. It runs
+  non-persistent only while the lineage record can be revoked, i.e. while
+  the parent of the state directory is master-private; otherwise the cache
+  is disabled and requests pass through, with the reason `same-uid` in both
+  cases. The lock and the state directory give
+  no wider platform guarantee; network filesystems and shared state between
+  different module versions are not covered.
+- `nginx -t` and `nginx -T` do not touch this state.
+
+Operators must keep the state directory, its parent and the module control
+directory (`/var/lib/ngx-cache-purge`) non-attacker-writable for the whole
+lifetime of the cache, and reset the state after any violation. See the
+[directive reference](docs/DIRECTIVES.md#cache_purge_namespace) for the
+directory requirements and the degraded reasons, and
+[migration](docs/MIGRATION.md#enabling-namespace-persistence) for the setup
+and reset procedures.
 
 <a id="conditional-refresh"></a>
 
@@ -132,7 +183,7 @@ or extending its TTL. See [REFRESH semantics and limits](docs/REFRESH.md).
 
 ## Migration
 
-v4 defaults to JSON and returns `200 no_match` for a missing entry. `cache_purge_legacy_status` only warns and no longer changes responses. Update clients and perform a full restart when upgrading from a different shared-memory layout. Generation keys are opt-in and change cache filenames. See [migration details](docs/MIGRATION.md).
+v4 defaults to JSON and returns `200 no_match` for a missing entry. `cache_purge_legacy_status` only warns and no longer changes responses. Update clients and perform a full restart when upgrading from a different shared-memory layout. Generation keys are opt-in and change cache filenames. Namespace persistence is a further opt-in that needs Linux, separate master and worker users and a master-owned state directory. See [migration details](docs/MIGRATION.md).
 
 <a id="documentation"></a>
 
