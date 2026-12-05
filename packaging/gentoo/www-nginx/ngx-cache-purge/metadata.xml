@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>hasan.calisir@psauxit.com</email>
+		<name>Hasan CALISIR</name>
+	</maintainer>
+	<longdescription lang="en">
+		NGINX module for purging FastCGI, proxy, SCGI and uWSGI caches,
+		with support for wildcard keys and optional background processing.
+	</longdescription>
+	<use>
+		<flag name="fastcgi">Support purging the FastCGI cache (<pkg>www-servers/nginx</pkg> must have nginx_modules_http_fastcgi); provides fastcgi_cache_purge</flag>
+		<flag name="proxy">Support purging the proxy cache (<pkg>www-servers/nginx</pkg> must have nginx_modules_http_proxy); provides proxy_cache_purge</flag>
+		<flag name="scgi">Support purging the SCGI cache (<pkg>www-servers/nginx</pkg> must have nginx_modules_http_scgi); provides scgi_cache_purge</flag>
+		<flag name="uwsgi">Support purging the uWSGI cache (<pkg>www-servers/nginx</pkg> must have nginx_modules_http_uwsgi); provides uwsgi_cache_purge</flag>
+	</use>
+	<upstream>
+		<bugs-to>https://github.com/nginx-modules/ngx_cache_purge/issues</bugs-to>
+		<remote-id type="github">nginx-modules/ngx_cache_purge</remote-id>
+	</upstream>
+</pkgmetadata>
