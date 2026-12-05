@@ -3741,7 +3741,7 @@ subtest 'invalid persisted snapshots rotate the namespace epoch' => sub {
 # snapshots, it runs with an in-memory epoch instead.  Service continuity
 # comes first: caching and invalidation keep working, only durability is lost.
 subtest 'same-UID master and workers run non-persistent' => sub {
-    skip_unless_trusted();
+    plan skip_all => 'requires root' unless $> == 0;
 
     my %options = (workers => 1, strict => 1, throttle => '60s',
                    worker_user => 'root',
@@ -4050,7 +4050,7 @@ C
 };
 
 subtest 'entropy failing after the first draw disables the same-UID boot before any state write' => sub {
-    skip_unless_trusted();
+    plan skip_all => 'requires root' unless $> == 0;
     my $preload = "$base/entropy-transient.so";
     my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
     my $u = start_server('entropy-transient-uid', workers => 1, strict => 1,
@@ -6192,7 +6192,9 @@ sub process_parent {
     open my $fh, '<', "/proc/$pid/stat" or return undef;
     my $line = <$fh>;
     close $fh;
-    return undef unless defined $line && $line =~ /^\d+ \([^)]*\) \S (\d+) /;
+    return undef unless defined $line;
+    my $state = substr($line, rindex($line, ')') + 1);
+    return undef unless $state =~ /^ \S (\d+) /;
     return $1;
 }
 
@@ -6348,7 +6350,9 @@ subtest 'workers and cache helpers abandon every inherited state descriptor' => 
     ok(state_descriptor_count($s->{pid}, $state_dir) >= 2,
        'the master keeps the descriptors across a reload');
     assert_no_state_descriptors($s, \@reloaded, 'reloaded worker');
-    assert_no_state_descriptors($s, [cache_helpers($s->{pid})], 'reloaded cache helper');
+    my @reloaded_helpers = cache_helpers($s->{pid});
+    ok(scalar @reloaded_helpers >= 1, 'cache helpers are running after the reload');
+    assert_no_state_descriptors($s, \@reloaded_helpers, 'reloaded cache helper');
 
     stop_server($s);
 };
