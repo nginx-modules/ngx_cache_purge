@@ -78,12 +78,28 @@ sub await {
 # path would measure the wrong deployment, so such subtests are skipped by
 # name. The root-only subtests say so themselves; this covers the rest.
 sub trusted_deployment {
-    return $> == 0 && $^O eq 'linux';
+    # config() can only give the workers another user when the account exists;
+    # without it a root master runs same-UID and nothing is trusted.
+    return 0 unless $> == 0 && $^O eq 'linux';
+    return defined(getpwnam('nobody')) ? 1 : 0;
 }
 
 sub skip_unless_trusted {
     plan skip_all => 'requires the trusted deployment: a root master on Linux'
+        . ' with the nobody account for its workers'
         unless trusted_deployment();
+}
+
+# Waits for a bounded time for a process the test started to end. Returns
+# true once it is gone, false when the time passed and it is still there.
+sub await_exit {
+    my ($pid, $seconds) = @_;
+    my $deadline = time + $seconds;
+    while (time < $deadline) {
+        return 1 if waitpid($pid, WNOHANG) == $pid || !pid_running($pid);
+        sleep 0.05;
+    }
+    return 0;
 }
 
 sub config {
@@ -795,8 +811,12 @@ sub stop_server {
         }
         system("ps -L -o pid,tid,ppid,stat,wchan:32,comm -p $pid --ppid $pid");
         stop_origin($s);
+        # TERM may be blocked by the very regression under test: both waits
+        # are bounded, so a hung master fails the test instead of the suite.
         kill 'TERM', -$pid;
-        waitpid($pid, 0);
+        await_exit($pid, 10);
+        kill 'KILL', -$pid;
+        await_exit($pid, 5);
         die $error;
     }
     stop_origin($s);
@@ -863,7 +883,10 @@ END {
         next unless $s->{pid};
         kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
         kill 'TERM', -$s->{pid};
-        waitpid($s->{pid}, 0);
+        # A master that ignores TERM must not hang the exit of the suite.
+        await_exit($s->{pid}, 10);
+        kill 'KILL', -$s->{pid};
+        await_exit($s->{pid}, 5);
         stop_origin($s);
     }
 }
@@ -3357,6 +3380,7 @@ subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' =>
     my $state = generation_state_path($s);
     my $epoch = namespace_view($s, 'objects')->{epoch};
     my ($worker, $pid, $mark, $failed, $alive, $pending);
+    my $before_hooks = 0;
 
     warm($s);
     stop_server($s);
@@ -3389,17 +3413,24 @@ subtest 'failed early snapshot leaves the dirty marker and rotates the epoch' =>
     ok(kill('TERM', $pid), 'SIGTERM starts the failing early persist');
     $failed = eval {
         await(sub {
-            my $seen = substr(read_file("$s->{root}/error.log"), $mark)
-                =~ /ngx_cache_purge: cannot replace/;
-            # Sample the master at the moment the line appears: the final
-            # snapshot writes the same line once the master is on its way out.
-            $alive = pid_running($pid) if $seen;
-            $seen;
+            my $slice = substr(read_file("$s->{root}/error.log"), $mark);
+            my $line = index($slice, 'ngx_cache_purge: cannot replace');
+            return 0 if $line < 0;
+            # The final snapshot writes the same line from the exit hooks,
+            # but only after the master's "exit" notice: being alive at that
+            # moment proves nothing.  The watchdog's line has no such notice
+            # in front of it.
+            $before_hooks =
+                substr($slice, 0, $line) !~ /\[notice\] \Q$pid\E#\d+: exit$/m;
+            $alive = pid_running($pid);
+            1;
         }, 'the early snapshot failure was not attempted', 5);
         1;
     };
-    ok($failed, 'the watchdog observes the snapshot rename failure') or diag($@);
-    ok($alive, 'the master is still alive at that moment, so the watchdog reported it');
+    ok($failed && $before_hooks,
+       'the watchdog observes the snapshot rename failure before the exit hooks')
+        or diag($@);
+    ok($alive, 'the master is still alive at that moment');
     ok(-e $marker, 'a failed snapshot leaves the dirty marker in place');
 
     kill 'KILL', -$pid;
@@ -3710,7 +3741,7 @@ subtest 'invalid persisted snapshots rotate the namespace epoch' => sub {
 # snapshots, it runs with an in-memory epoch instead.  Service continuity
 # comes first: caching and invalidation keep working, only durability is lost.
 subtest 'same-UID master and workers run non-persistent' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
+    skip_unless_trusted();
 
     my %options = (workers => 1, strict => 1, throttle => '60s',
                    worker_user => 'root',
@@ -3759,7 +3790,7 @@ subtest 'same-UID master and workers run non-persistent' => sub {
 # degraded run: the degraded boot dirties the namespace, so the next trusted
 # start rotates instead of restoring, and invalidated entries stay dead.
 subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
+    skip_unless_trusted();
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $s = start_server('uid-snapshot', %trusted);
@@ -3808,7 +3839,7 @@ subtest 'a degraded run never resurrects a previous clean snapshot' => sub {
 # evidence: the trusted lineage record outside the directory decides, and
 # it stays poisoned.
 subtest 'a degraded run stays unrecoverable when the marker is deleted or replaced' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
+    skip_unless_trusted();
 
     for my $attack ([qw(delete)], [qw(replace)]) {
         my ($kind) = @$attack;
@@ -3850,7 +3881,7 @@ subtest 'a degraded run stays unrecoverable when the marker is deleted or replac
 # Operator recovery: deleting the state (or pointing the directive at a new
 # path) is the explicit reset boundary.  After it, warm restarts work again.
 subtest 'operator state reset re-enables warm restarts' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
+    skip_unless_trusted();
 
     my %trusted = (workers => 1, strict => 1, throttle => '60s');
     my $s = start_server('uid-reset', %trusted);
@@ -4019,7 +4050,7 @@ C
 };
 
 subtest 'entropy failing after the first draw disables the same-UID boot before any state write' => sub {
-    plan skip_all => 'requires root' unless $> == 0;
+    skip_unless_trusted();
     my $preload = "$base/entropy-transient.so";
     my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
     my $u = start_server('entropy-transient-uid', workers => 1, strict => 1,
@@ -4332,6 +4363,9 @@ subtest 'an untrusted lineage parent disables the run with a visible reason' => 
     stop_server($s);
     my $snapshot = generation_state_path($s);
     my $bytes = read_file($snapshot);
+    # Saved before the next boot: $u shares this root, so reading the record
+    # again afterwards would compare the file with itself.
+    my $lineage = read_file(lineage_path($s));
 
     # The lineage parent becomes writable: revocation is impossible, so
     # the run must be disabled (never degraded caching with an unrevoked
@@ -4358,7 +4392,7 @@ subtest 'an untrusted lineage parent disables the run with a visible reason' => 
     stop_server($u);
     is(read_file($snapshot), $bytes,
        'no shutdown commit rewrote the previous snapshot');
-    is(read_file(lineage_path($u)), read_file(lineage_path($s)),
+    is(read_file(lineage_path($u)), $lineage,
        'no shutdown commit rewrote the previous lineage record');
 
     # The operator repairs only the parent directory.
@@ -4540,9 +4574,10 @@ subtest 'a replaced snapshot body fails the lineage binding' => sub {
        'the no-entropy window runs disabled');
     stop_server($u);
 
-    # The directory writer forges the rule body: the purged key gets its
-    # generation lowered back to 1, and the snapshot CRC is recomputed so
-    # the file is internally consistent again.
+    # The directory writer forges the rule body: the purged key loses its rule
+    # under another name, and the snapshot CRC is recomputed so the file is a
+    # valid snapshot on its own. Only the lineage record can tell it from the
+    # committed one: restored, the purged object would be reachable again.
     my $snapshot = read_file($state);
     my $ns_len = unpack('N', substr($snapshot, 8, 4));
     my $count = unpack('N', substr($snapshot, 12, 4));
@@ -4553,7 +4588,7 @@ subtest 'a replaced snapshot body fails the lineage binding' => sub {
         my $gen = unpack('Q>', substr($snapshot, $off + 3, 8));
         my $key = substr($snapshot, $off + 11, $len);
         if ($key eq '/cache/warm' && $gen == 2) {
-            substr($snapshot, $off + 3, 8) = pack('Q>', 1);
+            substr($snapshot, $off + 11, $len) = '/cache/warn';
             $found = 1;
         }
         $off += 11 + $len;
@@ -4700,7 +4735,8 @@ int close(int fd)
             break;
         }
     }
-    if (inject) { errno = EIO; return -1; }
+    /* Linux releases the descriptor even when close() reports EIO. */
+    if (inject) { (void) real_close(fd); errno = EIO; return -1; }
     return real_close(fd);
 }
 static void record_fsync_fail(void)
@@ -4842,7 +4878,11 @@ static void maybe_replace(int dirfd, const char *path)
             } else {
                 r = read(sfd, buf + total, 64 * 1024 * 1024 - total);
             }
-            if (r < 0) { read_failed = 1; break; }
+            if (r < 0) {
+                read_failed = 1;
+                if (inject_fail) { record_reject("source-read"); }
+                break;
+            }
             if (r == 0) { break; }
             total += r;
         }
@@ -4914,6 +4954,10 @@ static void maybe_replace(int dirfd, const char *path)
             }
             if (w <= 0) { break; }
             off += w;
+        }
+        /* A directed write failure is evidence of the injection, never a hit. */
+        if (off < total && ((wfail && *wfail) || limit >= 0)) {
+            record_reject("write");
         }
     }
     /*
@@ -6103,10 +6147,29 @@ subtest 'the absolute-path swap injection stays inert on the anchored boot' => s
     stop_server($t);
 };
 
+# Success lines of a replacement statistic are bare numbers; a reject line
+# names the gate that refused the injection. replace_rejects() returns the
+# gates it saw, joined, or undef when nothing was recorded at all.
+sub replace_hits {
+    my ($stats) = @_;
+    return 0 unless -e $stats;
+    return scalar grep { /^\d+$/ } split /\n/, read_file($stats);
+}
+
+sub replace_rejects {
+    my ($stats) = @_;
+    return undef unless -e $stats;
+    my %seen = map { /^reject (\S+) \d+$/ ? ($1 => 1) : () } split /\n/, read_file($stats);
+    return %seen ? join(',', sort keys %seen) : '';
+}
+
 # -- PR80 M3: OFD locks and close-only descriptor abandonment -------------
 
-# Pids of the cache manager and cache loader helpers of any live nginx.
+# Pids of the cache manager and cache loader helpers of one nginx master.
+# The parent pid selects them: a helper of another nginx on the same machine
+# must not stand in for a helper of the fixture.
 sub cache_helpers {
+    my ($master) = @_;
     my @pids;
     opendir my $proc, '/proc' or die $!;
     for my $pid (grep /^\d+$/, readdir $proc) {
@@ -6116,10 +6179,21 @@ sub cache_helpers {
         close $fh;
         next unless defined $cmd;
         $cmd =~ s/\0/ /g;
-        push @pids, $pid if $cmd =~ /nginx: cache (?:manager|loader) process/;
+        next unless $cmd =~ /nginx: cache (?:manager|loader) process/;
+        push @pids, $pid if (process_parent($pid) // 0) == $master;
     }
     closedir $proc;
     return sort { $a <=> $b } @pids;
+}
+
+# The parent pid of a process, or undef when it is already gone.
+sub process_parent {
+    my ($pid) = @_;
+    open my $fh, '<', "/proc/$pid/stat" or return undef;
+    my $line = <$fh>;
+    close $fh;
+    return undef unless defined $line && $line =~ /^\d+ \([^)]*\) \S (\d+) /;
+    return $1;
 }
 
 # How many of a process's descriptors resolve into the namespace state path.
@@ -6258,7 +6332,7 @@ subtest 'workers and cache helpers abandon every inherited state descriptor' => 
     warm($s);
     my @workers = live_workers($s);
     is(scalar @workers, 2, 'two workers are running');
-    my @helpers = cache_helpers();
+    my @helpers = cache_helpers($s->{pid});
     ok(scalar @helpers >= 1, 'cache manager and loader helpers are running');
 
     my $state_dir = abs_path("$s->{root}/purge-state");
@@ -6274,7 +6348,7 @@ subtest 'workers and cache helpers abandon every inherited state descriptor' => 
     ok(state_descriptor_count($s->{pid}, $state_dir) >= 2,
        'the master keeps the descriptors across a reload');
     assert_no_state_descriptors($s, \@reloaded, 'reloaded worker');
-    assert_no_state_descriptors($s, [cache_helpers()], 'reloaded cache helper');
+    assert_no_state_descriptors($s, [cache_helpers($s->{pid})], 'reloaded cache helper');
 
     stop_server($s);
 };
@@ -6456,7 +6530,7 @@ subtest 'a failed running-marker sync closes its descriptor and leaks nothing' =
     my $state_dir = abs_path("$f->{root}/purge-state");
     my $master = $f->{pid};
     my $leaked = 0;
-    for my $probe ($master, live_workers($f), cache_helpers()) {
+    for my $probe ($master, live_workers($f), cache_helpers($master)) {
         opendir my $fds, "/proc/$probe/fd" or next;
         for my $fd (grep /^\d+$/, readdir $fds) {
             my $target = readlink "/proc/$probe/fd/$fd";
@@ -6480,7 +6554,10 @@ subtest 'a SIGKILLed master releases the state lock for a successor (daemon on)'
     my $epoch = namespace_view($s, 'objects')->{epoch};
     my $pid = $s->{pid};
     kill 'KILL', -$pid;
-    waitpid($pid, 0);
+    # The daemon master is not a child of the test: waitpid() returns at
+    # once, and a successor started too early measures the lock of a master
+    # that is still being torn down.
+    await(sub { !pid_running($pid) }, 'the killed master did not exit', 10);
     delete $s->{pid};
     $s->{stopped} = [];
     stop_origin($s);
@@ -6665,7 +6742,8 @@ subtest 'a short or failed swap write never records a success hit' => sub {
                                  OPEN_REPLACE_STATS => $stats,
                                  OPEN_REPLACE_WRITE_FAIL => 1,
                              });
-        ok(!-e $stats, 'a failed write records no success hit');
+        is(replace_rejects($stats), 'write', 'the failed write is recorded as a rejected injection');
+        is(replace_hits($stats), 0, 'a failed write records no success hit');
         is(read_file(generation_state_path($t)), $body,
            'the failed write left the snapshot bytes untouched');
         is(namespace_view($t, 'objects')->{epoch}, $epoch,
@@ -6718,7 +6796,8 @@ subtest 'a short or failed swap write never records a success hit' => sub {
                                  OPEN_REPLACE_STATS => $stats,
                                  OPEN_REPLACE_WRITE_LIMIT => 64,
                              });
-        ok(!-e $stats, 'a short write records no success hit');
+        is(replace_rejects($stats), 'write', 'the short write is recorded as a rejected injection');
+        is(replace_hits($stats), 0, 'a short write records no success hit');
         my $mixed = read_file(generation_state_path($t));
         is(substr($mixed, 56, 4), substr($forged, 56, 4),
            'the forged CRC prefix landed on disk');
@@ -6763,8 +6842,9 @@ subtest 'a short or failed swap write never records a success hit' => sub {
                                  OPEN_REPLACE_STATS => $stats,
                                  OPEN_REPLACE_SRC_READ_FAIL => 1,
                              });
-        ok(!-e $stats, 'a source read error records no success hit');
-        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        is(replace_rejects($stats), 'source-read', 'the failed source read is recorded as a rejected injection');
+        is(replace_hits($stats), 0, 'a source read error records no success hit');
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers($t->{pid}));
         is(path_fd_holders(\@pids, $srcfile), 0,
            'the failed source read closed its descriptor everywhere');
         is(read_file(generation_state_path($t)), $body,
@@ -6850,7 +6930,7 @@ subtest 'a mismatched-size replacement source leaves the target untouched' => su
            'the short source was rejected at the same-size gate');
         is(read_file(generation_state_path($t)), $body,
            'the short source left the snapshot byte-identical');
-        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers($t->{pid}));
         is(path_fd_holders(\@pids, $srcfile), 0,
            'the rejected short source closed its descriptor everywhere');
         is(namespace_view($t, 'objects')->{epoch}, $epoch,
@@ -6886,7 +6966,7 @@ subtest 'a mismatched-size replacement source leaves the target untouched' => su
            'the empty source was rejected at the same-size gate');
         is(read_file(generation_state_path($t)), $body,
            'the empty source left the snapshot byte-identical');
-        my @pids = ($t->{pid}, live_workers($t), cache_helpers());
+        my @pids = ($t->{pid}, live_workers($t), cache_helpers($t->{pid}));
         is(path_fd_holders(\@pids, $srcfile), 0,
            'the rejected empty source closed its descriptor everywhere');
         is(namespace_view($t, 'objects')->{epoch}, $epoch,
@@ -7025,9 +7105,9 @@ ssize_t write(int fd, const void *buf, size_t count)
                 return 0;
             }
             if (strcmp(which(), "write-short-zero") == 0) {
-                /* One byte of progress, then a stuck zero-progress write. */
+                /* One byte of real progress, then a stuck zero-progress write. */
                 note("write-short-zero");
-                if (short_zero_progress++ == 0) { return 1; }
+                if (short_zero_progress++ == 0) { return real_write(fd, buf, 1); }
                 return 0;
             }
             if (strcmp(which(), "write") == 0) {
@@ -7123,7 +7203,8 @@ int close(int fd)
     if (fd == tmp_fd) { tmp_fd = -1; }
     if (fd == dir_fd) { dir_fd = -1; }
     if (fd == snap_fd) { snap_fd = -1; }
-    if (fail) { return -1; }
+    /* Linux releases the descriptor even when close() reports EIO. */
+    if (fail) { (void) real_close(fd); errno = EIO; return -1; }
     return real_close(fd);
 }
 int renameat(int oldfd, const char *oldp, int newfd, const char *newp)
@@ -7444,9 +7525,15 @@ subtest 'snapshot load fstat and read faults refuse the restore' => sub {
        'the fixture confirms a warm committed entry');
     stop_server($s);
 
+    # The epoch of the committed state a fault boot is given, and the log
+    # of that boot alone: each case must refuse what it was handed, not
+    # repeat a rotation or a refusal of the case before.
+    my $input = $epoch;
     for my $mode (['snap-read', 'read'], ['snap-fstat', 'fstat']) {
         my ($which, $label) = @$mode;
         my $arm = "$base/$name-$which.arm";
+        my $log = "$base/$name/error.log";
+        my $logmark = -f $log ? length read_file($log) : 0;
         unlink $stats, $arm;
         write_file($arm, '');
 
@@ -7458,20 +7545,19 @@ subtest 'snapshot load fstat and read faults refuse the restore' => sub {
         my @hits = split /\n/, read_file($stats);
         ok((grep { $_ eq $which } @hits) >= 1,
            "$label fault: the injection hit the snapshot load");
-        isnt(namespace_view($failing, 'objects')->{epoch}, $epoch,
+        isnt(namespace_view($failing, 'objects')->{epoch}, $input,
              "$label fault: the epoch rotates instead of restoring");
-        like(read_file("$failing->{root}/error.log"),
+        like(substr(read_file($log), $logmark),
              qr/\[warn\].*refusing to restore the persisted state/,
              "$label fault: the refusal is loud");
         is(request($failing, '/cache/warm')->{headers}{'x-cache'}, 'MISS',
            "$label fault: the stale committed entry cannot be served");
         is(request($failing, '/cache/warm')->{status}, 200,
            "$label fault: the namespace keeps serving");
+        # The rotated boot commits its own epoch with a CLEAN state on stop.
+        $input = namespace_view($failing, 'objects')->{epoch};
         stop_server($failing);
         unlink $arm;
-        # The rotated boot committed a fresh CLEAN state on stop, so the
-        # next case starts from a consistent committed snapshot whose
-        # epoch differs from the original one.
     }
 
     # Recommit the warm entry: the fault boots rotated the epoch and
@@ -8073,7 +8159,12 @@ subtest 'an unrecoverable signal mask fails a normal master startup explicitly' 
               'the fatally-masked master did not exit promptly', 15);
         1;
     };
-    ok($exited, 'the master exits promptly') or diag($@);
+    ok($exited, 'the master exits promptly') or do {
+        kill 'KILL', -$s->{pid};
+        await_exit($s->{pid}, 5);
+        delete $s->{pid};
+        die $@;
+    };
     is($rc >> 8, 2, 'the explicit fatal exit status is 2');
     like(read_file("$s->{root}/error.log"),
          qr/can no longer receive termination or reload signals and exits now/,
@@ -8165,8 +8256,9 @@ sub expect_interrupted_mutation {
     # snapshot itself is lock-free, so it keeps working even though the
     # wedged admission mutex blocks new purges; only the connection
     # routing needs a retry while the respawned worker starts.
-    await(sub { (live_workers($s))[0] },
-          'the master did not respawn a worker', 10);
+    await(sub {
+              grep { my $w = $_; !grep { $_ == $w } @workers } live_workers($s)
+          }, 'the master did not respawn a worker', 10);
     my $loud;
     for my $try (1 .. 10) {
         $loud = eval { namespace_view($s, 'objects') };
