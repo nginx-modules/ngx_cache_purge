@@ -19,6 +19,7 @@ support commitment from a distribution.
 | Arch Linux | [`nginx-mod-cache_purge`](https://archlinux.org/packages/extra/x86_64/nginx-mod-cache_purge/) | Extra repository; [PKGBUILD](https://gitlab.archlinux.org/archlinux/packaging/packages/nginx-mod-cache_purge/-/blob/main/PKGBUILD) |
 | Arch Linux AUR | [`nginx-mainline-mod-cache_purge`](https://aur.archlinux.org/packages/nginx-mainline-mod-cache_purge) | Community-maintained recipe for `nginx-mainline`; [PKGBUILD](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=nginx-mainline-mod-cache_purge) |
 | Alpine Linux | [`nginx-mod-http-cache-purge`](https://pkgs.alpinelinux.org/package/edge/main/x86/nginx-mod-http-cache-purge) | [APKBUILD](https://gitlab.alpinelinux.org/alpine/aports/-/blob/master/main/nginx/APKBUILD); select the branch and architecture you use |
+| Gentoo | [`www-nginx/ngx-cache-purge`](../packaging/gentoo/README.md) | Ebuilds maintained in this repository; not part of the official Gentoo repository |
 | FreeBSD / NGINX | [`www/nginx-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge/Makefile); supplies sources for the NGINX ports |
 | FreeBSD / Angie | [`www/angie-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge/Makefile); dynamic Angie module |
 
