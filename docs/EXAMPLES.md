@@ -4,13 +4,16 @@
 
 # Configuration examples
 
-The first five blocks and the three traffic-class blocks are alternative complete `nginx.conf` examples. The Vary block adds handling to an existing `http` section. The last example demonstrates the opt-in v4 generation-key and REFRESH flow. NGINX listens locally on port 8080; `catalog_backend` names the application at `127.0.0.1:8081`. `shop.example.com` is its HTTP Host. Replace the addresses and writable cache directory for your deployment.
+The standalone examples are complete configurations where stated; snippets must be merged into the indicated `http`, `server` or `location` context. Most proxy examples use local port 8080 and `catalog_backend` at `127.0.0.1:8081`. The FastCGI example uses a local PHP-FPM socket and a loopback-only purge endpoint. Replace addresses, hostnames, sockets, cookie names and writable cache directories for your deployment.
+
+For cache storage, key identity, freshness and stale-response policy, see the [NGINX cache configuration guide](CACHE_CONFIGURATION.md).
 
 ## In this guide
 
 - [Choosing a cache operation](#choosing-a-mode)
 - [Basic: inline PURGE method](#basic--inline-purge-method)
 - [Basic: separate PURGE location](#basic--separate-purge-location)
+- [PURGE across cache protocols](#purge-across-cache-protocols)
 - [Partial-key PURGE](#partial-key-purge)
 - [Background cleanup queue](#background-queue-enabled)
 - [Purge all entries](#purge-all-entries)
@@ -96,6 +99,136 @@ http {
     }
 }
 ```
+
+<a id="purge-across-cache-protocols"></a>
+
+## PURGE across cache protocols
+
+Use the PURGE directive that matches the native NGINX cache backend:
+
+| Upstream protocol | Cache zone | Module directive |
+|---|---|---|
+| HTTP proxy | proxy_cache_path / proxy_cache | proxy_cache_purge |
+| FastCGI | fastcgi_cache_path / fastcgi_cache | fastcgi_cache_purge |
+| SCGI | scgi_cache_path / scgi_cache | scgi_cache_purge |
+| uWSGI | uwsgi_cache_path / uwsgi_cache | uwsgi_cache_purge |
+
+The following is a complete FastCGI example using a separate PURGE location.
+It caches GET responses only from the application's perspective: HEAD and
+other methods bypass cache reads and are never stored. The method map makes a
+PURGE request resolve to the same method component as the cached GET key.
+The serving key uses normalized $uri; the purge location captures the same
+normalized path in $1.
+
+Merge the block into an existing http context or use it as a complete HTTP
+configuration. Replace the PHP root, FPM socket, host and cache path.
+The fastcgi_params include must not already define SCRIPT_FILENAME; use the
+distribution's matching include file if its layout differs.
+
+```nginx
+http {
+    # Disk root and shared-memory zone for this FastCGI backend.
+    fastcgi_cache_path /var/cache/nginx/fastcgi
+        levels=1:2
+        keys_zone=php_pages:50m
+        inactive=30m
+        max_size=5g;
+
+    # A PURGE request must map to the GET cache-key method.
+    map $request_method $cache_key_method {
+        default $request_method;
+        PURGE   GET;
+    }
+    # Only GET may read an entry or store a response; HEAD and other methods bypass.
+    map $request_method $skip_php_method {
+        default 1;
+        GET     0;
+    }
+    # Do not share authenticated responses.
+    map $http_authorization $skip_php_auth {
+        default 1;
+        ""      0;
+    }
+    # Replace these sample cookie names with the application's real session cookies.
+    map $http_cookie $skip_php_session {
+        default 0;
+        "~*(^|;[[:space:]]*)(PHPSESSID|sessionid)=" 1;
+    }
+
+    server {
+        listen 127.0.0.1:8082;
+        server_name php.example.test;
+        root /srv/www/app/public;
+
+        # Put this regex before the PHP regex location so /purge/*.php is caught here.
+        location ~ ^/purge(/.*)$ {
+            # Restrict this privileged endpoint to the administration host/network.
+            allow 127.0.0.1;
+            deny all;
+            # Same key as the serving location: scheme + GET + host + normalized URI + args.
+            fastcgi_cache_purge php_pages
+                "$scheme$cache_key_method$host$1$is_args$args";
+        }
+
+        location ~ \.php$ {
+            # Direct-script example; framework front controllers need their own routing.
+            try_files $uri =404;
+            # This include must not define SCRIPT_FILENAME a second time.
+            include fastcgi_params;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass unix:/run/php/php-fpm.sock;
+
+            fastcgi_cache php_pages;
+            # Keep GET/HEAD explicit; the maps below prevent HEAD reads and writes.
+            fastcgi_cache_methods GET HEAD;
+            # $uri here matches the normalized $1 captured by the purge location.
+            fastcgi_cache_key "$scheme$cache_key_method$host$uri$is_args$args";
+            fastcgi_cache_valid 200 10m;
+            fastcgi_cache_lock on;
+            # bypass controls lookup; no_cache separately controls storage.
+            fastcgi_cache_bypass $skip_php_method $skip_php_auth $skip_php_session;
+            fastcgi_no_cache     $skip_php_method $skip_php_auth $skip_php_session;
+            add_header X-Cache-Status $upstream_cache_status always;
+        }
+    }
+}
+```
+
+The separate zone/key form is a dedicated PURGE endpoint. The module rejects
+other methods with 405 Method Not Allowed and an Allow: PURGE header; no
+manual if or duplicate add_header is needed. NGINX allow / deny still
+restricts which clients can reach the endpoint.
+
+```bash
+# Prime the public GET representation.
+curl -i 'http://127.0.0.1:8082/products/42.php?lang=en'
+
+# Purge the same normalized path and query string through the separate endpoint.
+curl -i -X PURGE \
+  'http://127.0.0.1:8082/purge/products/42.php?lang=en'
+
+# A non-PURGE method is rejected by the module's separate-location method gate.
+curl -i 'http://127.0.0.1:8082/purge/products/42.php?lang=en'
+# Expected: 405 Method Not Allowed; Allow: PURGE
+```
+
+If the application caches HEAD as a separate representation, add the method
+to its key and provide a separate protected purge route that explicitly
+selects the HEAD key. Do not assume purging GET also removes a method-specific
+HEAD entry.
+
+The exact serving and purge expressions must remain equivalent after rewrite
+or internal-redirect processing. If the application canonicalizes paths,
+reproduce that canonicalization in the purge route. The example uses $uri
+and $1 because both represent the normalized path in these locations; do not
+replace one side with $request_uri without changing the other side to match.
+
+The same zone/key pattern applies to SCGI and uWSGI with their corresponding
+scgi_cache_purge and uwsgi_cache_purge directives. Their method lists and
+cache-key expressions must follow the same GET/HEAD policy. The project's
+runtime suite covers native cache fills, exact/prefix PURGE and generation
+keys for all three gateway protocols; it does not duplicate the full
+proxy Vary/reload/failure matrix for them.
 
 <a id="partial-key-purge"></a>
 

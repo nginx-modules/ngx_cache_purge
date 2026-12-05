@@ -139,6 +139,7 @@ v4 defaults to JSON and returns `200 no_match` for a missing entry. `cache_purge
 ## Documentation
 
 - [Directive reference](docs/DIRECTIVES.md)
+- [NGINX cache configuration](docs/CACHE_CONFIGURATION.md)
 - [More configuration examples](docs/EXAMPLES.md)
 - [Operations and troubleshooting](docs/OPERATIONS.md)
 - [HTTP results and REFRESH limits](docs/REFRESH.md)

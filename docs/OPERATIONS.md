@@ -2,6 +2,8 @@
 
 Configuration reference: [directives](DIRECTIVES.md).
 
+For native cache storage, key design, freshness and stale-response policy, see the [NGINX cache configuration guide](CACHE_CONFIGURATION.md).
+
 <a id="generation-invalidation"></a>
 
 ## Generation-key invalidation
@@ -78,6 +80,37 @@ rate_per_worker ~= 1000 * B / (D + T) tasks/s
 Ignoring `D` gives the scheduling-only ceiling `1000 * B / T`: at defaults, 1000 tasks/s per worker. It is not a file-deletion rate or a measured result. If ten tasks take 200 ms in total, the same 10 ms pause gives about 47.6 tasks/s. Workers share storage, so multiplying by worker count is not a throughput guarantee. An idle worker may take up to `10 * T` before checking for new work, plus event-loop delay.
 
 Decrease batch size or increase the pause to reduce work between rest periods. For lower worker latency during disk operations, use the optional pool. Neither setting bounds one syscall or splits a threaded task into batches.
+
+<a id="cache-rollout-checks"></a>
+
+## Cache rollout checks
+
+Add this diagnostic header only to cache-enabled locations where operators
+need it. It reports NGINX's upstream cache decision; it is not an authorization
+signal or proof that PURGE completed:
+
+```nginx
+# Inside the cache-enabled location; remove or restrict it if clients should not see it.
+add_header X-Cache-Status $upstream_cache_status always;
+```
+
+Before enabling shared caching for live traffic, verify the observed behavior:
+
+1. Request the same public object twice and confirm the expected MISS then HIT.
+   Repeat with another host, query string and representation header to confirm
+   that distinct representations do not collide.
+2. Send authenticated and session-bearing requests. Confirm they bypass cache
+   reads and their responses are not stored for later anonymous requests.
+3. Exercise PURGE from an allowed and a denied client. Confirm that the
+   intended key is removed and unrelated keys remain available. For queued
+   wildcard or full-cache operations, distinguish 202 accepted from completion;
+   use the status endpoint for aggregate progress.
+4. Send a non-PURGE method to a dedicated zone/key purge location. Confirm
+   405 Method Not Allowed and Allow: PURGE.
+5. Test origin timeout and error behavior with stale serving enabled. Confirm
+   that the selected stale policy matches the application's consistency needs.
+6. Monitor $upstream_cache_status, origin request rate and latency, cache
+   filesystem usage, and the protected queue status endpoint.
 
 <a id="monitoring-and-debugging"></a>
 
