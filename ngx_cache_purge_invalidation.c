@@ -5166,7 +5166,7 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
     ns->name = *name;
     ns->pool = cf->pool;
     ns->registry = NULL;
-    ns->persistence = NGX_CACHE_PURGE_REGISTRY_ACTIVE;
+    ns->persistence = NGX_CACHE_PURGE_PERSISTENCE_ACTIVE;
     ns->degraded_reason = NGX_CACHE_PURGE_DEGRADED_NONE;
     ns->state_path = ngx_pcalloc(cf->pool, sizeof(ngx_path_t));
     if (ns->state_path == NULL) {
