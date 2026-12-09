@@ -93,6 +93,7 @@
         <label class="mode"><input type="radio" name="mode" value="prefix"><span class="m-name">Prefix with <code>*</code></span><span class="m-desc">Queue a cleanup for every key that starts with <code>/img/</code>.</span></label>
         <label class="mode"><input type="radio" name="mode" value="all"><span class="m-name">Whole zone</span><span class="m-desc"><code>purge_all</code> queues a cleanup of every entry in the zone.</span></label>
         <label class="mode"><input type="radio" name="mode" value="generation"><span class="m-name">Generation key</span><span class="m-desc">Make old entries unreachable at once; delete the files afterwards.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="namespace"><span class="m-name">Whole namespace</span><span class="m-desc"><code>purge_all</code> with generation keys: everything is unreachable at once.</span></label>
       </fieldset>
       <div class="demo-actions">
         <button type="button" id="go" class="btn primary">Send PURGE</button>
@@ -163,6 +164,7 @@
           <tr><th scope="row" data-label="Your goal">Delete known stale entries and wait for the deletion attempt</th><td data-label="Configuration">PURGE with the background queue off</td><td data-label="Response"><code>200 purged</code> or <code>200 no_match</code>; errors use 4xx/5xx</td><td><button type="button" class="try" data-demo="exact">Try it</button></td></tr>
           <tr><th scope="row" data-label="Your goal">Schedule a large prefix or full-cache cleanup</th><td data-label="Configuration">PURGE with <code>cache_purge_background_queue on</code></td><td data-label="Response"><code>202 accepted</code>; files may still exist and be served while cleanup is pending</td><td><button type="button" class="try" data-demo="prefix">Try it</button></td></tr>
           <tr><th scope="row" data-label="Your goal">Stop new requests from hitting old content, including late writes</th><td data-label="Configuration"><code>cache_purge_namespace</code> + <code>cache_purge_key</code> + PURGE</td><td data-label="Response"><code>200 invalidated</code>; new requests use a new key generation; disk cleanup follows</td><td><button type="button" class="try" data-demo="generation">Try it</button></td></tr>
+          <tr><th scope="row" data-label="Your goal">Invalidate everything in a namespace at once</th><td data-label="Configuration"><code>proxy_cache_purge PURGE purge_all from …</code> on a location with <code>cache_purge_key</code></td><td data-label="Response"><code>200 invalidated</code>; every key misses at once; cleanup of this location's cache path follows</td><td><button type="button" class="try" data-demo="namespace">Try it</button></td></tr>
           <tr><th scope="row" data-label="Your goal">Check whether cached proxy content changed at the origin</th><td data-label="Configuration">Generation keys + <code>proxy_cache_refresh</code> + an internal profile</td><td data-label="Response"><code>200</code> with per-entry results and continuation; it does not prewarm the cache</td><td></td></tr>
         </tbody>
       </table>

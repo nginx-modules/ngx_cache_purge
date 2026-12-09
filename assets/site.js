@@ -36,6 +36,10 @@
     generation: {
       needs: 'cache_purge_namespace + cache_purge_key; proxy_cache_key $cache_purge_key;',
       cmd: "curl -i -X PURGE '" + HOST + "/img/*'"
+    },
+    namespace: {
+      needs: 'cache_purge_namespace + cache_purge_key; proxy_cache_purge PURGE purge_all from 127.0.0.1;',
+      cmd: 'curl -i -X PURGE ' + HOST + '/content/anything'
     }
   };
 
@@ -516,6 +520,51 @@
     });
   }
 
+  /* Namespace-wide invalidation (purge_all on a location bound to a namespace): the baseline moves
+   * and every key without its own rule is unreachable at once. Only the cleanup, which covers the
+   * cache path of this location, comes later. The blast is therefore two separate events. */
+  function runNamespace(my) {
+    var all = [];
+    for (var i = 0; i < N; i++) all.push(i);
+    return tType('$ ' + MODES.namespace.cmd, my).then(function () {
+      aim(all);
+      return tween(150, function (p) { laser.len = easeOut(p); }, my);
+    }).then(function () {
+      alive(my);
+      all.forEach(function (i) {
+        if (cubes[i].st === 'live' || cubes[i].st === 'pending') { cubes[i].st = 'stale'; cubes[i].hot = 1; }
+      });
+      setGauges();
+      return wait(140, my);
+    }).then(function () {
+      alive(my);
+      laser.on = false;
+      var n = count(all, function (c) { return c.st === 'stale'; });
+      respond(200, 'OK', 'invalidated', 't-ok', [['# body: code "invalidated", complete true, cleanup_pending true', 't-dim']]);
+      say('200 invalidated. Every key in the namespace misses at once, although ' + n + ' files are still on disk. Cleanup is deferred and only covers this location\'s cache path.');
+      return wait(900, my).then(function () {
+        /* Cleanup collapses the stack one diagonal at a time. */
+        var d = 0, steps = ROWS + COLS - 1;
+        function next() {
+          if (d >= steps) return Promise.resolve();
+          var cur = d++;
+          all.forEach(function (i) {
+            if (Math.floor(i / COLS) + (i % COLS) === cur && cubes[i].st === 'stale') removeCube(i, my);
+          });
+          return wait(75, my).then(next);
+        }
+        return next();
+      }).then(function () {
+        return wait(150, my);
+      }).then(function () {
+        alive(my);
+        tLine('');
+        tLine('# later: deferred cleanup has finished', 't-dim');
+        say('Deferred cleanup removed ' + n + ' files. The invalidation was already effective before it ran.');
+      });
+    });
+  }
+
   function currentMode() {
     var m = 'exact';
     radios.forEach(function (r) { if (r.checked) m = r.value; });
@@ -543,6 +592,7 @@
     var p = mode === 'exact' ? runExact(my)
       : mode === 'prefix' ? runQueued([0], '/img/*', my)
       : mode === 'all' ? runQueued([0, 1, 2, 3], 'the zone', my)
+      : mode === 'namespace' ? runNamespace(my)
       : runGeneration(my);
     p.then(function () { if (my === epoch) setBusy(false); }, function (e) {
       if (e !== CANCELLED) { if (window.console) console.error(e); if (my === epoch) setBusy(false); }
