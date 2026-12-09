@@ -1,0 +1,1006 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#website",
+      "url": "https://nginx-modules.github.io/ngx_cache_purge/",
+      "name": "ngx_cache_purge",
+      "description": "NGINX module that purges FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4. Release history since 2010.",
+      "inLanguage": "en",
+      "publisher": {
+        "@id": "https://github.com/nginx-modules#organization"
+      }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#webpage",
+      "url": "https://nginx-modules.github.io/ngx_cache_purge/",
+      "name": "ngx_cache_purge: precise cache invalidation for NGINX",
+      "description": "NGINX module that purges FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4. Release history since 2010.",
+      "inLanguage": "en",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#website"
+      },
+      "about": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "mainEntity": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "primaryImageOfPage": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#og-image"
+      },
+      "dateModified": "2026-12-08T06:03:31+02:00"
+    },
+    {
+      "@type": "ImageObject",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#og-image",
+      "url": "https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg",
+      "contentUrl": "https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg",
+      "width": 1200,
+      "height": 630,
+      "caption": "ngx_cache_purge, precise cache invalidation for NGINX. A green laser beam labelled PURGE shatters one block in a rack of cached entries.",
+      "encodingFormat": "image/jpeg"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software",
+      "name": "ngx_cache_purge",
+      "url": "https://nginx-modules.github.io/ngx_cache_purge/",
+      "description": "An NGINX module that removes entries from FastCGI, proxy, SCGI and uWSGI caches: exact keys, prefixes, whole zones, a background cleanup queue and, in 4.x, generation keys and conditional REFRESH.",
+      "codeRepository": "https://github.com/nginx-modules/ngx_cache_purge",
+      "sameAs": [
+        "https://github.com/nginx-modules/ngx_cache_purge"
+      ],
+      "programmingLanguage": "C",
+      "runtimePlatform": "NGINX",
+      "license": "https://opensource.org/licenses/BSD-2-Clause",
+      "version": "4.0.2",
+      "keywords": "NGINX, cache purge, cache invalidation, FastCGI cache, proxy cache, SCGI, uWSGI, REFRESH, generation keys",
+      "image": "https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg",
+      "about": {
+        "@id": "https://nginx.org/#nginx"
+      },
+      "mainEntityOfPage": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#webpage"
+      },
+      "isBasedOn": {
+        "@id": "https://github.com/FRiCKLE/ngx_cache_purge"
+      },
+      "maintainer": {
+        "@id": "https://github.com/nginx-modules#organization"
+      },
+      "copyrightHolder": [
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#frickle"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#denys-denysov"
+        }
+      ]
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/FRiCKLE/ngx_cache_purge",
+      "name": "FRiCKLE/ngx_cache_purge",
+      "url": "https://github.com/FRiCKLE/ngx_cache_purge",
+      "codeRepository": "https://github.com/FRiCKLE/ngx_cache_purge",
+      "description": "The original module, written by Piotr Sikora at FRiCKLE: release 1.0 in 2010 to 2.3 in 2014. ngx_cache_purge continues it.",
+      "programmingLanguage": "C",
+      "datePublished": "2010-01-10",
+      "author": [
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#frickle"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora"
+        }
+      ],
+      "funder": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#yo-se"
+      }
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://github.com/nginx-modules#organization",
+      "name": "nginx-modules",
+      "url": "https://github.com/nginx-modules"
+    },
+    {
+      "@type": "Thing",
+      "@id": "https://nginx.org/#nginx",
+      "name": "NGINX",
+      "url": "https://nginx.org/",
+      "sameAs": [
+        "https://en.wikipedia.org/wiki/Nginx"
+      ]
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#frickle",
+      "name": "FRiCKLE"
+    },
+    {
+      "@type": "Person",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora",
+      "name": "Piotr Sikora"
+    },
+    {
+      "@type": "Person",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#denys-denysov",
+      "name": "Denys Denysov"
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#yo-se",
+      "name": "yo.se"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.0",
+      "name": "ngx_cache_purge 1.0",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.0",
+      "version": "1.0",
+      "datePublished": "2010-01-10",
+      "description": "Initial module release.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.1",
+      "name": "ngx_cache_purge 1.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.1",
+      "version": "1.1",
+      "datePublished": "2010-06-08",
+      "description": "Purge from uWSGI caches. Compatibility with nginx 0.8.40+.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.2",
+      "name": "ngx_cache_purge 1.2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.2",
+      "version": "1.2",
+      "datePublished": "2010-08-11",
+      "description": "Purge from SCGI caches, and fixes for builds with some upstream modules disabled.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.4",
+      "name": "ngx_cache_purge 1.4",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.4",
+      "version": "1.4",
+      "datePublished": "2011-10-05",
+      "description": "AIO support.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.5",
+      "name": "ngx_cache_purge 1.5",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.5",
+      "version": "1.5",
+      "datePublished": "2011-12-20",
+      "description": "Fixes the on-disk cache size accounting. Purged content had been subtracted twice, so the recorded size drifted far below the real one and the cache could outgrow max_size.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.0",
+      "name": "ngx_cache_purge 2.0",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.0",
+      "version": "2.0",
+      "datePublished": "2012-12-07",
+      "description": "Adds the “same location” syntax, the inline PURGE form that is still the usual way to configure the module.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.1",
+      "name": "ngx_cache_purge 2.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.1",
+      "version": "2.1",
+      "datePublished": "2013-03-19",
+      "description": "When purging is enabled, every request with the purge method is caught, even if no cache is configured. Before, such requests went to the upstream.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.3",
+      "name": "ngx_cache_purge 2.3",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.3",
+      "version": "2.3",
+      "datePublished": "2014-12-23",
+      "description": "Compatibility with nginx 1.7.9+. The last release of the original repository.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4",
+      "name": "ngx_cache_purge 2.4",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4",
+      "version": "2.4",
+      "datePublished": "2016-11-20",
+      "description": "Dynamic module build, purge_all, and partial keys with a trailing *. Compatibility with nginx 1.7.12+.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.1",
+      "name": "ngx_cache_purge 2.4.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.1",
+      "version": "2.4.1",
+      "datePublished": "2017-02-21",
+      "description": "Compatibility with nginx 1.11.6+.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.2",
+      "name": "ngx_cache_purge 2.4.2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.2",
+      "version": "2.4.2",
+      "datePublished": "2017-09-28",
+      "description": "Segfault fixes in partial-key purge and in purge_all with the separate-location syntax.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5",
+      "name": "ngx_cache_purge 2.5",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5",
+      "version": "2.5",
+      "datePublished": "2018-08-04",
+      "description": "cache_purge_response_type selects html, json, xml or text. A miss now returns 412 Precondition Failed instead of 404. Response bodies no longer include path information.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "breaking change"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.1",
+      "name": "ngx_cache_purge 2.5.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.1",
+      "version": "2.5.1",
+      "datePublished": "2020-06-27",
+      "description": "Fixes a crash on an empty cache key and a buffer-size error in purge reports.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.2",
+      "name": "ngx_cache_purge 2.5.2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.2",
+      "version": "2.5.2",
+      "datePublished": "2022-06-01",
+      "description": "Follows nginx proxy-module structure changes for 1.19.x and 1.21.0+ (#35, #41).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.3",
+      "name": "ngx_cache_purge 2.5.3",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.3",
+      "version": "2.5.3",
+      "datePublished": "2023-02-22",
+      "description": "Fixes a race between two parallel PURGE requests (#42).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.4",
+      "name": "ngx_cache_purge 2.5.4",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.4",
+      "version": "2.5.4",
+      "datePublished": "2025-10-14",
+      "description": "Fixes a memory leak in partial-key (wildcard) purge (#46).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.5",
+      "name": "ngx_cache_purge 2.5.5",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.5",
+      "version": "2.5.5",
+      "datePublished": "2026-01-06",
+      "description": "Fixes a segfault with the same-location syntax and variable cache zones (#50).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.6",
+      "name": "ngx_cache_purge 2.5.6",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.6",
+      "version": "2.5.6",
+      "datePublished": "2026-02-17",
+      "description": "NGINX 1.29.4 changed a proxy-module structure and purge requests crashed; fixed (#52).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.0",
+      "name": "ngx_cache_purge 3.0.0",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.0",
+      "version": "3.0.0",
+      "datePublished": "2026-04-22",
+      "description": "Asynchronous purging with a shared-memory queue, throttling and memory optimization. Log messages and levels were revised, and status codes for wildcard and purge_all operations were corrected. The release notes also list memory-leak fixes, path-traversal protection and a move from Travis CI to GitHub Actions.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "breaking change"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.1",
+      "name": "ngx_cache_purge 3.0.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.1",
+      "version": "3.0.1",
+      "datePublished": "2026-04-25",
+      "description": "Fixes unit parsing in cache_purge_throttle_ms, and the context and duplicate detection of cache_purge_response_type.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.2",
+      "name": "ngx_cache_purge 3.0.2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.2",
+      "version": "3.0.2",
+      "datePublished": "2026-05-05",
+      "description": "Queue restructuring, a shared-memory accounting fix for Vary-aware purges, live configuration reload, data-type and race fixes, C89 compliance and a new test.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.3",
+      "name": "ngx_cache_purge 3.0.3",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.3",
+      "version": "3.0.3",
+      "datePublished": "2026-09-23",
+      "description": "Fixes a segfault, and 404 responses to non-PURGE requests, in locations that use if with an inherited proxy_cache_purge (#69).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4",
+      "name": "ngx_cache_purge 3.0.4",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4",
+      "version": "3.0.4",
+      "datePublished": "2026-10-11",
+      "description": "Prevents symlink traversal during cache-tree walks (#72). The release notes track it as CVE-2026-108981.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "security fix"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc2",
+      "name": "ngx_cache_purge 4.0.0-rc2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc2",
+      "version": "4.0.0-rc2",
+      "datePublished": "2026-10-20",
+      "description": "First published release candidate. Adds generation-based invalidation, background cleanup and conditional REFRESH for proxy caches (#75). Changes HTTP response codes and makes JSON the default, with breaking changes from v3.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "breaking change, release candidate"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc3",
+      "name": "ngx_cache_purge 4.0.0-rc3",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc3",
+      "version": "4.0.0-rc3",
+      "datePublished": "2026-11-28",
+      "description": "Per-traffic-class HIT/MISS counters in the status endpoint (#79) and a configurable REFRESH page size (#81).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "release candidate"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0",
+      "name": "ngx_cache_purge 4.0.0",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0",
+      "version": "4.0.0",
+      "datePublished": "2026-11-29",
+      "description": "First stable 4.0 release. Compared with rc3 it only moves the CI target to NGINX stable 1.30.8.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.1",
+      "name": "ngx_cache_purge 4.0.1",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.1",
+      "version": "4.0.1",
+      "datePublished": "2026-11-29",
+      "description": "Inline PURGE picks its protocol from the location's upstream (#83, #84).",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.2",
+      "name": "ngx_cache_purge 4.0.2",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.2",
+      "version": "4.0.2",
+      "datePublished": "2026-11-29",
+      "description": "Prefers the *_pass directive set inside an if block over the copied one (#88). Skips a swapped directory on BSD kernels. Adds report-only VM and architecture CI coverage.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "DefinedTermSet",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives",
+      "name": "ngx_cache_purge directives",
+      "description": "Every directive the module adds, with its description.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md",
+      "hasDefinedTerm": [
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-proxy_cache_purge"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-fastcgi_cache_purge"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-scgi_cache_purge"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-uwsgi_cache_purge"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_response_type"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_background_queue"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_queue_size"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_thread_pool"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_batch_size"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_throttle_ms"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_queue_status"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_traffic_class"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_legacy_status"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_vary_aware"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_namespace"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_key"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-proxy_cache_refresh"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_profile"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_timeout"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_batch"
+        }
+      ]
+    },
+    {
+      "@type": "DefinedTermSet",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes",
+      "name": "Cache-Purge-Code values",
+      "description": "Result codes of a PURGE or REFRESH request in 4.x, with the HTTP status that carries each.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "hasDefinedTerm": [
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-purged"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-no_match"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-accepted"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalidated"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-status"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-refresh_complete"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-refresh_incomplete"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_selector"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_cursor"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-access_denied"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-method_not_allowed"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-cache_unavailable"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-key_mismatch"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-delete_failed"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-scan_failed"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-internal_error"
+        }
+      ]
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-proxy_cache_purge",
+      "name": "proxy_cache_purge",
+      "termCode": "proxy_cache_purge",
+      "description": "Turns on purging for a cache protocol. The inline form intercepts a method; the separate-location form purges a computed key. FastCGI, SCGI and uWSGI have the same three forms.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#proxy_cache_purge",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-fastcgi_cache_purge",
+      "name": "fastcgi_cache_purge",
+      "termCode": "fastcgi_cache_purge",
+      "description": "Same forms as proxy_cache_purge, for FastCGI caches.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#fastcgi_cache_purge",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-scgi_cache_purge",
+      "name": "scgi_cache_purge",
+      "termCode": "scgi_cache_purge",
+      "description": "Same forms as proxy_cache_purge, for SCGI caches.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#scgi_cache_purge",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-uwsgi_cache_purge",
+      "name": "uwsgi_cache_purge",
+      "termCode": "uwsgi_cache_purge",
+      "description": "Same forms as proxy_cache_purge, for uWSGI caches.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#uwsgi_cache_purge",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_response_type",
+      "name": "cache_purge_response_type",
+      "termCode": "cache_purge_response_type",
+      "description": "Format of successful PURGE bodies.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_response_type",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_background_queue",
+      "name": "cache_purge_background_queue",
+      "termCode": "cache_purge_background_queue",
+      "description": "Defers wildcard and purge_all work to the queue and answers 202.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_background_queue",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_queue_size",
+      "name": "cache_purge_queue_size",
+      "termCode": "cache_purge_queue_size",
+      "description": "Capacity for pending plus assigned tasks across all cache paths.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_queue_size",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_thread_pool",
+      "name": "cache_purge_thread_pool",
+      "termCode": "cache_purge_thread_pool",
+      "description": "Executor for accepted background tasks.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_thread_pool",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_batch_size",
+      "name": "cache_purge_batch_size",
+      "termCode": "cache_purge_batch_size",
+      "description": "Tasks each worker processes between throttle pauses.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_batch_size",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_throttle_ms",
+      "name": "cache_purge_throttle_ms",
+      "termCode": "cache_purge_throttle_ms",
+      "description": "Delay between background task batches.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_throttle_ms",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_queue_status",
+      "name": "cache_purge_queue_status",
+      "termCode": "cache_purge_queue_status",
+      "description": "JSON snapshot of queue, cleanup and HIT/MISS counters for one cache root.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_queue_status",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_traffic_class",
+      "name": "cache_purge_traffic_class",
+      "termCode": "cache_purge_traffic_class",
+      "description": "Splits the HIT/MISS counters by a variable, with up to three named classes.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_traffic_class",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_legacy_status",
+      "name": "cache_purge_legacy_status",
+      "termCode": "cache_purge_legacy_status",
+      "description": "Obsolete. Accepted for migration, warns, and has no effect.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_legacy_status",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_vary_aware",
+      "name": "cache_purge_vary_aware",
+      "termCode": "cache_purge_vary_aware",
+      "description": "Exact-key purges also remove every Vary and gzip variant of the key.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_vary_aware",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_namespace",
+      "name": "cache_purge_namespace",
+      "termCode": "cache_purge_namespace",
+      "description": "Declares a generation namespace and its state directory.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_namespace",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_key",
+      "name": "cache_purge_key",
+      "termCode": "cache_purge_key",
+      "description": "Binds a location to a namespace and exposes $cache_purge_key.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_key",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-proxy_cache_refresh",
+      "name": "proxy_cache_refresh",
+      "termCode": "proxy_cache_refresh",
+      "description": "Creates a REFRESH endpoint for a proxy cache.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#proxy_cache_refresh",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_profile",
+      "name": "cache_purge_refresh_profile",
+      "termCode": "cache_purge_refresh_profile",
+      "description": "Maps a logical key to the origin URI that HEAD probes use.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_refresh_profile",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_timeout",
+      "name": "cache_purge_refresh_timeout",
+      "termCode": "cache_purge_refresh_timeout",
+      "description": "How long a REFRESH page may keep starting new work.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_refresh_timeout",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directive-cache_purge_refresh_batch",
+      "name": "cache_purge_refresh_batch",
+      "termCode": "cache_purge_refresh_batch",
+      "description": "How many entries one REFRESH page may collect before it replies.",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md#cache_purge_refresh_batch",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-purged",
+      "name": "purged",
+      "termCode": "purged",
+      "description": "HTTP 200. Matching files were deleted synchronously",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-no_match",
+      "name": "no_match",
+      "termCode": "no_match",
+      "description": "HTTP 200. The synchronous operation found no matching entry",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-accepted",
+      "name": "accepted",
+      "termCode": "accepted",
+      "description": "HTTP 202. Physical cleanup was admitted or coalesced",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalidated",
+      "name": "invalidated",
+      "termCode": "invalidated",
+      "description": "HTTP 200. Logical invalidation was published and cleanup admitted",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-status",
+      "name": "status",
+      "termCode": "status",
+      "description": "HTTP 200. Aggregate status snapshot",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-refresh_complete",
+      "name": "refresh_complete",
+      "termCode": "refresh_complete",
+      "description": "HTTP 200. REFRESH scan/page processing finished; inspect entry results",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-refresh_incomplete",
+      "name": "refresh_incomplete",
+      "termCode": "refresh_incomplete",
+      "description": "HTTP 200. REFRESH needs continuation or reached its time limit",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_selector",
+      "name": "invalid_selector",
+      "termCode": "invalid_selector",
+      "description": "HTTP 400. Selector exceeds the supported key length",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_cursor",
+      "name": "invalid_cursor",
+      "termCode": "invalid_cursor",
+      "description": "HTTP 400. REFRESH cursor is not a single 32-digit hexadecimal value",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-access_denied",
+      "name": "access_denied",
+      "termCode": "access_denied",
+      "description": "HTTP 403. Module access list rejected the client",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-method_not_allowed",
+      "name": "method_not_allowed",
+      "termCode": "method_not_allowed",
+      "description": "HTTP 405. Wrong method for a dedicated endpoint; Allow lists accepted methods",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-cache_unavailable",
+      "name": "cache_unavailable",
+      "termCode": "cache_unavailable",
+      "description": "HTTP 500. Cache configuration is unusable for this operation",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-key_mismatch",
+      "name": "key_mismatch",
+      "termCode": "key_mismatch",
+      "description": "HTTP 500. Native cache key violates the configured namespace contract",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-delete_failed",
+      "name": "delete_failed",
+      "termCode": "delete_failed",
+      "description": "HTTP 500. A synchronous deletion failed; partial deletion is possible",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-scan_failed",
+      "name": "scan_failed",
+      "termCode": "scan_failed",
+      "description": "HTTP 500. A synchronous PURGE or REFRESH scan failed; partial effects are possible",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-internal_error",
+      "name": "internal_error",
+      "termCode": "internal_error",
+      "description": "HTTP 500. Other module failure or an unknown internal result",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    }
+  ]
+}

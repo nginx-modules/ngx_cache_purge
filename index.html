@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en" class="no-js">
+<head>
+<meta charset="utf-8">
+<script>document.documentElement.className = "js";</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ngx_cache_purge: precise cache invalidation for NGINX</title>
+<meta name="description" content="NGINX module that purges FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4. Release history since 2010.">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<meta name="theme-color" content="#050806">
+<link rel="canonical" href="https://nginx-modules.github.io/ngx_cache_purge/">
+<link rel="alternate" type="text/plain" href="llms.txt" title="llms.txt">
+<link rel="alternate" type="application/ld+json" href="graph.jsonld" title="Knowledge graph (schema.org JSON-LD)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="ngx_cache_purge">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="ngx_cache_purge: precise cache invalidation for NGINX">
+<meta property="og:description" content="Purge FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4.">
+<meta property="og:url" content="https://nginx-modules.github.io/ngx_cache_purge/">
+<meta property="og:image" content="https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg">
+<meta property="og:image:secure_url" content="https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="ngx_cache_purge, precise cache invalidation for NGINX. A green laser beam labelled PURGE shatters one block in a rack of cached entries.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="ngx_cache_purge: precise cache invalidation for NGINX">
+<meta name="twitter:description" content="Purge FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4.">
+<meta name="twitter:image" content="https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg">
+<meta name="twitter:image:alt" content="ngx_cache_purge, precise cache invalidation for NGINX. A green laser beam labelled PURGE shatters one block in a rack of cached entries.">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://nginx-modules.github.io/ngx_cache_purge/#website","url":"https://nginx-modules.github.io/ngx_cache_purge/","name":"ngx_cache_purge","description":"NGINX module that purges FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4. Release history since 2010.","inLanguage":"en","publisher":{"@id":"https://github.com/nginx-modules#organization"}},{"@type":"WebPage","@id":"https://nginx-modules.github.io/ngx_cache_purge/#webpage","url":"https://nginx-modules.github.io/ngx_cache_purge/","name":"ngx_cache_purge: precise cache invalidation for NGINX","description":"NGINX module that purges FastCGI, proxy, SCGI and uWSGI caches by key, prefix or zone. Generation keys and REFRESH in v4. Release history since 2010.","inLanguage":"en","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#website"},"about":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"mainEntity":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"primaryImageOfPage":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#og-image"},"dateModified":"2026-12-08T06:03:31+02:00"},{"@type":"ImageObject","@id":"https://nginx-modules.github.io/ngx_cache_purge/#og-image","url":"https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg","contentUrl":"https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg","width":1200,"height":630,"caption":"ngx_cache_purge, precise cache invalidation for NGINX. A green laser beam labelled PURGE shatters one block in a rack of cached entries.","encodingFormat":"image/jpeg"},{"@type":"SoftwareSourceCode","@id":"https://nginx-modules.github.io/ngx_cache_purge/#software","name":"ngx_cache_purge","url":"https://nginx-modules.github.io/ngx_cache_purge/","description":"An NGINX module that removes entries from FastCGI, proxy, SCGI and uWSGI caches: exact keys, prefixes, whole zones, a background cleanup queue and, in 4.x, generation keys and conditional REFRESH.","codeRepository":"https://github.com/nginx-modules/ngx_cache_purge","sameAs":["https://github.com/nginx-modules/ngx_cache_purge"],"programmingLanguage":"C","runtimePlatform":"NGINX","license":"https://opensource.org/licenses/BSD-2-Clause","version":"4.0.2","keywords":"NGINX, cache purge, cache invalidation, FastCGI cache, proxy cache, SCGI, uWSGI, REFRESH, generation keys","image":"https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg","about":{"@id":"https://nginx.org/#nginx"},"mainEntityOfPage":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#webpage"},"isBasedOn":{"@id":"https://github.com/FRiCKLE/ngx_cache_purge"},"maintainer":{"@id":"https://github.com/nginx-modules#organization"},"copyrightHolder":[{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#frickle"},{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora"},{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#denys-denysov"}]},{"@type":"SoftwareSourceCode","@id":"https://github.com/FRiCKLE/ngx_cache_purge","name":"FRiCKLE/ngx_cache_purge","url":"https://github.com/FRiCKLE/ngx_cache_purge","codeRepository":"https://github.com/FRiCKLE/ngx_cache_purge","description":"The original module, written by Piotr Sikora at FRiCKLE: release 1.0 in 2010 to 2.3 in 2014. ngx_cache_purge continues it.","programmingLanguage":"C","datePublished":"2010-01-10","author":[{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#frickle"},{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora"}],"funder":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#yo-se"}},{"@type":"Organization","@id":"https://github.com/nginx-modules#organization","name":"nginx-modules","url":"https://github.com/nginx-modules"},{"@type":"Thing","@id":"https://nginx.org/#nginx","name":"NGINX","url":"https://nginx.org/","sameAs":["https://en.wikipedia.org/wiki/Nginx"]},{"@type":"Organization","@id":"https://nginx-modules.github.io/ngx_cache_purge/#frickle","name":"FRiCKLE"},{"@type":"Person","@id":"https://nginx-modules.github.io/ngx_cache_purge/#piotr-sikora","name":"Piotr Sikora"},{"@type":"Person","@id":"https://nginx-modules.github.io/ngx_cache_purge/#denys-denysov","name":"Denys Denysov"},{"@type":"Organization","@id":"https://nginx-modules.github.io/ngx_cache_purge/#yo-se","name":"yo.se"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.0","name":"ngx_cache_purge 1.0","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.0","version":"1.0","datePublished":"2010-01-10","description":"Initial module release.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.1","name":"ngx_cache_purge 1.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.1","version":"1.1","datePublished":"2010-06-08","description":"Purge from uWSGI caches. Compatibility with nginx 0.8.40+.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.2","name":"ngx_cache_purge 1.2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.2","version":"1.2","datePublished":"2010-08-11","description":"Purge from SCGI caches, and fixes for builds with some upstream modules disabled.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.4","name":"ngx_cache_purge 1.4","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.4","version":"1.4","datePublished":"2011-10-05","description":"AIO support.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.5","name":"ngx_cache_purge 1.5","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.5","version":"1.5","datePublished":"2011-12-20","description":"Fixes the on-disk cache size accounting. Purged content had been subtracted twice, so the recorded size drifted far below the real one and the cache could outgrow max_size.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.0","name":"ngx_cache_purge 2.0","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.0","version":"2.0","datePublished":"2012-12-07","description":"Adds the “same location” syntax, the inline PURGE form that is still the usual way to configure the module.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.1","name":"ngx_cache_purge 2.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.1","version":"2.1","datePublished":"2013-03-19","description":"When purging is enabled, every request with the purge method is caught, even if no cache is configured. Before, such requests went to the upstream.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.3","name":"ngx_cache_purge 2.3","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.3","version":"2.3","datePublished":"2014-12-23","description":"Compatibility with nginx 1.7.9+. The last release of the original repository.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4","name":"ngx_cache_purge 2.4","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4","version":"2.4","datePublished":"2016-11-20","description":"Dynamic module build, purge_all, and partial keys with a trailing *. Compatibility with nginx 1.7.12+.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.1","name":"ngx_cache_purge 2.4.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.1","version":"2.4.1","datePublished":"2017-02-21","description":"Compatibility with nginx 1.11.6+.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.2","name":"ngx_cache_purge 2.4.2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.2","version":"2.4.2","datePublished":"2017-09-28","description":"Segfault fixes in partial-key purge and in purge_all with the separate-location syntax.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5","name":"ngx_cache_purge 2.5","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5","version":"2.5","datePublished":"2018-08-04","description":"cache_purge_response_type selects html, json, xml or text. A miss now returns 412 Precondition Failed instead of 404. Response bodies no longer include path information.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"keywords":"breaking change"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.1","name":"ngx_cache_purge 2.5.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.1","version":"2.5.1","datePublished":"2020-06-27","description":"Fixes a crash on an empty cache key and a buffer-size error in purge reports.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.2","name":"ngx_cache_purge 2.5.2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.2","version":"2.5.2","datePublished":"2022-06-01","description":"Follows nginx proxy-module structure changes for 1.19.x and 1.21.0+ (#35, #41).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.3","name":"ngx_cache_purge 2.5.3","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.3","version":"2.5.3","datePublished":"2023-02-22","description":"Fixes a race between two parallel PURGE requests (#42).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.4","name":"ngx_cache_purge 2.5.4","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.4","version":"2.5.4","datePublished":"2025-10-14","description":"Fixes a memory leak in partial-key (wildcard) purge (#46).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.5","name":"ngx_cache_purge 2.5.5","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.5","version":"2.5.5","datePublished":"2026-01-06","description":"Fixes a segfault with the same-location syntax and variable cache zones (#50).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.6","name":"ngx_cache_purge 2.5.6","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.6","version":"2.5.6","datePublished":"2026-02-17","description":"NGINX 1.29.4 changed a proxy-module structure and purge requests crashed; fixed (#52).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.0","name":"ngx_cache_purge 3.0.0","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.0","version":"3.0.0","datePublished":"2026-04-22","description":"Asynchronous purging with a shared-memory queue, throttling and memory optimization. Log messages and levels were revised, and status codes for wildcard and purge_all operations were corrected. The release notes also list memory-leak fixes, path-traversal protection and a move from Travis CI to GitHub Actions.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"keywords":"breaking change"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.1","name":"ngx_cache_purge 3.0.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.1","version":"3.0.1","datePublished":"2026-04-25","description":"Fixes unit parsing in cache_purge_throttle_ms, and the context and duplicate detection of cache_purge_response_type.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.2","name":"ngx_cache_purge 3.0.2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.2","version":"3.0.2","datePublished":"2026-05-05","description":"Queue restructuring, a shared-memory accounting fix for Vary-aware purges, live configuration reload, data-type and race fixes, C89 compliance and a new test.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.3","name":"ngx_cache_purge 3.0.3","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.3","version":"3.0.3","datePublished":"2026-09-23","description":"Fixes a segfault, and 404 responses to non-PURGE requests, in locations that use if with an inherited proxy_cache_purge (#69).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4","name":"ngx_cache_purge 3.0.4","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4","version":"3.0.4","datePublished":"2026-10-11","description":"Prevents symlink traversal during cache-tree walks (#72). The release notes track it as CVE-2026-108981.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"keywords":"security fix"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc2","name":"ngx_cache_purge 4.0.0-rc2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc2","version":"4.0.0-rc2","datePublished":"2026-10-20","description":"First published release candidate. Adds generation-based invalidation, background cleanup and conditional REFRESH for proxy caches (#75). Changes HTTP response codes and makes JSON the default, with breaking changes from v3.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"keywords":"breaking change, release candidate"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc3","name":"ngx_cache_purge 4.0.0-rc3","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc3","version":"4.0.0-rc3","datePublished":"2026-11-28","description":"Per-traffic-class HIT/MISS counters in the status endpoint (#79) and a configurable REFRESH page size (#81).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"},"keywords":"release candidate"},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0","name":"ngx_cache_purge 4.0.0","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0","version":"4.0.0","datePublished":"2026-11-29","description":"First stable 4.0 release. Compared with rc3 it only moves the CI target to NGINX stable 1.30.8.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.1","name":"ngx_cache_purge 4.0.1","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.1","version":"4.0.1","datePublished":"2026-11-29","description":"Inline PURGE picks its protocol from the location's upstream (#83, #84).","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}},{"@type":"SoftwareSourceCode","@id":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.2","name":"ngx_cache_purge 4.0.2","url":"https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.2","version":"4.0.2","datePublished":"2026-11-29","description":"Prefers the *_pass directive set inside an if block over the copied one (#88). Skips a swapped directory on BSD kernels. Adds report-only VM and architecture CI coverage.","isPartOf":{"@id":"https://nginx-modules.github.io/ngx_cache_purge/#software"}}]}</script>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/inter-display-600.woff" as="font" type="font/woff" crossorigin>
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap top-in">
+    <a class="brand" href="#top" aria-label="ngx_cache_purge, top of page">
+      <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M12 2.5 20.5 7v10L12 21.5 3.5 17V7z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M3.5 7 12 11.5 20.5 7M12 11.5v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      <span>ngx_cache_purge</span>
+    </a>
+    <nav class="nav" aria-label="Sections">
+      <a href="#overview">Features</a>
+      <a href="#choosing">Operations</a>
+      <a href="#how">How it works</a>
+      <a href="#history">History</a>
+      <a href="#install">Install</a>
+      <a href="#packages">Packages</a>
+      <a href="#configure">Configure</a>
+      <a href="#operate">Run safely</a>
+    </nav>
+    <a class="top-gh" href="https://github.com/nginx-modules/ngx_cache_purge">GitHub</a>
+  </div>
+</header>
+
+<main id="main">
+<div id="top"></div>
+
+<section class="hero wrap" aria-labelledby="hero-title">
+  <div class="hero-copy">
+    <h1 id="hero-title">ngx_cache_purge</h1>
+    <p class="tagline">Precise cache invalidation for NGINX</p>
+    <p class="lede">An NGINX module for removing entries from <code>FastCGI</code>, <code>proxy</code>, <code>SCGI</code> and <code>uWSGI</code> caches. Version 4 adds generation keys, which stop new requests from using old entries before their files are deleted, and REFRESH, which asks a proxy origin whether cached content has changed. Both are opt-in.</p>
+    <p class="cta">
+      <a class="btn primary" href="https://github.com/nginx-modules/ngx_cache_purge">View on GitHub</a>
+      <a class="btn" href="#install">Install the module</a>
+    </p>
+    <dl class="facts">
+      <div><dt>Caches</dt><dd>FastCGI, proxy, SCGI, uWSGI</dd></div>
+      <div><dt>Selects</dt><dd>one key, a <code>*</code> prefix, or a whole zone</dd></div>
+      <div><dt>Latest tag</dt><dd><a href="https://github.com/nginx-modules/ngx_cache_purge/releases" data-latest>4.0.2</a></dd></div>
+      <div><dt>License</dt><dd>BSD 2-clause</dd></div>
+    </dl>
+  </div>
+
+  <figure class="stage">
+    <canvas id="scene" role="img" aria-label="A grid of 24 cache entries in four rows, one row per key prefix. A green beam strikes entries when you send a PURGE request below."></canvas>
+    <figcaption>Each block is a cache entry. Rows share a key prefix.</figcaption>
+  </figure>
+</section>
+
+<section class="demo wrap" aria-labelledby="demo-h">
+  <div class="demo-box">
+    <div class="demo-controls">
+      <h2 id="demo-h" class="demo-title">Send a PURGE</h2>
+      <fieldset class="modes">
+        <legend class="sr-only">Operation</legend>
+        <label class="mode"><input type="radio" name="mode" value="exact" checked><span class="m-name">Exact key</span><span class="m-desc">Delete one known entry and wait for the result.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="prefix"><span class="m-name">Prefix with <code>*</code></span><span class="m-desc">Queue a cleanup for every key that starts with <code>/img/</code>.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="all"><span class="m-name">Whole zone</span><span class="m-desc"><code>purge_all</code> queues a cleanup of every entry in the zone.</span></label>
+        <label class="mode"><input type="radio" name="mode" value="generation"><span class="m-name">Generation key</span><span class="m-desc">Make old entries unreachable at once; delete the files afterwards.</span></label>
+      </fieldset>
+      <div class="demo-actions">
+        <button type="button" id="go" class="btn primary">Send PURGE</button>
+        <button type="button" id="reset" class="btn">Refill cache</button>
+      </div>
+    </div>
+    <figure class="demo-stage">
+      <canvas id="scene-demo" aria-hidden="true"></canvas>
+      <dl class="gauges">
+        <div><dt>Served from cache</dt><dd id="g-served">24</dd></div>
+        <div><dt>Files on disk</dt><dd id="g-disk">24</dd></div>
+      </dl>
+    </figure>
+    <pre class="term" id="term" aria-label="Request and response"></pre>
+    <div class="demo-notes">
+      <p class="needs"><span class="needs-l">Configuration</span> <code id="needs"></code></p>
+      <p id="outcome" class="outcome" aria-live="polite"></p>
+    </div>
+  </div>
+  <p class="demo-note">This is a simulation of documented behavior, not a live server. The status codes, <code>Cache-Purge-Code</code> values and body fields follow <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md">HTTP_RESPONSES.md</a>. The docs give no sample body for <code>accepted</code> or <code>invalidated</code>, so those are described rather than printed.</p>
+</section>
+
+<section class="sec wrap" id="overview" aria-labelledby="overview-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="overview-h">What it does</h2>
+      <p>One module, one HTTP method. What you get depends on which directives you enable.</p>
+    </header>
+    <div class="body">
+      <h3 class="g-first">Remove entries</h3>
+      <dl class="ledger">
+        <div class="row"><dt>Inline purge</dt><dd>A dedicated HTTP method (<code>PURGE</code>) on the cache location itself, with IP-based access control.</dd></div>
+        <div class="row"><dt>Separate purge location</dt><dd><code>proxy_cache_purge zone key</code> handles captured keys without requiring <code>proxy_pass</code> in the purge location.</dd></div>
+        <div class="row"><dt>Partial-key purge</dt><dd>A trailing <code>*</code> selects every cache entry whose key starts with the given prefix.</dd></div>
+        <div class="row"><dt><code>purge_all</code></dt><dd>Purge every entry in a cache zone with one request.</dd></div>
+        <div class="row"><dt>Vary-aware purge</dt><dd>Removes the cached variants of an exact key, including gzip and <code>Vary</code> variants.</dd></div>
+      </dl>
+
+      <h3>Clean up in the background</h3>
+      <dl class="ledger">
+        <div class="row"><dt>Background queue</dt><dd>Defers filesystem walks to bounded event-loop steps or an optional NGINX thread pool, with configurable batching and throttling.</dd></div>
+        <div class="row"><dt>Named pools</dt><dd>Pick the thread pool that does purge I/O. Without thread support, and on Windows, walks run as incremental steps instead.</dd></div>
+        <div class="row"><dt>Duplicate coalescing</dt><dd>Duplicate purge requests during a walk collapse into at most one pending replay.</dd></div>
+        <div class="row"><dt>Status endpoint</dt><dd>Per-cache queue, deletion and HIT/MISS statistics, optionally split by traffic class.</dd></div>
+      </dl>
+
+      <h3>Invalidate and check, new in v4</h3>
+      <dl class="ledger">
+        <div class="row"><dt>Generation keys</dt><dd>Invalidate exact keys, prefixes or whole namespaces without synchronous deletion. Late writes to an old generation stay unreachable.</dd></div>
+        <div class="row"><dt>REFRESH</dt><dd>Checks cached proxy content against the origin with conditional <code>HEAD</code> requests. It does not refill the cache or extend a TTL.</dd></div>
+        <div class="row"><dt>Response formats</dt><dd><code>json</code> by default, plus <code>html</code>, <code>xml</code>, <code>text</code> and <code>none</code>. Errors use <code>application/problem+json</code>.</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="choosing" aria-labelledby="choosing-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="choosing-h">Choosing an operation</h2>
+      <p>These settings combine. Generation invalidation also schedules cleanup; the background-queue switch alone does not protect against late writes.</p>
+    </header>
+    <div class="body">
+      <div class="tbl-wrap">
+      <table class="tbl tbl-modes">
+        <thead><tr><th scope="col">Your goal</th><th scope="col">Configuration</th><th scope="col">What the response means</th><th scope="col"><span class="sr-only">Demo</span></th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="Your goal">Delete known stale entries and wait for the deletion attempt</th><td data-label="Configuration">PURGE with the background queue off</td><td data-label="Response"><code>200 purged</code> or <code>200 no_match</code>; errors use 4xx/5xx</td><td><button type="button" class="try" data-demo="exact">Try it</button></td></tr>
+          <tr><th scope="row" data-label="Your goal">Schedule a large prefix or full-cache cleanup</th><td data-label="Configuration">PURGE with <code>cache_purge_background_queue on</code></td><td data-label="Response"><code>202 accepted</code>; files may still exist and be served while cleanup is pending</td><td><button type="button" class="try" data-demo="prefix">Try it</button></td></tr>
+          <tr><th scope="row" data-label="Your goal">Stop new requests from hitting old content, including late writes</th><td data-label="Configuration"><code>cache_purge_namespace</code> + <code>cache_purge_key</code> + PURGE</td><td data-label="Response"><code>200 invalidated</code>; new requests use a new key generation; disk cleanup follows</td><td><button type="button" class="try" data-demo="generation">Try it</button></td></tr>
+          <tr><th scope="row" data-label="Your goal">Check whether cached proxy content changed at the origin</th><td data-label="Configuration">Generation keys + <code>proxy_cache_refresh</code> + an internal profile</td><td data-label="Response"><code>200</code> with per-entry results and continuation; it does not prewarm the cache</td><td></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">Source: <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/EXAMPLES.md#choosing-a-mode">choosing a cache operation</a>. Read the <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md">HTTP results</a> page before writing a client, and branch on the status and <code>code</code>, never on a message.</p>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="how" aria-labelledby="how-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="how-h">How it works</h2>
+      <p>Where the work happens: the request worker, a shared-memory queue, or a deferred sweep.</p>
+    </header>
+    <div class="body">
+      <div class="lanes">
+        <div class="lane">
+          <h3 class="lane-name">Exact key</h3>
+          <ol class="steps">
+            <li>The handler checks the client against the access list and finds the cache for this protocol.</li>
+            <li>The request worker deletes the file and answers after the attempt.</li>
+            <li class="out"><code>200 purged</code> or <code>200 no_match</code></li>
+          </ol>
+        </div>
+        <div class="lane">
+          <h3 class="lane-name">Prefix or whole zone, background queue</h3>
+          <ol class="steps">
+            <li>The request is admitted to a shared-memory queue; an identical pending or running task is reused.</li>
+            <li class="out"><code>202 accepted</code> returns once the task is admitted.</li>
+            <li>A worker or a thread pool walks the cache directory in bounded steps and unlinks matching files, with batching and throttling.</li>
+          </ol>
+        </div>
+        <div class="lane">
+          <h3 class="lane-name">Generation key</h3>
+          <ol class="steps">
+            <li>The handler publishes a new generation for the key, prefix or namespace.</li>
+            <li class="out"><code>200 invalidated</code>: new requests already miss.</li>
+            <li>A deferred namespace sweep removes the obsolete files. Invalidation stays effective even if cleanup fails.</li>
+          </ol>
+        </div>
+      </div>
+
+      <h3>Limits worth knowing</h3>
+      <ul class="plain">
+        <li>Deferring a purge does not remove its filesystem cost. Exact-key purges stay synchronous, and enabling Vary handling adds a full directory walk, which also runs when the primary entry is already absent.</li>
+        <li>A <code>202</code> confirms acceptance, not completed deletion. A finished walk is not an atomic snapshot, so concurrent requests can create entries during or after it.</li>
+        <li>Failed background passes retry after 100 ms, 1 s and 10 s, at most three times. Then the task is retired and an error is logged; the <code>cleanup.exhausted</code> counter records it.</li>
+        <li>The queue is not durable. Drain pending work before stopping NGINX when completion matters.</li>
+        <li>A full queue leaves the request waiting for admission. The module does not turn overload into a synchronous walk, and it does not return 429 or 503 for queue pressure.</li>
+      </ul>
+      <p class="after">Details: <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/ARCHITECTURE.md#execution-model">execution model</a> and <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/OPERATIONS.md">operations</a>.</p>
+
+      <details class="more">
+        <summary>Source layout</summary>
+        <div class="tbl-wrap">
+        <table class="tbl tbl-plain">
+          <thead><tr><th scope="col">File</th><th scope="col">Responsibility</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_module.c</code></th><td data-label="Responsibility">Module registration, directives, configuration and lifecycle wiring</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_handler.c</code></th><td data-label="Responsibility">HTTP dispatch, access checks, protocol/cache lookup and exact purge</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_queue.c</code></th><td data-label="Responsibility">SHM admission and deduplication, scheduling, worker lifecycle and status metrics</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_walk.c</code></th><td data-label="Responsibility">Bounded directory traversal, native cache-header validation, unlink and Vary cleanup</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_invalidation.c</code></th><td data-label="Responsibility">Namespace state, generation rules, cache-key binding and invalidation</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_refresh.c</code></th><td data-label="Responsibility">Bounded scans, conditional HEAD subrequests and continuation</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_response.c</code></th><td data-label="Responsibility">HTTP result catalog, headers, escaping and response bodies</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge.h</code></th><td data-label="Responsibility">Private shared types/contracts and common path helpers</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_invalidation.h</code></th><td data-label="Responsibility">Private invalidation interface</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_upstream.h</code></th><td data-label="Responsibility">Protocol interfaces and version-specific core layout adapters</td></tr>
+            <tr><th scope="row" data-label="File"><code>ngx_cache_purge_posix.h</code>, <code>ngx_cache_purge_win32.h</code></th><td data-label="Responsibility">Platform filesystem operations</td></tr>
+          </tbody>
+        </table>
+        </div>
+        <p class="after">The build still produces one NGINX module. The private headers are not a third-party ABI.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="history" aria-labelledby="history-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="history-h">History</h2>
+      <p>Dates come from the repository's tags and release notes. Entries marked <em>breaking change</em> changed behavior that clients could see.</p>
+    </header>
+    <div class="body">
+      <p class="intro">The module began as Piotr Sikora's work at FRiCKLE, funded by yo.se, with a first release on 10 January 2010. The original repository's default branch ends on 23 December 2014 with version 2.3. The fork under <code>nginx-modules</code> carries the project on: its copyright line starts in 2016, and its first release, 2.4, is dated 20 November 2016. A <a href="https://github.com/FRiCKLE/ngx_cache_purge/pull/83">pull request on the original repository</a> summarizes what has been added since 2.3.</p>
+      <div class="era">
+        <h3>The original module, 2010 to 2014</h3>
+        <p class="era-note">Written by Piotr Sikora at FRiCKLE and funded by yo.se. The original default branch ends on 23 December 2014.</p>
+        <ol class="tl">
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.0">1.0</a><time datetime="2010-01-10">10 Jan 2010</time></div>
+            <div class="rel-body"><p>Initial module release.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.1">1.1</a><time datetime="2010-06-08">8 Jun 2010</time></div>
+            <div class="rel-body"><p>Purge from uWSGI caches. Compatibility with nginx 0.8.40+.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.2">1.2</a><time datetime="2010-08-11">11 Aug 2010</time></div>
+            <div class="rel-body"><p>Purge from SCGI caches, and fixes for builds with some upstream modules disabled.</p><p class="rel-by">Requested by Johan Bergstroem</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.4">1.4</a><time datetime="2011-10-05">5 Oct 2011</time></div>
+            <div class="rel-body"><p>AIO support.</p><p class="rel-by">Requested by Emin Hasanov</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/1.5">1.5</a><time datetime="2011-12-20">20 Dec 2011</time></div>
+            <div class="rel-body"><p>Fixes the on-disk cache size accounting. Purged content had been subtracted twice, so the recorded size drifted far below the real one and the cache could outgrow <code>max_size</code>.</p><p class="rel-by">Patch from Pyry Hakulinen</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.0">2.0</a><time datetime="2012-12-07">7 Dec 2012</time></div>
+            <div class="rel-body"><p>Adds the “same location” syntax, the inline <code>PURGE</code> form that is still the usual way to configure the module.</p><p class="rel-by">From CloudFlare</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.1">2.1</a><time datetime="2013-03-19">19 Mar 2013</time></div>
+            <div class="rel-body"><p>When purging is enabled, every request with the purge method is caught, even if no cache is configured. Before, such requests went to the upstream.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.3">2.3</a><time datetime="2014-12-23">23 Dec 2014</time></div>
+            <div class="rel-body"><p>Compatibility with nginx 1.7.9+. The last release of the original repository.</p></div>
+          </li>
+        </ol>
+      </div>
+      <div class="era">
+        <h3>The fork takes over, 2016 to 2023</h3>
+        <p class="era-note">The fork's copyright line starts in 2016. Debian's package follows it from version 1:2.5.3-1.</p>
+        <ol class="tl">
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4">2.4</a><time datetime="2016-11-20">20 Nov 2016</time></div>
+            <div class="rel-body"><p>Dynamic module build, <code>purge_all</code>, and partial keys with a trailing <code>*</code>. Compatibility with nginx 1.7.12+.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.1">2.4.1</a><time datetime="2017-02-21">21 Feb 2017</time></div>
+            <div class="rel-body"><p>Compatibility with nginx 1.11.6+.</p><p class="rel-by">Sułowicz Paweł</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.4.2">2.4.2</a><time datetime="2017-09-28">28 Sep 2017</time></div>
+            <div class="rel-body"><p>Segfault fixes in partial-key purge and in <code>purge_all</code> with the separate-location syntax.</p><p class="rel-by">Frankie Dintino</p></div>
+          </li>
+          <li class="rel is-breaking">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5">2.5</a><time datetime="2018-08-04">4 Aug 2018</time></div>
+            <div class="rel-body"><p><code>cache_purge_response_type</code> selects html, json, xml or text. A miss now returns <code>412 Precondition Failed</code> instead of <code>404</code>. Response bodies no longer include path information. <span class="flag flag-break">breaking change</span></p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.1">2.5.1</a><time datetime="2020-06-27">27 Jun 2020</time></div>
+            <div class="rel-body"><p>Fixes a crash on an empty cache key and a buffer-size error in purge reports.</p><p class="rel-by">Tuğrul Topuz</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.2">2.5.2</a><time datetime="2022-06-01">1 Jun 2022</time></div>
+            <div class="rel-body"><p>Follows nginx proxy-module structure changes for 1.19.x and 1.21.0+ (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/35">#35</a>, <a href="https://github.com/nginx-modules/ngx_cache_purge/pull/41">#41</a>).</p><p class="rel-by">Dmitriy Novash, amirhosseinvz94</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.3">2.5.3</a><time datetime="2023-02-22">22 Feb 2023</time></div>
+            <div class="rel-body"><p>Fixes a race between two parallel PURGE requests (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/42">#42</a>).</p><p class="rel-by">FedericoHeichou</p></div>
+          </li>
+        </ol>
+      </div>
+      <div class="era">
+        <h3>Maintenance picks up again, 2025 to 2026</h3>
+        <p class="era-note">After 2.5.3 there is a gap of more than two and a half years before the next release.</p>
+        <ol class="tl">
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.4">2.5.4</a><time datetime="2025-10-14">14 Oct 2025</time></div>
+            <div class="rel-body"><p>Fixes a memory leak in partial-key (wildcard) purge (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/46">#46</a>).</p><p class="rel-by">Taylan Kammer</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.5">2.5.5</a><time datetime="2026-01-06">6 Jan 2026</time></div>
+            <div class="rel-body"><p>Fixes a segfault with the same-location syntax and variable cache zones (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/50">#50</a>).</p><p class="rel-by">Danila Vershinin</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/2.5.6">2.5.6</a><time datetime="2026-02-17">17 Feb 2026</time></div>
+            <div class="rel-body"><p>NGINX 1.29.4 changed a proxy-module structure and purge requests crashed; fixed (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/52">#52</a>).</p><p class="rel-by">Arkadiusz Miśkiewicz</p></div>
+          </li>
+        </ol>
+      </div>
+      <div class="era">
+        <h3>3.0: the background queue, 2026</h3>
+        <p class="era-note">Purging stops running inside the request. Release 3.0.0 flags internal breaking changes.</p>
+        <ol class="tl">
+          <li class="rel is-breaking">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.0">3.0.0</a><time datetime="2026-04-22">22 Apr 2026</time></div>
+            <div class="rel-body"><p>Asynchronous purging with a shared-memory queue, throttling and memory optimization. Log messages and levels were revised, and status codes for wildcard and <code>purge_all</code> operations were corrected. The release notes also list memory-leak fixes, path-traversal protection and a move from Travis CI to GitHub Actions. <span class="flag flag-break">breaking change</span></p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.1">3.0.1</a><time datetime="2026-04-25">25 Apr 2026</time></div>
+            <div class="rel-body"><p>Fixes unit parsing in <code>cache_purge_throttle_ms</code>, and the context and duplicate detection of <code>cache_purge_response_type</code>.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.2">3.0.2</a><time datetime="2026-05-05">5 May 2026</time></div>
+            <div class="rel-body"><p>Queue restructuring, a shared-memory accounting fix for Vary-aware purges, live configuration reload, data-type and race fixes, C89 compliance and a new test.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.3">3.0.3</a><time datetime="2026-09-23">23 Sep 2026</time></div>
+            <div class="rel-body"><p>Fixes a segfault, and 404 responses to non-PURGE requests, in locations that use <code>if</code> with an inherited <code>proxy_cache_purge</code> (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/69">#69</a>).</p><p class="rel-by">macskas</p></div>
+          </li>
+          <li class="rel is-security">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4">3.0.4</a><time datetime="2026-10-11">11 Oct 2026</time></div>
+            <div class="rel-body"><p>Prevents symlink traversal during cache-tree walks (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/72">#72</a>). The release notes track it as CVE-2026-108981. <span class="flag flag-sec">security fix</span></p><p class="rel-by">Hasan ÇALIŞIR</p></div>
+          </li>
+        </ol>
+      </div>
+      <div class="era">
+        <h3>4.0: generation keys and REFRESH, 2026</h3>
+        <p class="era-note">Version 4 defaults to JSON responses and returns <code>200 no_match</code> for a missing entry. Generation keys and REFRESH are opt-in per location.</p>
+        <ol class="tl">
+          <li class="rel is-breaking is-pre">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc2">4.0.0-rc2</a><time datetime="2026-10-20">20 Oct 2026</time></div>
+            <div class="rel-body"><p>First published release candidate. Adds generation-based invalidation, background cleanup and conditional REFRESH for proxy caches (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/75">#75</a>). Changes HTTP response codes and makes JSON the default, with breaking changes from v3. <span class="flag flag-break">breaking change</span> <span class="flag">release candidate</span></p><p class="rel-by">hsntgm, yaoge123</p></div>
+          </li>
+          <li class="rel is-pre">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0-rc3">4.0.0-rc3</a><time datetime="2026-11-28">28 Nov 2026</time></div>
+            <div class="rel-body"><p>Per-traffic-class HIT/MISS counters in the status endpoint (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/79">#79</a>) and a configurable REFRESH page size (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/81">#81</a>). <span class="flag">release candidate</span></p><p class="rel-by">Hasan ÇALIŞIR, Ge Yao</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.0">4.0.0</a><time datetime="2026-11-29">29 Nov 2026</time></div>
+            <div class="rel-body"><p>First stable 4.0 release. Compared with rc3 it only moves the CI target to NGINX stable 1.30.8.</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.1">4.0.1</a><time datetime="2026-11-29">29 Nov 2026</time></div>
+            <div class="rel-body"><p>Inline PURGE picks its protocol from the location's upstream (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/83">#83</a>, <a href="https://github.com/nginx-modules/ngx_cache_purge/pull/84">#84</a>).</p><p class="rel-by">Kliachin Aleksei</p></div>
+          </li>
+          <li class="rel">
+            <div class="rel-meta"><a class="rel-ver" href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.2">4.0.2</a><time datetime="2026-11-29">29 Nov 2026</time></div>
+            <div class="rel-body"><p>Prefers the <code>*_pass</code> directive set inside an <code>if</code> block over the copied one (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/88">#88</a>). Skips a swapped directory on BSD kernels. Adds report-only VM and architecture CI coverage.</p><p class="rel-by">Kliachin Aleksei</p></div>
+          </li>
+        </ol>
+      </div>
+      <aside class="note" aria-labelledby="notes-h">
+        <h3 id="notes-h">Technical and historical notes</h3>
+        <ul class="plain">
+          <li>The original default branch ends on <a href="https://github.com/FRiCKLE/ngx_cache_purge/commit/331fe43e8d9a3d1fa5e0c9fec7d3201d431a9177">23 December 2014</a>.</li>
+          <li>Do not describe the queue as fully non-blocking. Deferring a purge does not remove its filesystem cost: exact-key purges remain synchronous, and Vary handling adds a directory walk.</li>
+          <li>Do not promise unchanged behavior across upgrades. The 2.5 status-code change alone makes that inaccurate, and 3.0.0 also flags internal breaking changes.</li>
+          <li>Downstream packages show that the source is in use. They are not an endorsement, an audit, or a support commitment to this repository.</li>
+        </ul>
+        <p class="after">Condensed from the maintainers' notes on the <a href="https://github.com/nginx-modules/ngx_cache_purge/tree/releases/stable-3.0#technical-and-historical-notes">stable-3.0 branch</a>.</p>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="install" aria-labelledby="install-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="install-h">Install</h2>
+      <p>Match the module to the exact NGINX build it will run in.</p>
+    </header>
+    <div class="body">
+      <h3 class="g-first">Static build</h3>
+      <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="sh">cd /path/to/nginx-source
+./configure --add-module=/path/to/ngx_cache_purge
+make
+make install</code></pre></div>
+
+      <h3>Dynamic module</h3>
+      <p>Build against the exact NGINX source version used by the target server. Use the relevant configure options from <code>nginx -V</code>.</p>
+      <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="sh">nginx -V
+cd /path/to/matching-nginx-source
+./configure --with-compat --add-dynamic-module=/path/to/ngx_cache_purge
+make modules</code></pre></div>
+      <p>Copy <code>objs/ngx_http_cache_purge_module.so</code> into the server's module directory. Load it in the main context, before <code>events</code> and <code>http</code>, then check the configuration before reloading.</p>
+      <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="nginx">load_module modules/ngx_http_cache_purge_module.so;</code></pre></div>
+      <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="sh">nginx -t</code></pre></div>
+      <p class="after">Use matching NGINX sources: <code>--with-compat</code> does not provide compatibility across arbitrary NGINX versions or C libraries. Run <code>nginx -t</code> on the target installation. Prebuilt modules are described in <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/BINARY_MODULES.md">dynamic modules and release archives</a>, and many systems ship a <a href="#packages">distribution package</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="packages" aria-labelledby="packages-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="packages-h">Distribution packages</h2>
+      <p>Debian, Ubuntu and Alpine ship it in several releases, and other systems carry ports. Versions differ a lot between releases, and some builds predate this fork.</p>
+    </header>
+    <div class="body">
+      <div class="note warn">
+        <p><strong>Package availability is not a v4 compatibility claim.</strong> Check the packaged source version before relying on generation-key invalidation or REFRESH. The versions below were checked on 8 Dec 2026 and change independently of this repository.</p>
+      </div>
+      <h3 id="pkg-debian">Debian</h3>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-plain tbl-matrix">
+        <caption class="sr-only">Debian packages</caption>
+        <thead><tr><th scope="col">Suite</th><th scope="col">Debian release channel</th><th scope="col">Package version</th><th scope="col">Module source</th><th scope="col">Package</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="Suite"><code>bookworm</code></th><td data-label="Debian release channel">12 · oldstable</td><td data-label="Package version"><code>1:2.3-4</code></td><td data-label="Module source">2.3 · pre-fork</td><td data-label="Package"><a href="https://packages.debian.org/bookworm/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Suite"><code>trixie</code></th><td data-label="Debian release channel">13 · stable</td><td data-label="Package version"><code>1:2.5.3-3</code></td><td data-label="Module source">2.5.3 · this fork</td><td data-label="Package"><a href="https://packages.debian.org/trixie/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Suite"><code>forky</code></th><td data-label="Debian release channel">14 · testing</td><td data-label="Package version"><code>1:3.0.4-1</code></td><td data-label="Module source">3.0.4 · this fork</td><td data-label="Package"><a href="https://packages.debian.org/forky/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Suite"><code>sid</code></th><td data-label="Debian release channel">unstable</td><td data-label="Package version"><code>1:3.0.4-1</code></td><td data-label="Module source">3.0.4 · this fork</td><td data-label="Package"><a href="https://packages.debian.org/sid/libnginx-mod-http-cache-purge">package</a></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">Sources: <a href="https://tracker.debian.org/pkg/libnginx-mod-http-cache-purge">Debian package tracker</a> · <a href="https://packages.debian.org/search?keywords=libnginx-mod-http-cache-purge&amp;searchon=names&amp;suite=all&amp;section=all">all-suite package search</a>.</p>
+      <h3 id="pkg-ubuntu">Ubuntu</h3>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-plain tbl-matrix">
+        <caption class="sr-only">Ubuntu packages</caption>
+        <thead><tr><th scope="col">Series</th><th scope="col">Ubuntu release</th><th scope="col">Package version</th><th scope="col">Module source</th><th scope="col">Package</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="Series"><code>jammy</code></th><td data-label="Ubuntu release">22.04 LTS</td><td data-label="Package version"><code>1.18.0-6ubuntu14.22</code></td><td data-label="Module source">legacy · pre-fork</td><td data-label="Package"><a href="https://packages.ubuntu.com/jammy/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Series"><code>noble</code></th><td data-label="Ubuntu release">24.04 LTS</td><td data-label="Package version"><code>1:2.3-6build2</code></td><td data-label="Module source">2.3 · pre-fork</td><td data-label="Package"><a href="https://packages.ubuntu.com/noble/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Series"><code>resolute</code></th><td data-label="Ubuntu release">26.04 LTS</td><td data-label="Package version"><code>1:2.5.5-1build2</code></td><td data-label="Module source">2.5.5 · this fork</td><td data-label="Package"><a href="https://packages.ubuntu.com/resolute/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Series"><code>stonking</code></th><td data-label="Ubuntu release">26.10</td><td data-label="Package version"><code>1:3.0.2-1</code></td><td data-label="Module source">3.0.2 · this fork</td><td data-label="Package"><a href="https://packages.ubuntu.com/stonking/libnginx-mod-http-cache-purge">package</a></td></tr>
+          <tr><th scope="row" data-label="Series"><code>tenacious</code></th><td data-label="Ubuntu release">development</td><td data-label="Package version"><code>1:3.0.4-1build1</code></td><td data-label="Module source">3.0.4 · this fork</td><td data-label="Package"><a href="https://packages.ubuntu.com/tenacious/libnginx-mod-http-cache-purge">package</a></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">The Ubuntu package is published in <code>universe</code>. The Jammy and Noble packages predate the adoption of this fork; do not infer current module features from the Ubuntu package name.</p>
+      <p class="after">Source: <a href="https://packages.ubuntu.com/search?keywords=nginx&amp;searchon=names&amp;suite=all">Ubuntu package search</a>.</p>
+      <h3 id="pkg-alpine">Alpine Linux</h3>
+      <p>Alpine maintains versioned stable branches alongside the rolling <code>edge</code> branch. The module source version is taken from the package metadata; it is not the same as the APK version, which tracks the NGINX build and packaging revision.</p>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-plain tbl-matrix">
+        <caption class="sr-only">Alpine Linux packages</caption>
+        <thead><tr><th scope="col">Branch</th><th scope="col">Branch status</th><th scope="col">Module source</th><th scope="col">Package index</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="Branch"><code>v3.21</code></th><td data-label="Branch status">on-request support; EOL 2026-11-01</td><td data-label="Module source">2.5.3</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=v3.21&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+          <tr><th scope="row" data-label="Branch"><code>v3.22</code></th><td data-label="Branch status">stable · main</td><td data-label="Module source">2.5.3</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=v3.22&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+          <tr><th scope="row" data-label="Branch"><code>v3.23</code></th><td data-label="Branch status">stable · main</td><td data-label="Module source">2.5.4</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=v3.23&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+          <tr><th scope="row" data-label="Branch"><code>v3.24</code></th><td data-label="Branch status">stable · main</td><td data-label="Module source">3.0.4</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=v3.24&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+          <tr><th scope="row" data-label="Branch"><code>v3.25</code></th><td data-label="Branch status">stable · newly released 2026-12-03</td><td data-label="Module source">not published yet</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=v3.25&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+          <tr><th scope="row" data-label="Branch"><code>edge</code></th><td data-label="Branch status">rolling development</td><td data-label="Module source">3.0.4</td><td data-label="Package index"><a href="https://pkgs.alpinelinux.org/packages?branch=edge&amp;name=nginx-mod-http-cache-purge">packages</a></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">The index is architecture-specific: select the target architecture before installing. APK revisions may differ between architectures and rebuilds. See <a href="https://www.alpinelinux.org/releases/">Alpine release branches</a> and the <a href="https://gitlab.alpinelinux.org/alpine/aports/-/blob/master/main/nginx/APKBUILD">NGINX APKBUILD</a>.</p>
+      <h3 id="pkg-other">Other packages and ports</h3>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-plain tbl-matrix">
+        <caption class="sr-only">Other packages and ports packages</caption>
+        <thead><tr><th scope="col">System</th><th scope="col">Package or port</th><th scope="col">Packaging source and details</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="System">Arch Linux</th><td data-label="Package or port"><a href="https://archlinux.org/packages/extra/x86_64/nginx-mod-cache_purge/"><code>nginx-mod-cache_purge</code></a></td><td data-label="Packaging source and details">Extra repository; <a href="https://gitlab.archlinux.org/archlinux/packaging/packages/nginx-mod-cache_purge/-/blob/main/PKGBUILD">PKGBUILD</a></td></tr>
+          <tr><th scope="row" data-label="System">Arch Linux AUR</th><td data-label="Package or port"><a href="https://aur.archlinux.org/packages/nginx-mainline-mod-cache_purge"><code>nginx-mainline-mod-cache_purge</code></a></td><td data-label="Packaging source and details">Community-maintained recipe for <code>nginx-mainline</code>; <a href="https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=nginx-mainline-mod-cache_purge">PKGBUILD</a></td></tr>
+          <tr><th scope="row" data-label="System">Gentoo</th><td data-label="Package or port"><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/packaging/gentoo/README.md"><code>www-nginx/ngx-cache-purge</code></a></td><td data-label="Packaging source and details">Ebuilds maintained in this repository; not part of the official Gentoo repository</td></tr>
+          <tr><th scope="row" data-label="System">FreeBSD / NGINX</th><td data-label="Package or port"><a href="https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge"><code>www/nginx-module-cache-purge</code></a></td><td data-label="Packaging source and details"><a href="https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge/Makefile">Port Makefile</a>; supplies sources for the NGINX ports</td></tr>
+          <tr><th scope="row" data-label="System">FreeBSD / Angie</th><td data-label="Package or port"><a href="https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge"><code>www/angie-module-cache-purge</code></a></td><td data-label="Packaging source and details"><a href="https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge/Makefile">Port Makefile</a>; dynamic Angie module</td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">These packages are maintained by their distribution or community projects. The links document downstream packaging, not a certification or a support commitment from a distribution.</p>
+
+      <h3>Which version does a package give you?</h3>
+      <dl class="ledger">
+        <div class="row"><dt>Built from 2.x</dt><dd>No 3.x background queue.</dd></div>
+        <div class="row"><dt>Built from 3.x</dt><dd>No v4 generation keys or REFRESH.</dd></div>
+        <div class="row"><dt>Newest in the tables</dt><dd>The newest module source in the Debian, Ubuntu and Alpine tables is 3.0.4, so none of those packages has generation keys or REFRESH yet. The Arch, Gentoo and FreeBSD entries do not state a version here; check them.</dd></div>
+        <div class="row"><dt>Package or module version</dt><dd>A distribution's package version is not necessarily the module's version. An Alpine APK version tracks the NGINX build, so read the module source column. Debian adopted this fork in package version <code>1:2.5.3-1</code>, and the Ubuntu 22.04 and 24.04 packages predate it.</dd></div>
+        <div class="row"><dt>Binary compatibility</dt><dd>An NGINX dynamic module must match the target server's version, build options and ABI requirements. A package built for one NGINX release or operating system may not load on another.</dd></div>
+        <div class="row"><dt>This repository's CI</dt><dd>It is separate from package availability. The <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/.github/workflows/arch.yml">Alpine architecture workflow</a> builds against Alpine 3.24, and the <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/.github/workflows/build-test-release.yml">build and integration workflow</a> mostly runs on Ubuntu 24.04. Neither certifies a downstream package.</dd></div>
+      </dl>
+      <p class="after">Read the <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DISTRIBUTIONS.md">distribution packages</a> page and the <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/MIGRATION.md">migration requirements</a>. The 3.x line lives on the <a href="https://github.com/nginx-modules/ngx_cache_purge/tree/releases/stable-3.0"><code>releases/stable-3.0</code></a> branch.</p>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="configure" aria-labelledby="configure-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="configure-h">Configure</h2>
+      <p>Complete examples from the project documentation. Replace addresses, hostnames and writable directories for your deployment.</p>
+    </header>
+    <div class="body">
+      <div class="tabs" data-tabs>
+        <div class="tablist" role="tablist" aria-label="Configuration examples">
+          <button type="button" role="tab" id="tab-inline" aria-controls="panel-inline" aria-selected="true">Inline PURGE</button>
+          <button type="button" role="tab" id="tab-separate" aria-controls="panel-separate" aria-selected="false" tabindex="-1">Separate location</button>
+          <button type="button" role="tab" id="tab-generation" aria-controls="panel-generation" aria-selected="false" tabindex="-1">Generation keys and REFRESH</button>
+        </div>
+        <div role="tabpanel" id="panel-inline" aria-labelledby="tab-inline" tabindex="0">
+          <h4 class="panel-title">Inline PURGE</h4>
+          <p>The method is intercepted on the cache location itself and limited to the listed addresses.</p>
+          <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="nginx">events {}
+http {
+    upstream catalog_backend { server 127.0.0.1:8081; }
+    proxy_cache_path /var/cache/nginx keys_zone=main:10m;
+
+    server {
+        listen 127.0.0.1:8080;
+        server_name shop.example.com;
+
+        location / {
+            proxy_cache_purge PURGE from 127.0.0.1;
+            proxy_pass        http://catalog_backend;
+            proxy_cache       main;
+            proxy_cache_key   "$host$uri$is_args$args";
+            proxy_cache_valid 200 10m;
+            proxy_set_header  Host shop.example.com;
+            add_header        X-Cache-Status $upstream_cache_status always;
+        }
+    }
+}</code></pre></div>
+          <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="sh">curl -i -X PURGE \
+     -H 'Host: shop.example.com' \
+     'http://127.0.0.1:8080/images/logo.png'
+# 200 — entry purged
+# 200 + Cache-Purge-Code: no_match — no matching cache entry
+# 403 — client IP not in the allowed list</code></pre></div>
+        </div>
+        <div role="tabpanel" id="panel-separate" aria-labelledby="tab-separate" tabindex="0">
+          <h4 class="panel-title">Separate location</h4>
+          <p>A dedicated location captures the key from the URI. It needs no <code>proxy_pass</code> or <code>proxy_cache</code>.</p>
+          <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="nginx">events {}
+http {
+    upstream catalog_backend { server 127.0.0.1:8081; }
+    proxy_cache_path /var/cache/nginx keys_zone=main:10m;
+
+    server {
+        listen 127.0.0.1:8080;
+        server_name shop.example.com;
+
+        location / {
+            proxy_pass        http://catalog_backend;
+            proxy_cache       main;
+            proxy_cache_key   "$host$uri$is_args$args";
+            proxy_cache_valid 200 10m;
+            proxy_set_header  Host shop.example.com;
+            add_header        X-Cache-Status $upstream_cache_status always;
+        }
+
+        # Capture the cache key from the URI and pass it to the zone/key form.
+        # No proxy_pass or proxy_cache required in this location.
+        location ~ ^/purge(/.*) {
+            allow             127.0.0.1;
+            deny              all;
+            proxy_cache_purge main "$host$1$is_args$args";
+        }
+    }
+}</code></pre></div>
+        </div>
+        <div role="tabpanel" id="panel-generation" aria-labelledby="tab-generation" tabindex="0">
+          <h4 class="panel-title">Generation keys and REFRESH</h4>
+          <p>A product catalog with one namespace, PURGE that invalidates by generation, and a REFRESH endpoint that probes the origin with <code>HEAD</code>. Opt-in per location: bind <code>cache_purge_key</code> and use <code>$cache_purge_key</code> as the entire native cache key.</p>
+          <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="nginx">events {}
+http {
+    upstream catalog_backend { server 127.0.0.1:8081; }
+    proxy_cache_path /var/cache/nginx/catalog levels=1:2
+                     keys_zone=catalog:10m;
+    cache_purge_namespace catalog 1m /var/lib/nginx/cache-purge;
+
+    server {
+        listen 127.0.0.1:8080;
+        server_name shop.example.com;
+
+        location /products/ {
+            cache_purge_key   catalog "catalog:$request_uri";
+            proxy_cache_purge PURGE from 127.0.0.1;
+
+            proxy_pass        http://catalog_backend;
+            proxy_cache       catalog;
+            proxy_cache_key   $cache_purge_key;
+            proxy_cache_valid 200 10m;
+            proxy_cache_lock  on;
+
+            proxy_set_header  Host shop.example.com;
+
+            add_header        X-Cache-Status $upstream_cache_status always;
+        }
+
+        location = /admin/refresh {
+            allow                       127.0.0.1;
+            deny                        all;
+            cache_purge_key             catalog $http_x_cache_key;
+            proxy_cache_refresh         catalog $cache_purge_key;
+            cache_purge_refresh_profile /internal/cache-probe catalog:;
+            cache_purge_refresh_timeout 10s;
+        }
+
+        location = /internal/cache-probe {
+            internal;
+
+            proxy_pass                 http://catalog_backend$cache_purge_refresh_uri;
+            proxy_cache                off;
+
+            proxy_method               HEAD;
+            proxy_pass_request_headers off;
+            proxy_pass_request_body    off;
+            proxy_intercept_errors     off;
+            proxy_set_header           Host shop.example.com;
+            proxy_set_header           Authorization "";
+            proxy_set_header           Cookie "";
+            proxy_set_header           If-None-Match $cache_purge_refresh_etag;
+            proxy_set_header           If-Modified-Since
+                                       $cache_purge_refresh_last_modified;
+            proxy_connect_timeout      1s;
+            proxy_send_timeout         2s;
+            proxy_read_timeout         2s;
+        }
+    }
+}</code></pre></div>
+          <div class="code"><button class="copy" type="button">Copy</button><pre><code data-lang="sh"># Prime the cache, then check one product against the origin
+curl -i 'http://127.0.0.1:8080/products/42'
+curl -i -X REFRESH \
+     -H 'X-Cache-Key: catalog:/products/42' \
+     'http://127.0.0.1:8080/admin/refresh'
+
+# Discard the product immediately: 200 invalidated
+curl -i -X PURGE 'http://127.0.0.1:8080/products/42'
+
+# Check every cached product page
+curl -i -X REFRESH \
+     -H 'X-Cache-Key: catalog:/products/*' \
+     'http://127.0.0.1:8080/admin/refresh'
+curl -i -X REFRESH \
+     -H 'X-Cache-Key: catalog:/products/*' \
+     -H 'X-Cache-Purge-Cursor: &lt;next_cursor&gt;' \
+     'http://127.0.0.1:8080/admin/refresh'</code></pre></div>
+          <p class="after">Keep the namespace state directory outside cache and temporary directories, and keep it as long as the cache may exist.</p>
+        </div>
+      </div>
+      <p class="after">More: <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/EXAMPLES.md">all configuration examples</a> cover FastCGI, SCGI and uWSGI, partial keys, purge-all, response formats, Vary-aware purge and traffic classes.</p>
+
+      <h3>Directive reference</h3>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-dir">
+        <thead><tr><th scope="col">Syntax</th><th scope="col">Default</th><th scope="col">Context</th><th scope="col">Purpose</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" data-label="Syntax"><code>proxy_cache_purge on | off;</code><code>proxy_cache_purge &lt;method&gt; [purge_all] from all | &lt;cidr&gt; ...;</code><code>proxy_cache_purge &lt;zone&gt; "&lt;key_expression&gt;";</code><span class="dim">Same forms: <code>fastcgi_cache_purge</code>, <code>scgi_cache_purge</code>, <code>uwsgi_cache_purge</code></span></th><td data-label="Default">off</td><td data-label="Context">http, server, location</td><td data-label="Purpose">Turns on purging for a cache protocol. The inline form intercepts a method; the separate-location form purges a computed key. FastCGI, SCGI and uWSGI have the same three forms.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_response_type json | html | xml | text | none;</code></th><td data-label="Default">json</td><td data-label="Context">http, server, location</td><td data-label="Purpose">Format of successful PURGE bodies.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_background_queue on | off;</code></th><td data-label="Default">off</td><td data-label="Context">http</td><td data-label="Purpose">Defers wildcard and purge_all work to the queue and answers 202.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_queue_size &lt;number&gt;;</code></th><td data-label="Default">1024<br><span class="dim">min 1</span></td><td data-label="Context">http</td><td data-label="Purpose">Capacity for pending plus assigned tasks across all cache paths.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_thread_pool &lt;name&gt;;</code></th><td data-label="Default">default</td><td data-label="Context">http, server, location</td><td data-label="Purpose">Executor for accepted background tasks.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_batch_size &lt;number&gt;;</code></th><td data-label="Default">10<br><span class="dim">min 1, max 64</span></td><td data-label="Context">http</td><td data-label="Purpose">Tasks each worker processes between throttle pauses.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_throttle_ms &lt;time&gt;;</code></th><td data-label="Default">10ms<br><span class="dim">min 1ms</span></td><td data-label="Context">http</td><td data-label="Purpose">Delay between background task batches.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_queue_status &lt;cache_path&gt;;</code></th><td data-label="Default">not configured</td><td data-label="Context">location</td><td data-label="Purpose">JSON snapshot of queue, cleanup and HIT/MISS counters for one cache root.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_traffic_class $variable name [name [name]];</code></th><td data-label="Default">not configured</td><td data-label="Context">http</td><td data-label="Purpose">Splits the HIT/MISS counters by a variable, with up to three named classes.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_legacy_status on | off;</code></th><td data-label="Default">— (obsolete; ignored)</td><td data-label="Context">http</td><td data-label="Purpose">Obsolete. Accepted for migration, warns, and has no effect.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_vary_aware on | off;</code></th><td data-label="Default">off</td><td data-label="Context">http</td><td data-label="Purpose">Exact-key purges also remove every Vary and gzip variant of the key.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_namespace &lt;name&gt; &lt;size&gt; &lt;state-directory&gt;;</code></th><td data-label="Default">none</td><td data-label="Context">http</td><td data-label="Purpose">Declares a generation namespace and its state directory.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_key &lt;namespace&gt; "&lt;logical-key-expression&gt;";</code></th><td data-label="Default">none; inherited when configured</td><td data-label="Context">http, server, location</td><td data-label="Purpose">Binds a location to a namespace and exposes $cache_purge_key.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>proxy_cache_refresh &lt;zone&gt; "&lt;native-key-expression&gt;";</code></th><td data-label="Default">off</td><td data-label="Context">location</td><td data-label="Purpose">Creates a REFRESH endpoint for a proxy cache.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_refresh_profile &lt;internal-uri&gt; &lt;logical-key-prefix&gt;;</code></th><td data-label="Default">none</td><td data-label="Context">location</td><td data-label="Purpose">Maps a logical key to the origin URI that HEAD probes use.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_refresh_timeout &lt;time&gt;;</code></th><td data-label="Default">10s<br><span class="dim">range 1ms .. 1h</span></td><td data-label="Context">http, server, location</td><td data-label="Purpose">How long a REFRESH page may keep starting new work.</td></tr>
+          <tr><th scope="row" data-label="Syntax"><code>cache_purge_refresh_batch &lt;number&gt;;</code></th><td data-label="Default">32<br><span class="dim">range 1 .. 256</span></td><td data-label="Context">http, server, location</td><td data-label="Purpose">How many entries one REFRESH page may collect before it replies.</td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">Syntax, defaults and contexts are generated from <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md">DIRECTIVES.md</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="operate" aria-labelledby="operate-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="operate-h">Run it safely</h2>
+      <p>A purge endpoint deletes files under your cache root. Treat it like an admin interface.</p>
+    </header>
+    <div class="body">
+      <h3 class="g-first">Before you expose it</h3>
+      <ul class="plain">
+        <li>Restrict purge endpoints with <code>allow</code> and <code>deny</code>, or an authentication layer in front. Never expose them publicly.</li>
+        <li>Set <code>cache_purge_queue_size</code> for your traffic to bound shared memory under request floods.</li>
+        <li>Pair purge locations with <code>limit_req</code> to rate-limit purges independently of normal traffic.</li>
+        <li>Keep cache roots private and do not let untrusted writers into them. Descendant symlinks are skipped, but this is not a sandbox against moving an already-open directory.</li>
+      </ul>
+
+      <h3>Results a client should handle</h3>
+      <p>The HTTP status describes the request outcome, and <code>Cache-Purge-Code</code> identifies the module result. JSON bodies carry the same value in <code>code</code>, and every module response includes <code>Cache-Control: no-store</code>.</p>
+      <div class="tbl-wrap">
+      <table class="tbl tbl-plain tbl-codes">
+        <thead><tr><th scope="col">HTTP</th><th scope="col"><code>code</code></th><th scope="col">Meaning</th></tr></thead>
+        <tbody>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>purged</code></td><td data-label="Meaning">Matching files were deleted synchronously</td></tr>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>no_match</code></td><td data-label="Meaning">The synchronous operation found no matching entry</td></tr>
+          <tr><td data-label="HTTP">202</td><td data-label="code"><code>accepted</code></td><td data-label="Meaning">Physical cleanup was admitted or coalesced</td></tr>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>invalidated</code></td><td data-label="Meaning">Logical invalidation was published and cleanup admitted</td></tr>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>status</code></td><td data-label="Meaning">Aggregate status snapshot</td></tr>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>refresh_complete</code></td><td data-label="Meaning">REFRESH scan/page processing finished; inspect entry results</td></tr>
+          <tr><td data-label="HTTP">200</td><td data-label="code"><code>refresh_incomplete</code></td><td data-label="Meaning">REFRESH needs continuation or reached its time limit</td></tr>
+          <tr><td data-label="HTTP">400</td><td data-label="code"><code>invalid_selector</code></td><td data-label="Meaning">Selector exceeds the supported key length</td></tr>
+          <tr><td data-label="HTTP">400</td><td data-label="code"><code>invalid_cursor</code></td><td data-label="Meaning">REFRESH cursor is not a single 32-digit hexadecimal value</td></tr>
+          <tr><td data-label="HTTP">403</td><td data-label="code"><code>access_denied</code></td><td data-label="Meaning">Module access list rejected the client</td></tr>
+          <tr><td data-label="HTTP">405</td><td data-label="code"><code>method_not_allowed</code></td><td data-label="Meaning">Wrong method for a dedicated endpoint; <code>Allow</code> lists accepted methods</td></tr>
+          <tr><td data-label="HTTP">500</td><td data-label="code"><code>cache_unavailable</code></td><td data-label="Meaning">Cache configuration is unusable for this operation</td></tr>
+          <tr><td data-label="HTTP">500</td><td data-label="code"><code>key_mismatch</code></td><td data-label="Meaning">Native cache key violates the configured namespace contract</td></tr>
+          <tr><td data-label="HTTP">500</td><td data-label="code"><code>delete_failed</code></td><td data-label="Meaning">A synchronous deletion failed; partial deletion is possible</td></tr>
+          <tr><td data-label="HTTP">500</td><td data-label="code"><code>scan_failed</code></td><td data-label="Meaning">A synchronous PURGE or REFRESH scan failed; partial effects are possible</td></tr>
+          <tr><td data-label="HTTP">500</td><td data-label="code"><code>internal_error</code></td><td data-label="Meaning">Other module failure or an unknown internal result</td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p class="after">Upgrading from v2 or v3? JSON is now the default, a missing entry returns <code>200 no_match</code> instead of <code>412</code> or <code>404</code>, and <code>cache_purge_legacy_status</code> only warns. Read the <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/MIGRATION.md">migration notes</a>. Changes to the shared-memory layout need a full restart.</p>
+
+      <h3>Supported versions and security reports</h3>
+      <dl class="ledger">
+        <div class="row"><dt>Security fixes</dt><dd>Provided for 4.x, 3.x and 2.5.x. Versions before 2.5 are not supported.</dd></div>
+        <div class="row"><dt>Latest security fix</dt><dd>3.0.4 prevents symlink traversal during cache-tree walks (<a href="https://github.com/nginx-modules/ngx_cache_purge/pull/72">#72</a>). Its <a href="https://github.com/nginx-modules/ngx_cache_purge/releases/tag/3.0.4">release notes</a> track it as CVE-2026-108981. Read them for the details before you decide when to upgrade.</dd></div>
+        <div class="row"><dt>Report privately</dt><dd>Use the <a href="https://github.com/nginx-modules/ngx_cache_purge/security/advisories">GitHub private vulnerability reporting</a> page, not a public issue. Reports are acknowledged within 48 hours.</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="sec wrap" id="quality" aria-labelledby="quality-h">
+  <div class="sec-grid">
+    <header class="rail">
+      <h2 id="quality-h">How it is tested</h2>
+      <p>A passing job qualifies that source and build configuration. It does not cover every release in a series.</p>
+    </header>
+    <div class="body">
+      <dl class="ledger">
+        <div class="row"><dt>Integration suites</dt><dd>Seven container suites run on NGINX 1.30.8 and 1.31.10 on every commit check. Extended runs add 1.20.2, 1.26.3 and 1.28.3.</dd></div>
+        <div class="row"><dt>Boundary targets</dt><dd>NGINX 1.7.9, 1.7.11, 1.7.12, 1.11.4 and 1.11.5 exercise core API and lifecycle boundaries. They are not recommended deployment releases.</dd></div>
+        <div class="row"><dt>Sanitizers and leaks</dt><dd>AddressSanitizer and UBSan in pooled and incremental modes; Valgrind on code pull requests.</dd></div>
+        <div class="row"><dt>Static analysis</dt><dd>Cppcheck and Semgrep run as jobs of the main workflow. PVS-Studio is used under its open-source program.</dd></div>
+        <div class="row"><dt>Other platforms</dt><dd>Native macOS and Windows (MSVC, x64 and x86) jobs. POSIX is the primary target and Windows is experimental. VM and architecture jobs are report-only coverage.</dd></div>
+      </dl>
+      <p class="after">Details: <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/t/TESTING.md#compatibility-matrix">compatibility matrix</a>.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-grid">
+    <div>
+      <p class="foot-brand">ngx_cache_purge</p>
+      <p>BSD 2-clause license.<br>Copyright 2009 to 2014 FRiCKLE and Piotr Sikora.<br>Copyright 2016 to 2026 Denys Denysov.</p>
+      <p>NGINX is a trademark of F5, Inc.</p>
+    </div>
+    <div>
+      <p class="foot-h">Project</p>
+      <ul class="plain tight">
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge">Repository</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/releases">Releases</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/issues">Issues</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/SECURITY.md">Security policy</a></li>
+        <li><a href="llms.txt">llms.txt</a></li>
+        <li><a href="graph.jsonld">Structured data (JSON-LD)</a></li>
+      </ul>
+    </div>
+    <div>
+      <p class="foot-h">Documentation</p>
+      <ul class="plain tight">
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/DIRECTIVES.md">Directives</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/EXAMPLES.md">Examples</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/OPERATIONS.md">Operations</a></li>
+        <li><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/MIGRATION.md">Migration to v4</a></li>
+      </ul>
+    </div>
+    <div>
+      <p class="foot-h">README in your language</p>
+      <p class="langs"><a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.pt-BR.md" lang="pt-BR">Português (Brasil)</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.es.md" lang="es">Español</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.ru.md" lang="ru">Русский</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.fr.md" lang="fr">Français</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.ko.md" lang="ko">한국어</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.tr.md" lang="tr">Türkçe</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.id.md" lang="id">Bahasa Indonesia</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.zh-CN.md" lang="zh-CN">简体中文</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.de.md" lang="de">Deutsch</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.ja.md" lang="ja">日本語</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.pl.md" lang="pl">Polski</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.vi.md" lang="vi">Tiếng Việt</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.uk.md" lang="uk">Українська</a> <a href="https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/i18n/README.fa.md" lang="fa">فارسی</a></p>
+    </div>
+  </div>
+  <div class="wrap foot-note">
+    <p>This page summarizes the project documentation at tag 4.0.2, with docs at commit <a href="https://github.com/nginx-modules/ngx_cache_purge/commit/1f967df028bb05c7b68b346f8d7e9f631aea602a"><code>1f967df</code></a> (8 Dec 2026). The repository documentation is authoritative.</p>
+    <p>Static analysis courtesy of <a href="https://pvs-studio.com/en/pvs-studio/?utm_source=website&amp;utm_medium=github&amp;utm_campaign=open_source">PVS-Studio</a>. See also <a href="https://github.com/FRiCKLE/ngx_slowfs_cache">ngx_slowfs_cache</a> and <a href="https://github.com/wandenberg/nginx-selective-cache-purge-module">nginx-selective-cache-purge-module</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

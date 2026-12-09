@@ -1,0 +1,42 @@
+# ngx_cache_purge
+
+> NGINX module that removes entries from FastCGI, proxy, SCGI and uWSGI caches: exact-key PURGE, prefix purge with a trailing `*`, `purge_all`, an optional background cleanup queue and, in 4.x, generation-based invalidation and conditional REFRESH. BSD 2-clause license. Latest release: 4.0.2 (2026-11-29).
+
+This file describes the project site at https://nginx-modules.github.io/ngx_cache_purge/. It was generated from the repository documentation at commit 1f967df (8 Dec 2026). When it disagrees with the repository, the repository is right.
+
+Facts that are easy to get wrong:
+
+- Version lines differ. 3.x adds the background queue. 4.x returns JSON by default and answers a missing entry with `200 no_match`; its generation keys and REFRESH are explicit opt-ins. Since 2.5 a miss was `412`, not `404`, until 4.x replaced that with `200 no_match`.
+- `202 accepted` means a background cleanup was admitted, not that it finished. Files can still be served until the queue reaches them, and the queue is not durable.
+- `200 invalidated` means old entries are unreachable at once. Deleting their files is deferred.
+- REFRESH checks existing proxy-cache entries and may invalidate them. It does not fetch replacement bodies or extend expiry.
+- Distribution packages lag the releases: at the docs commit above, the newest module source in the Debian, Ubuntu and Alpine package lists is 3.0.4 and none ships 4.x. Check the module source version, not the package version.
+- Security fixes cover 4.x, 3.x and 2.5.x. Versions below 2.5 are unsupported.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/README.md): Overview, features, build and install
+- [Directives](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/DIRECTIVES.md): Syntax, defaults, contexts and limits of every directive
+- [Configuration examples](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/EXAMPLES.md): Inline and separate-location setups, partial keys, the background queue, purge_all, JSON responses, Vary-aware purge and a generation-key product catalog
+- [HTTP responses](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/HTTP_RESPONSES.md): Status codes, Cache-Purge-Code values and JSON bodies in v4
+- [Migrating to v4](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/MIGRATION.md): Queue and status changes, and migration from the original FRiCKLE module and from nginx-selective-cache-purge-module
+- [REFRESH](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/REFRESH.md): HTTP contract and operational limits of conditional REFRESH
+- [NGINX cache configuration](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/CACHE_CONFIGURATION.md): Cache storage, cache keys, freshness, locking and Vary settings that matter when purging
+- [Architecture](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/ARCHITECTURE.md): Execution ownership, the native cache loader and the execution model
+- [Operations](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/OPERATIONS.md): Generation-key invalidation, performance tuning, rollout checks, monitoring, troubleshooting, temporary directories and security
+- [Dynamic modules](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/BINARY_MODULES.md): Building against the exact NGINX version, what compatibility means, release archives and provenance
+- [Distribution packages](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/docs/DISTRIBUTIONS.md): Debian, Ubuntu and Alpine versions per release, and other packages and ports
+- [Testing](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/t/TESTING.md): Test suites, CI jobs, the compatibility matrix and release checks
+- [Security policy](https://raw.githubusercontent.com/nginx-modules/ngx_cache_purge/main/SECURITY.md): Supported versions and how to report a vulnerability
+
+## Project
+
+- [Project site](https://nginx-modules.github.io/ngx_cache_purge/): overview, an interactive demo of each purge mode and the release history from 2010
+- [Release notes](https://github.com/nginx-modules/ngx_cache_purge/releases): notes for every tag
+- [Source repository](https://github.com/nginx-modules/ngx_cache_purge): code, issues and pull requests
+- [Structured data](https://nginx-modules.github.io/ngx_cache_purge/graph.jsonld): schema.org JSON-LD graph of the releases, the directives and the Cache-Purge-Code values
+
+## Optional
+
+- [Original FRiCKLE repository](https://github.com/FRiCKLE/ngx_cache_purge): the upstream this project continues, last released as 2.3 in 2014
+- [Technical and historical notes](https://github.com/nginx-modules/ngx_cache_purge/tree/releases/stable-3.0#technical-and-historical-notes): background on the 3.x line, from the stable-3.0 branch README
