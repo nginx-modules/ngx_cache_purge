@@ -78,8 +78,11 @@
   </div>
 
   <figure class="stage">
-    <canvas id="scene" role="img" aria-label="A grid of 24 cache entries in four rows, one row per key prefix. A green beam strikes entries when you send a PURGE request below."></canvas>
-    <figcaption>Each block is a cache entry. Rows share a key prefix.</figcaption>
+    <div class="stage-art">
+      <img src="assets/hero.jpg" width="876" height="590" fetchpriority="high" decoding="async" alt="A green laser beam labelled PURGE shatters one block in a rack of cached entries.">
+      <span class="beam-glow" aria-hidden="true"></span>
+    </div>
+    <figcaption>One PURGE removes one cached entry. The demo below shows how the other modes differ.</figcaption>
   </figure>
 </section>
 
@@ -95,10 +98,12 @@
         <label class="mode"><input type="radio" name="mode" value="generation"><span class="m-name">Generation key</span><span class="m-desc">Make old entries unreachable at once; delete the files afterwards.</span></label>
         <label class="mode"><input type="radio" name="mode" value="namespace"><span class="m-name">Whole namespace</span><span class="m-desc"><code>purge_all</code> with generation keys: everything is unreachable at once.</span></label>
       </fieldset>
+      <p class="mode-desc" id="mode-desc"></p>
       <div class="demo-actions">
         <button type="button" id="go" class="btn primary">Send PURGE</button>
         <button type="button" id="reset" class="btn">Refill cache</button>
       </div>
+      <p class="motion-note" id="motion-note" hidden>Your system asks for reduced motion, so the demo skips its animation. <button type="button" id="motion-toggle" class="linkbtn" aria-pressed="false">Play the animation anyway</button></p>
     </div>
     <figure class="demo-stage">
       <canvas id="scene-demo" aria-hidden="true"></canvas>

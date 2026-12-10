@@ -43,8 +43,7 @@
     }
   };
 
-  /* The same state is drawn on every canvas: the one in the hero and the one next to the
-   * controls. `ctx` and `G` always refer to the scene being laid out or drawn right now. */
+  /* The demo canvas is the only scene. The hero is a picture. `ctx` and `G` always refer to the scene being laid out or drawn right now. */
   var scenes = [];
   var ctx = null;
   var elGo = $('#go'), elReset = $('#reset');
@@ -59,6 +58,7 @@
   var tweens = [], parts = [];
   var raf = 0, last = 0, epoch = 0, running = false, refilling = false;
   var CANCELLED = { cancelled: true };
+  var playAnyway = false;
 
   function makeCubes() {
     cubes = [];
@@ -601,6 +601,8 @@
 
   function idle() {
     var m = currentMode();
+    var md = $('#mode-desc'), cur = $('input[name="mode"]:checked');
+    if (md && cur) { var d = cur.parentNode.querySelector('.m-desc'); md.innerHTML = d ? d.innerHTML : ''; }
     tClear();
     tLine('$ ' + MODES[m].cmd);
     tLine('');
@@ -624,7 +626,7 @@
   }
 
   function initDemo() {
-    ['scene', 'scene-demo'].forEach(function (id) {
+    ['scene-demo'].forEach(function (id) {
       var c = doc.getElementById(id), x = c && c.getContext ? c.getContext('2d') : null;
       if (x) scenes.push({ canvas: c, ctx: x, G: { W: 1, H: 1, dpr: 1, tw: 1, ch: 1, ox: 0, oy: 0 }, visible: true });
     });
@@ -660,8 +662,29 @@
       doc.addEventListener('visibilitychange', function () { if (!doc.hidden) kick(); });
       if (doc.fonts && doc.fonts.ready) doc.fonts.ready.then(kick);
     }
+    /* A system that asks for reduced motion (some remote desktops and power-saving modes do, without
+     * the person knowing) would otherwise get a demo with no visible animation and no hint why. */
+    var mnote = $('#motion-note'), mbtn = $('#motion-toggle');
+    function syncMotion() {
+      var sys = !!(mqReduce && mqReduce.matches);
+      reduce = sys && !playAnyway;
+      if (mnote) mnote.hidden = !sys;
+      if (mbtn) {
+        mbtn.setAttribute('aria-pressed', playAnyway ? 'true' : 'false');
+        mbtn.textContent = playAnyway ? 'Respect my system setting' : 'Play the animation anyway';
+      }
+      kick();
+    }
+    try { playAnyway = window.localStorage.getItem('ngx-play-anyway') === '1'; } catch (e) { /* storage can be blocked */ }
+    if (mbtn) mbtn.addEventListener('click', function () {
+      playAnyway = !playAnyway;
+      try { window.localStorage.setItem('ngx-play-anyway', playAnyway ? '1' : '0'); } catch (e) { /* ignore */ }
+      syncMotion();
+      if (playAnyway) setMode(currentMode(), false);   /* show the fly-in right away */
+    });
+    syncMotion();
     if (mqReduce) {
-      var onMq = function (e) { reduce = e.matches; kick(); };
+      var onMq = function () { syncMotion(); };
       if (mqReduce.addEventListener) mqReduce.addEventListener('change', onMq);
       else if (mqReduce.addListener) mqReduce.addListener(onMq);
     }

@@ -90,7 +90,12 @@ pre code { font-size: inherit; color: inherit; background: none; border: 0; padd
 .facts dd { margin: 2px 0 0; font-size: .95rem; }
 
 .stage { margin: 0; }
-.stage canvas { display: block; width: 100%; aspect-ratio: 10 / 7; }
+.stage-art { position: relative; -webkit-mask-image: radial-gradient(ellipse 80% 82% at 52% 48%, #000 55%, transparent 100%); mask-image: radial-gradient(ellipse 80% 82% at 52% 48%, #000 55%, transparent 100%); }
+.stage-art img { display: block; width: 100%; height: auto; }
+/* A soft pulse where the beam meets the block (about 48.6% / 51.4% of the picture). */
+.beam-glow { position: absolute; left: 48.6%; top: 51.4%; width: 26%; aspect-ratio: 1; transform: translate(-50%, -50%); border-radius: 50%; background: radial-gradient(circle, rgba(200,255,210,.6), rgba(60,255,110,.2) 38%, transparent 68%); mix-blend-mode: screen; pointer-events: none; animation: glow 2.4s ease-in-out infinite; }
+@keyframes glow { 0%, 100% { opacity: .35; transform: translate(-50%, -50%) scale(.85); } 50% { opacity: 1; transform: translate(-50%, -50%) scale(1.08); } }
+@media (prefers-reduced-motion: reduce) { .beam-glow { animation: none; opacity: .7; } }
 .stage figcaption { margin-top: 6px; color: var(--text-3); font-size: .85rem; text-align: right; }
 
 /* ---------- demo ---------- */
@@ -109,6 +114,10 @@ pre code { font-size: inherit; color: inherit; background: none; border: 0; padd
 .mode:has(input:focus-visible) { outline: 2px solid var(--laser); outline-offset: 2px; }
 .m-name { font-weight: 600; }
 .m-desc { color: var(--text-2); font-size: .9rem; line-height: 1.5; }
+.mode-desc { display: none; }
+.motion-note { margin: 12px 0 0; color: var(--text-2); font-size: .88rem; line-height: 1.5; }
+.linkbtn { background: none; border: 0; padding: 0; color: var(--laser); text-decoration: underline; text-underline-offset: 3px; font: inherit; cursor: pointer; }
+.linkbtn:focus-visible { outline: 2px solid var(--laser); outline-offset: 2px; }
 .demo-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0 0; }
 .gauges { position: absolute; left: 20px; bottom: 14px; display: flex; gap: 28px; margin: 0; }
 .gauges dt { color: var(--text-3); font-size: .85rem; }
@@ -226,7 +235,7 @@ details.more[open] summary { color: var(--green-ink); }
 .js .panel-title { display: none; }
 
 /* Without script: no tab strip, no demo, no copy or try buttons. */
-.no-js .tablist, .no-js .try, .no-js .copy, .no-js .demo, .no-js .stage { display: none; }
+.no-js .tablist, .no-js .try, .no-js .copy, .no-js .demo { display: none; }
 .no-js .hero { grid-template-columns: 1fr; }
 .no-js .code pre { padding-right: 18px; }
 [role="tabpanel"][hidden] { display: none; }
@@ -244,8 +253,17 @@ details.more[open] summary { color: var(--green-ink); }
 @media (max-width: 960px) {
   .hero { grid-template-columns: 1fr; padding-block: 32px 8px; }
   .hero h1 { font-size: clamp(2rem, 9vw, 3.4rem); }
-  .demo-box { grid-template-columns: 1fr; grid-template-areas: "stage" "controls" "term" "notes"; }
-  .demo-stage { border-left: 0; border-bottom: 1px solid var(--rule); }
+  /* One column: controls, then the stage right under the Send button, so a click and its effect
+   * are on the same screen. The mode list shrinks to chips; the chosen mode's text sits below. */
+  .demo-box { grid-template-columns: 1fr; grid-template-areas: "controls" "stage" "term" "notes"; }
+  .demo-stage { border-left: 0; border-top: 1px solid var(--rule); }
+  .modes { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mode { position: relative; display: block; padding: 7px 12px; border-color: var(--rule); }
+  .mode input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+  .mode:has(input:checked) { border-color: var(--laser); }
+  .m-desc { display: none; }
+  .mode-desc { display: block; margin: 12px 0 0; min-height: 3em; color: var(--text-2); font-size: .9rem; line-height: 1.5; }
+  .demo-actions { margin-top: 12px; }
   .term { border-left: 0; }
   .demo-controls { padding-bottom: 20px; }
   .demo-notes { padding-top: 18px; border-top: 1px solid var(--rule); }
@@ -267,6 +285,8 @@ details.more[open] summary { color: var(--green-ink); }
   .brand span { display: none; }
   .facts { grid-template-columns: 1fr; }
   .demo-controls, .term { padding-inline: 16px; }
+  /* The counters sit under the canvas instead of over the blocks. */
+  .gauges { position: static; padding: 8px 16px 12px; }
   .demo-notes { padding-inline: 16px; }
   .term { white-space: pre-wrap; overflow-wrap: anywhere; }
   .ledger .row { grid-template-columns: 1fr; }
