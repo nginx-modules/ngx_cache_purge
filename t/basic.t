@@ -661,3 +661,119 @@ no cache configured for this location
 ["if-refresh", qr/"result":"kept"/, qr/405/]
 --- no_error_log
 [alert]
+
+=== TEST 26: PURGE of an upstream error kept only in the keys zone (error_page) removes it
+--- http_config eval: $::HttpConfig
+--- config
+    location /cache {
+        proxy_pass http://backend/origin$is_args$args;
+        proxy_cache cache_zone;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 1m;
+        proxy_cache_valid any 1m;
+        proxy_intercept_errors on;
+        error_page 404 = @fallback;
+        proxy_cache_purge PURGE from 127.0.0.1;
+    }
+    location @fallback {
+        return 200 "fallback";
+    }
+    location /origin {
+        if ($arg_up = 1) {
+            return 200 "origin";
+        }
+        return 404 "missing";
+    }
+--- request eval
+["GET /cache/err26?up=0", "GET /cache/err26?up=1", "PURGE /cache/err26", "GET /cache/err26?up=1"]
+--- error_code eval
+[200, 200, 200, 200]
+--- response_body eval
+["fallback", "fallback", qr/"code":"purged"/, "origin"]
+--- no_error_log
+cache open returned
+[alert]
+
+=== TEST 27: a purged cached-error node is a miss on the next PURGE
+--- http_config eval: $::HttpConfig
+--- config
+    location /cache {
+        proxy_pass http://backend/origin;
+        proxy_cache cache_zone;
+        proxy_cache_key "$uri";
+        proxy_cache_valid any 1m;
+        proxy_intercept_errors on;
+        error_page 404 = @fallback;
+        proxy_cache_purge PURGE from 127.0.0.1;
+    }
+    location @fallback {
+        return 200 "fallback";
+    }
+    location /origin {
+        return 404 "missing";
+    }
+--- request eval
+["GET /cache/err27", "PURGE /cache/err27", "PURGE /cache/err27"]
+--- error_code eval
+[200, 200, 200]
+--- response_body eval
+["fallback", qr/"code":"purged"/, qr/"code":"no_match"/]
+--- no_error_log
+cache open returned
+[alert]
+
+=== TEST 28: PURGE of a cached 502 (memory-only error node without error_page)
+--- http_config eval: $::HttpConfig
+--- config
+    location /cache {
+        proxy_pass http://127.0.0.1:1/;
+        proxy_cache cache_zone;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 502 1m;
+        proxy_cache_purge PURGE from 127.0.0.1;
+    }
+--- request eval
+["GET /cache/err28", "PURGE /cache/err28", "PURGE /cache/err28"]
+--- error_code eval
+[502, 200, 200]
+--- response_body eval
+[qr/502/, qr/"code":"purged"/, qr/"code":"no_match"/]
+--- no_error_log
+cache open returned
+[alert]
+
+=== TEST 29: PURGE of an expired file that sits under a cached error also removes the file
+--- http_config eval: $::HttpConfig
+--- config
+    location /cache {
+        proxy_pass http://backend/origin$is_args$args;
+        proxy_cache cache_zone;
+        proxy_cache_key "$uri";
+        proxy_cache_valid 200 1s;
+        proxy_cache_valid any 1m;
+        proxy_cache_use_stale http_502;
+        proxy_intercept_errors on;
+        error_page 404 = @fallback;
+        proxy_cache_purge PURGE from 127.0.0.1;
+    }
+    location @fallback {
+        return 200 "fallback";
+    }
+    location /origin {
+        if ($arg_up = 1) {
+            return 200 "origin";
+        }
+        if ($arg_up = 2) {
+            return 502;
+        }
+        return 404 "missing";
+    }
+--- request eval
+["GET /cache/err29?up=1", "GET /cache/err29?up=0", "PURGE /cache/err29", "GET /cache/err29?up=2"]
+--- wait: 2
+--- error_code eval
+[200, 200, 200, 502]
+--- response_body eval
+["origin", "fallback", qr/"code":"purged"/, qr/502/]
+--- no_error_log
+cache open returned

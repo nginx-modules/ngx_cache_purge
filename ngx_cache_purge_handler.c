@@ -540,14 +540,65 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
 
 /* -- file cache purge --------------------------------------------------- */
 
-ngx_int_t
-ngx_http_file_cache_purge(ngx_http_request_t *r)
+/*
+ * nginx can keep an upstream error (an intercepted status with error_page, or
+ * a cached 502/504) as a state of the node in the keys zone.  While it is
+ * valid, ngx_http_file_cache_open() returns that status (c->error) instead of
+ * looking at the file, which may still exist from before the error was cached.
+ * Drop the error state so the node is an ordinary one again; the caller opens
+ * it a second time and purges whatever file is left.  ngx_http_file_cache_free()
+ * copies c->error back into the node when the request ends, so the
+ * request-side copy is cleared as well.
+ */
+static ngx_int_t
+ngx_http_cache_purge_clear_error(ngx_http_request_t *r)
 {
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
     ngx_int_t               rc;
 
-    switch (ngx_http_file_cache_open(r)) {
+    c     = r->cache;
+    cache = c->file_cache;
+    rc    = NGX_DECLINED;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    if (c->node->error) {
+        c->node->error      = 0;
+        c->node->valid_sec  = 0;
+        c->node->valid_msec = 0;
+        rc = NGX_OK;
+    }
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    c->error = 0;
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_file_cache_purge(ngx_http_request_t *r)
+{
+    ngx_http_file_cache_t  *cache;
+    ngx_http_cache_t       *c;
+    ngx_int_t               rc, orc, noent;
+
+    /* result when no file is found: an invalidated error node still counts */
+    noent = NGX_DECLINED;
+
+    orc = ngx_http_file_cache_open(r);
+
+    if (r->cache->error != 0 && orc == (ngx_int_t) r->cache->error) {
+        if (ngx_http_cache_purge_clear_error(r) == NGX_OK) {
+            noent = NGX_OK;
+        }
+
+        orc = ngx_http_file_cache_open(r);
+    }
+
+    switch (orc) {
     case NGX_OK:
     case NGX_HTTP_CACHE_STALE:
 # if (nginx_version >= 8001) \
@@ -557,7 +608,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         break;
 
     case NGX_DECLINED:
-        return NGX_DECLINED;
+        return noent;
 
 # if (NGX_HAVE_FILE_AIO)
     case NGX_AGAIN:
@@ -575,7 +626,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 
     if (!c->node->exists) {
         ngx_shmtx_unlock(&cache->shpool->mutex);
-        return NGX_DECLINED;
+        return noent;
     }
 
 # if (nginx_version >= 1000001)
