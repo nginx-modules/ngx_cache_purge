@@ -2339,7 +2339,7 @@ subtest 'traffic class HIT/MISS counters are subsets of the totals' => sub {
         my $t = $totals->();
         ($t->{hit} + $t->{miss}) - ($before->{hit} + $before->{miss}) == $counted;
     }, 'counted requests were not observed');
-    my ($v, $c) = class_status($s);
+    ($v, $c) = class_status($s);
     for my $name (qw(bot human)) {
         is($c->{$name}{hit},  $seen{$name}{HIT}  || 0, "$name HIT count");
         is($c->{$name}{miss}, $seen{$name}{MISS} || 0, "$name MISS count");
