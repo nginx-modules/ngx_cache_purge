@@ -88,11 +88,6 @@ typedef struct {
 
 /* One bounded batch per worker; additional HTTP requests wait without I/O. */
 #if (NGX_HTTP_PROXY)
-static ngx_uint_t
-ngx_http_cache_refresh_canonical(ngx_http_cache_refresh_scan_t *scan,
-    ngx_str_t *path);
-#endif
-#if (NGX_HTTP_PROXY)
 static void
 ngx_http_cache_refresh_collect(void *data, ngx_str_t *path);
 #endif
@@ -209,37 +204,6 @@ ngx_http_cache_refresh_handler(ngx_http_request_t *r)
 }
 
 
-/* Admit only the canonical native hash path: at most one record per cursor. */
-static ngx_uint_t
-ngx_http_cache_refresh_canonical(ngx_http_cache_refresh_scan_t *scan,
-    ngx_str_t *path)
-{
-    size_t i, level, offset, tail;
-    u_char *hash;
-
-    if (path->len != scan->path.name.len + 1 + scan->path.len + 32) {
-        return 0;
-    }
-    hash = path->data + path->len - 32;
-    offset = scan->path.name.len + 1;
-    tail = 32;
-    for (i = 0; i < NGX_MAX_PATH_LEVEL; i++) {
-        level = scan->path.level[i];
-        if (level == 0) {
-            break;
-        }
-        tail -= level;
-        if (ngx_memcmp(path->data + offset, hash + tail, level)
-            || path->data[offset + level] != '/')
-        {
-            return 0;
-        }
-        offset += level + 1;
-    }
-    return 1;
-}
-
-
 static void
 ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
 {
@@ -254,7 +218,7 @@ ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
 
     if (!ngx_http_cache_purge_is_cache_file(path)
         || ngx_http_cache_purge_is_protected_path(walk, path)
-        || !ngx_http_cache_refresh_canonical(scan, path))
+        || !ngx_http_cache_purge_is_hashed_path(&scan->path, path))
     {
         return;
     }

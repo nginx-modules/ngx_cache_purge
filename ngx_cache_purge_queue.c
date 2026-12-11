@@ -554,6 +554,84 @@ ngx_http_cache_purge_thread_done(ngx_event_t *ev)
 
 /* -- queue operations --------------------------------------------------- */
 
+/* Lock-free: path records are published with a barrier and never removed. */
+ngx_http_cache_purge_path_t *
+ngx_http_cache_purge_path_find(ngx_http_cache_purge_queue_t *queue,
+    ngx_str_t *name)
+{
+    ngx_http_cache_purge_path_t  *path;
+    size_t                        len;
+
+    len = ngx_http_cache_purge_path_length(name);
+    for (path = queue->paths; path != NULL; path = path->next) {
+        if (path->name.len == len
+            && ngx_http_cache_purge_path_equal(path->name.data, name->data,
+                                               len))
+        {
+            return path;
+        }
+    }
+
+    return NULL;
+}
+
+
+/* The zone lock is held.  Active work retains its admission credit until
+ * final completion. */
+ngx_http_cache_purge_queue_item_t *
+ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
+    ngx_http_cache_purge_path_t *path, ngx_str_t *lookup, uint32_t hash,
+    ngx_flag_t purge_all, ngx_str_t *pool_name,
+    ngx_http_cache_purge_protection_t *protection)
+{
+    ngx_http_cache_purge_queue_item_t  *item;
+    u_char                            *p;
+
+    if (queue->size + queue->running >= queue->max_size) {
+        return NULL;
+    }
+
+    item = ngx_slab_calloc_locked(queue->shpool, sizeof(*item) + lookup->len
+                                                 + 1 + pool_name->len);
+    if (item == NULL) {
+        return NULL;
+    }
+
+    item->path = path;
+    item->protection = protection;
+    item->node.node.key = hash;
+    item->purge_all = purge_all;
+    p = (u_char *) (item + 1);
+    ngx_memcpy(p, lookup->data, lookup->len);
+    p[lookup->len] = '\0';
+    item->node.str.data = p;
+    item->node.str.len = lookup->len;
+    item->pool_name.data = p + lookup->len + 1;
+    item->pool_name.len = pool_name->len;
+    ngx_memcpy(item->pool_name.data, pool_name->data, pool_name->len);
+
+    return item;
+}
+
+
+/* The zone lock is held. */
+void
+ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
+    ngx_http_cache_purge_queue_item_t *item)
+{
+    item->enqueued_at = ngx_current_msec;
+    ngx_rbtree_insert(&item->path->rbtree, &item->node.node);
+    ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_ENQUEUED, 1);
+    ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_ENQUEUED_FULL,
+                                  item->purge_all);
+    if (ngx_queue_empty(&queue->pending)) {
+        queue->oldest = item->enqueued_at;
+    }
+    ngx_queue_insert_tail(&queue->pending, &item->link);
+    queue->size++;
+}
+
+
 # if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
 
 
@@ -570,7 +648,6 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
     uint32_t                           hash;
     size_t                             key_len;
     ngx_str_t                          lookup_key;
-    u_char                            *p;
     u_char                             index[NGX_CACHE_PURGE_KEY_MAX_LEN + 1];
     ngx_int_t                          rc;
 
@@ -606,14 +683,7 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
     if (!ngx_shmtx_trylock(&queue->shpool->mutex)) {
         return NGX_AGAIN;
     }
-    for (path = queue->paths; path != NULL; path = path->next) {
-        if (path->name.len == ngx_http_cache_purge_path_length(&cache->path->name)
-            && ngx_http_cache_purge_path_equal(path->name.data,
-                                    cache->path->name.data, path->name.len))
-        {
-            break;
-        }
-    }
+    path = ngx_http_cache_purge_path_find(queue, &cache->path->name);
     if (path == NULL) {
         ngx_shmtx_unlock(&queue->shpool->mutex);
         return NGX_AGAIN;
@@ -647,14 +717,10 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    /* Active work retains its admission credit until final completion. */
-    if (queue->size + queue->running >= queue->max_size) {
-        ngx_shmtx_unlock(&queue->shpool->mutex);
-        return NGX_AGAIN;
-    }
-
-    item = ngx_slab_calloc_locked(queue->shpool, sizeof(*item) + key_len + 1
-                                              + cplcf->thread_pool_name.len);
+    item = ngx_http_cache_purge_queue_item_alloc(queue, path, &lookup_key,
+                                                 hash, purge_all,
+                                                 &cplcf->thread_pool_name,
+                                                 cmcf->protection);
     if (item == NULL) {
         ngx_shmtx_unlock(&queue->shpool->mutex);
         return NGX_AGAIN;
@@ -667,34 +733,9 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
             ngx_shmtx_unlock(&queue->shpool->mutex);
             return rc;
         }
-    }
-    item->path = path;
-    item->protection = cmcf->protection;
-    item->node.node.key = hash;
-    item->purge_all = purge_all;
-    item->enqueued_at = ngx_current_msec;
-    p = (u_char *) (item + 1);
-    if (key_len != 0) {
-        ngx_memcpy(p, lookup_key.data, key_len);
-    }
-    p[key_len] = '\0';
-    item->node.str.data = p;
-    item->node.str.len = key_len;
-    item->pool_name.data = p + key_len + 1;
-    item->pool_name.len = cplcf->thread_pool_name.len;
-    ngx_memcpy(item->pool_name.data, cplcf->thread_pool_name.data,
-               item->pool_name.len);
-    ngx_rbtree_insert(&path->rbtree, &item->node.node);
-    ngx_http_cache_purge_stat_add(path, NGX_PURGE_ENQUEUED, 1);
-    ngx_http_cache_purge_stat_add(path, NGX_PURGE_ENQUEUED_FULL, purge_all);
-    if (cplcf->namespace != NULL) {
         ngx_http_cache_purge_stat_add(path, NGX_PURGE_INVALIDATED, 1);
     }
-    if (ngx_queue_empty(&queue->pending)) {
-        queue->oldest = item->enqueued_at;
-    }
-    ngx_queue_insert_tail(&queue->pending, &item->link);
-    queue->size++;
+    ngx_http_cache_purge_queue_item_link(queue, item);
     ngx_shmtx_unlock(&queue->shpool->mutex);
     return NGX_OK;
 }
@@ -964,13 +1005,9 @@ ngx_http_cache_purge_path_get(ngx_http_cache_purge_queue_t *queue,
         return NULL;
     }
 
-    for (path = queue->paths; path != NULL; path = path->next) {
-        if (path->name.len == len
-            && ngx_http_cache_purge_path_equal(path->name.data,
-                                              name->data, len))
-        {
-            return path;
-        }
+    path = ngx_http_cache_purge_path_find(queue, name);
+    if (path != NULL) {
+        return path;
     }
 
     align = ngx_max(ngx_cacheline_size, 64);
@@ -1144,7 +1181,6 @@ ngx_http_cache_purge_log(ngx_http_request_t *r)
 {
     ngx_http_cache_purge_main_conf_t  *cmcf;
     ngx_http_cache_purge_path_t       *path;
-    ngx_str_t                        *name;
     ngx_uint_t                        status;
     ngx_int_t                         cls;
 
@@ -1161,22 +1197,18 @@ ngx_http_cache_purge_log(ngx_http_request_t *r)
     if (cmcf->queue == NULL) {
         return NGX_OK;
     }
-    name = &r->cache->file_cache->path->name;
-    for (path = cmcf->queue->paths; path != NULL; path = path->next) {
-        if (path->name.len == ngx_http_cache_purge_path_length(name)
-            && ngx_http_cache_purge_path_equal(path->name.data, name->data,
-                                               path->name.len))
-        {
-            ngx_http_cache_purge_stat_add(path, status == NGX_HTTP_CACHE_HIT
-                                              ? NGX_PURGE_HIT : NGX_PURGE_MISS, 1);
-            cls = ngx_http_cache_purge_traffic_class(r, cmcf);
-            if (cls >= 0) {
-                ngx_http_cache_purge_stat_add(path,
-                    NGX_PURGE_CLASS_BASE + 2 * (ngx_uint_t) cls
-                    + (status == NGX_HTTP_CACHE_HIT ? 0 : 1), 1);
-            }
-            break;
-        }
+    path = ngx_http_cache_purge_path_find(cmcf->queue,
+                                          &r->cache->file_cache->path->name);
+    if (path == NULL) {
+        return NGX_OK;
+    }
+    ngx_http_cache_purge_stat_add(path, status == NGX_HTTP_CACHE_HIT
+                                      ? NGX_PURGE_HIT : NGX_PURGE_MISS, 1);
+    cls = ngx_http_cache_purge_traffic_class(r, cmcf);
+    if (cls >= 0) {
+        ngx_http_cache_purge_stat_add(path,
+            NGX_PURGE_CLASS_BASE + 2 * (ngx_uint_t) cls
+            + (status == NGX_HTTP_CACHE_HIT ? 0 : 1), 1);
     }
     return NGX_OK;
 }

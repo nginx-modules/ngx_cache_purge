@@ -41,16 +41,30 @@ int main(void)
     valid_entry(&path, 8);
     assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == 0);
     assert(ctx.entry_key_len == 8 && ctx.header.etag_len == NGX_HTTP_CACHE_ETAG_LEN);
-    for (i = 1; i <= 3; i++) {
-        valid_entry(&path, 8);
+    assert(reads == 1);
+    for (i = 1; i <= 2; i++) {
+        valid_entry(&path, 8192);
         short_read = i;
         before = closes;
         assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == NGX_DECLINED);
         assert(closes == before + 1 && ctx.entry_key_len == 0);
-        valid_entry(&path, 8);
+        valid_entry(&path, 8192);
         fail_read = i;
         assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == NGX_ERROR);
     }
+    valid_entry(&path, 8);
+    fail_read = 1;
+    assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == NGX_ERROR);
+    valid_entry(&path, 8);
+    length = sizeof(header) + 6 + 8 + 1;
+    short_read = 1;
+    assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == NGX_DECLINED);
+    valid_entry(&path, 512);
+    assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == 0);
+    assert(ctx.entry_key_len == 512 && reads == 1);
+    valid_entry(&path, 513);
+    assert(ngx_http_cache_purge_read_key(&ctx, &path, 0) == 0);
+    assert(ctx.entry_key_len == 513 && reads == 2);
     for (i = 0; i < 8; i++) {
         valid_entry(&path, 8);
         memcpy(&header, contents, sizeof(header));

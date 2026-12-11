@@ -59,7 +59,8 @@ sub function {
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
                  (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
-                    ngx_http_cache_purge_(?:path|stats)_t\s+\*)\n
+                    ngx_http_cache_purge_(?:path|stats|queue_item)_t\s+\*|
+                    ngx_http_file_cache_node_t\s+\*)\n
                  ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
         or die "missing function: $name";
     return "$1\n\n";
@@ -233,8 +234,9 @@ subtest 'pending/running deduplication, admission, metrics and recovery' => sub 
     $code .= join("\n", map { platform_function($_) }
                   qw(path_separator path_char path_min_length));
     $code .= join("\n", map { function($_) }
-                  qw(path_equal path_length path_get age stats stat_add
-                     recover enqueue process_queue queue_status_snapshot probe_credit));
+                  qw(path_equal path_length path_find path_get age stats stat_add
+                     queue_item_alloc queue_item_link recover enqueue
+                     process_queue queue_status_snapshot probe_credit));
     $code .= fixture('queue_state_main');
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/queue.c", $code);
@@ -384,7 +386,8 @@ subtest 'native protocol and cache metadata layout' => sub {
                 =~ /(ngx_int_t\nngx_hextoi\(.*?\n})/s;
     die 'missing core hexadecimal parser' unless defined $hex;
     write_file("$tmp/metadata.c", fixture('cache_layout_metadata_check')
-               . $hex . "\n" . function('invalidate_node')
+               . $hex . "\n" . function('md5_decode') . function('cache_node')
+               . function('cache_node_clear') . function('invalidate_node')
                . fixture('cache_layout_metadata_main'));
     run(@cc, @inc, "$tmp/metadata.c", '-o', "$tmp/metadata");
     run("$tmp/metadata");

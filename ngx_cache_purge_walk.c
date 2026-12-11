@@ -407,6 +407,40 @@ ngx_http_cache_purge_skip_protected_dir(ngx_http_cache_purge_walk_ctx_t *ctx,
     return NGX_OK;
 }
 
+ngx_uint_t
+ngx_http_cache_purge_is_hashed_path(ngx_path_t *path, ngx_str_t *file)
+{
+    size_t   i, level, offset, tail;
+    u_char  *hash;
+
+    if (file->len != path->name.len + 1 + path->len + 32) {
+        return 0;
+    }
+
+    hash = file->data + file->len - 32;
+    offset = path->name.len + 1;
+    tail = 32;
+
+    for (i = 0; i < NGX_MAX_PATH_LEVEL; i++) {
+        level = path->level[i];
+        if (level == 0) {
+            break;
+        }
+
+        tail -= level;
+        if (ngx_memcmp(file->data + offset, hash + tail, level) != 0
+            || file->data[offset + level] != '/')
+        {
+            return 0;
+        }
+
+        offset += level + 1;
+    }
+
+    return 1;
+}
+
+
 /* Cache filenames have 32 hex digits; temporary filenames do not. */
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path)
@@ -451,10 +485,10 @@ ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_file_info_t                 info;
     ngx_http_file_cache_header_t   *h;
     ngx_md5_t                       md5;
-    u_char                          marker[NGX_CACHE_PURGE_KEY_HDR_OFFSET];
+    u_char                          head[NGX_CACHE_PURGE_KEY_HEAD];
     u_char                          hash[NGX_HTTP_CACHE_KEY_LEN], hex[32];
     ssize_t                         n, result;
-    size_t                          size;
+    size_t                          size, need, have;
     const char                     *failed_op;
 
     ctx->entry_key_len = 0;
@@ -481,15 +515,17 @@ ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
     }
 
     h = &ctx->header;
-    n = ngx_read_file(&file, (u_char *) h, sizeof(*h), 0);
-    if (n != (ssize_t) sizeof(*h)) {
-        if (n == NGX_ERROR) {
-            result = NGX_ERROR;
-        }
+    n = ngx_read_file(&file, head, sizeof(head), 0);
+    if (n == NGX_ERROR) {
+        result = NGX_ERROR;
         goto done;
     }
+    if (n < (ssize_t) sizeof(*h)) {
+        goto done;
+    }
+    ngx_memcpy(h, head, sizeof(*h));
 
-    size = sizeof(*h) + sizeof(marker);
+    size = sizeof(*h) + NGX_CACHE_PURGE_KEY_HDR_OFFSET;
     if (h->header_start < size + 1
         || h->header_start - size - 1 > NGX_CACHE_PURGE_ENTRY_KEY_MAX
         || h->body_start < h->header_start
@@ -508,23 +544,31 @@ ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
         goto done;
     }
 
-    n = ngx_read_file(&file, marker, sizeof(marker), sizeof(*h));
-    if (n != sizeof(marker) || ngx_memcmp(marker, "\nKEY: ", sizeof(marker))) {
-        if (n == NGX_ERROR) {
-            result = NGX_ERROR;
-        }
+    need = h->header_start;
+    have = ngx_min((size_t) n, need);
+    if ((have < need && (size_t) n < sizeof(head))
+        || ngx_memcmp(head + sizeof(*h), "\nKEY: ",
+                      NGX_CACHE_PURGE_KEY_HDR_OFFSET))
+    {
         goto done;
     }
 
-    ctx->entry_key_len = h->header_start - size - 1;
-    n = ngx_read_file(&file, ctx->key_buffer, ctx->entry_key_len + 1, size);
-    if (n != (ssize_t) ctx->entry_key_len + 1
-        || ctx->key_buffer[ctx->entry_key_len] != LF
+    ctx->entry_key_len = need - size - 1;
+    ngx_memcpy(ctx->key_buffer, head + size, have - size);
+    if (have < need) {
+        n = ngx_read_file(&file, ctx->key_buffer + have - size, need - have,
+                          have);
+        if (n != (ssize_t) (need - have)) {
+            if (n == NGX_ERROR) {
+                result = NGX_ERROR;
+            }
+            goto done;
+        }
+    }
+
+    if (ctx->key_buffer[ctx->entry_key_len] != LF
         || ngx_crc32_long(ctx->key_buffer, ctx->entry_key_len) != h->crc32)
     {
-        if (n == NGX_ERROR) {
-            result = NGX_ERROR;
-        }
         goto done;
     }
 
@@ -577,44 +621,46 @@ done:
 }
 
 
-/*
- * Decode the filename MD5 with a native-width, native-endian tree key.
- * Compare the remaining bytes in the same order as the cache rbtree.
- * The cache lock and the pending-task lock are never nested.
- */
-static void
-ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
-    ngx_str_t *path)
+/* Decode the final 32 hex digits of a cache file name. */
+ngx_int_t
+ngx_http_cache_purge_md5_decode(ngx_str_t *path, u_char *md5)
 {
-    ngx_rbtree_node_t           *node;
-    ngx_rbtree_node_t           *sentinel;
-    ngx_http_file_cache_node_t  *fcn;
-    ngx_rbtree_key_t             node_key;
-    u_char                       hash[NGX_HTTP_CACHE_KEY_LEN];
-    u_char                      *p;
-    ngx_uint_t                   i;
-    ngx_int_t                    n;
-    int                          cmp;
+    u_char      *p;
+    ngx_uint_t   i;
+    ngx_int_t    n;
 
-    /* Decode the final 32 hex digits as the cache key. */
-    if (path->len < 32) {
-        return;
+    if (path->len < 2 * NGX_HTTP_CACHE_KEY_LEN) {
+        return NGX_ERROR;
     }
 
-    p = path->data + path->len - 32;
+    p = path->data + path->len - 2 * NGX_HTTP_CACHE_KEY_LEN;
 
     for (i = 0; i < NGX_HTTP_CACHE_KEY_LEN; i++) {
         n = ngx_hextoi(p + i * 2, 2);
         if (n == NGX_ERROR) {
-            return;
+            return NGX_ERROR;
         }
-        hash[i] = (u_char) n;
+        md5[i] = (u_char) n;
     }
 
-    /* Match the native byte order of the cache rbtree key. */
-    ngx_memcpy(&node_key, hash, sizeof(ngx_rbtree_key_t));
+    return NGX_OK;
+}
 
-    ngx_shmtx_lock(&cache->shpool->mutex);
+
+/*
+ * The cache lock is held.  The tree key is the native-width, native-endian
+ * MD5 prefix; the remaining bytes are compared in the same order as the
+ * cache rbtree.
+ */
+ngx_http_file_cache_node_t *
+ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5)
+{
+    ngx_rbtree_node_t           *node, *sentinel;
+    ngx_http_file_cache_node_t  *fcn;
+    ngx_rbtree_key_t             node_key;
+    int                          cmp;
+
+    ngx_memcpy(&node_key, md5, sizeof(ngx_rbtree_key_t));
 
     node     = cache->sh->rbtree.root;
     sentinel = cache->sh->rbtree.sentinel;
@@ -631,35 +677,57 @@ ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
             continue;
         }
 
-        /* The native-width prefix matches; compare the remaining bytes. */
         fcn = (ngx_http_file_cache_node_t *) node;
-        cmp = ngx_memcmp(hash + sizeof(ngx_rbtree_key_t),
-                         fcn->key,
+        cmp = ngx_memcmp(md5 + sizeof(ngx_rbtree_key_t), fcn->key,
                          NGX_HTTP_CACHE_KEY_LEN - sizeof(ngx_rbtree_key_t));
 
-        if (cmp < 0) {
-            node = node->left;
-            continue;
+        if (cmp == 0) {
+            return fcn;
         }
 
-        if (cmp > 0) {
-            node = node->right;
-            continue;
-        }
+        node = (cmp < 0) ? node->left : node->right;
+    }
 
-        /* Exact 16-byte match -- clear the node's accounting fields */
-        if (fcn->exists) {
+    return NULL;
+}
+
+
+/* The cache lock is held.  Clear the accounting of a node whose file goes. */
+void
+ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
+    ngx_http_file_cache_node_t *fcn)
+{
+    if (!fcn->exists) {
+        return;
+    }
 #if (nginx_version >= 1000001)
-            cache->sh->size -= fcn->fs_size;
-            fcn->fs_size     = 0;
+    cache->sh->size -= fcn->fs_size;
+    fcn->fs_size     = 0;
 #else
-            cache->sh->size -= (fcn->length + cache->bsize - 1) / cache->bsize;
-            fcn->length       = 0;
+    cache->sh->size -= (fcn->length + cache->bsize - 1) / cache->bsize;
+    fcn->length       = 0;
 #endif
-            fcn->exists = 0;
-        }
+    fcn->exists = 0;
+}
 
-        break;
+
+/* The cache lock and the pending-task lock are never nested. */
+static void
+ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
+    ngx_str_t *path)
+{
+    ngx_http_file_cache_node_t  *fcn;
+    u_char                       md5[NGX_HTTP_CACHE_KEY_LEN];
+
+    if (ngx_http_cache_purge_md5_decode(path, md5) != NGX_OK) {
+        return;
+    }
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    fcn = ngx_http_cache_purge_cache_node(cache, md5);
+    if (fcn != NULL) {
+        ngx_http_cache_purge_cache_node_clear(cache, fcn);
     }
 
     ngx_shmtx_unlock(&cache->shpool->mutex);

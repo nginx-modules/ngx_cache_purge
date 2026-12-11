@@ -47,6 +47,9 @@
  * The offset skips the six-byte marker after the binary header.
  */
 #define NGX_CACHE_PURGE_KEY_HDR_OFFSET       6
+#define NGX_CACHE_PURGE_KEY_HEAD                                              \
+    (sizeof(ngx_http_file_cache_header_t) + NGX_CACHE_PURGE_KEY_HDR_OFFSET   \
+     + NGX_CACHE_PURGE_KEY_MAX_LEN + 1)
 
 /*
  * Reserve at least eight native pages for slab metadata and task storage.
@@ -425,6 +428,11 @@ ngx_http_cache_purge_path_contains(const ngx_str_t *path,
 
 ngx_int_t
 ngx_http_cache_purge_access_handler(ngx_http_request_t *r);
+ngx_http_file_cache_node_t *
+ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5);
+void
+ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
+    ngx_http_file_cache_node_t *fcn);
 ngx_int_t
 ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
     ngx_http_file_cache_t *cache, ngx_http_cache_purge_walk_ctx_t *ctx);
@@ -445,13 +453,28 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t
+ngx_http_cache_purge_is_hashed_path(ngx_path_t *path, ngx_str_t *file);
+ngx_uint_t
 ngx_http_cache_purge_is_protected_path(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path);
 ngx_int_t
 ngx_http_cache_purge_log(ngx_http_request_t *r);
 ngx_int_t
+ngx_http_cache_purge_md5_decode(ngx_str_t *path, u_char *md5);
+ngx_http_cache_purge_path_t *
+ngx_http_cache_purge_path_find(ngx_http_cache_purge_queue_t *queue,
+    ngx_str_t *name);
+ngx_int_t
 ngx_http_cache_purge_probe_credit(ngx_http_cache_purge_queue_t *queue,
     ngx_flag_t take);
+ngx_http_cache_purge_queue_item_t *
+ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
+    ngx_http_cache_purge_path_t *path, ngx_str_t *lookup, uint32_t hash,
+    ngx_flag_t purge_all, ngx_str_t *pool_name,
+    ngx_http_cache_purge_protection_t *protection);
+void
+ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
+    ngx_http_cache_purge_queue_item_t *item);
 ngx_int_t
 ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r);
 ssize_t

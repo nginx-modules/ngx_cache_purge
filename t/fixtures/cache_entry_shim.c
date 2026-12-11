@@ -7,6 +7,10 @@
 
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX 8192
 #define NGX_CACHE_PURGE_KEY_HDR_OFFSET 6
+#define NGX_CACHE_PURGE_KEY_MAX_LEN 512
+#define NGX_CACHE_PURGE_KEY_HEAD                                              \
+    (sizeof(ngx_http_file_cache_header_t) + NGX_CACHE_PURGE_KEY_HDR_OFFSET   \
+     + NGX_CACHE_PURGE_KEY_MAX_LEN + 1)
 
 typedef struct {
     u_char key_buffer[NGX_CACHE_PURGE_ENTRY_KEY_MAX + 1];
