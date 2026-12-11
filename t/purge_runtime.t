@@ -79,9 +79,10 @@ sub dump_state {
     my ($s) = @_;
     return sub {
         my $v = eval { status($s) };
+        my $status_error = $@;
         my $log = eval { read_file("$s->{root}/error.log") };
         diag('status: ' . (defined $v ? JSON::PP::encode_json($v->{cache})
-                                      : "unavailable: $@"));
+                                      : "unavailable: $status_error"));
         my @lines = split /^/, $log // '';
         diag('error.log tail: ' . join('', @lines[($#lines > 29 ? $#lines - 29 : 0) .. $#lines]))
             if @lines;
