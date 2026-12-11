@@ -231,7 +231,7 @@ Tüm takımı Docker’da derleyip çalıştırın:
 
 ```sh
 make test-all
-NGINX_VERSION=1.31.10 make test-all
+NGINX_VERSION=1.31.11 make test-all
 ```
 
 `t/` içinden mevcut Compose servisleri kullanılabilir:
