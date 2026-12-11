@@ -133,6 +133,10 @@ code that runs the tests also reports their status. Before accepting a
 downloads. Emulated targets are slow, so check a timeout before reading it as a
 module failure.
 
+Guests run on x86_64 hosts. A manual `vm.yml` run with `arm64_host` moves the
+non-x86_64 guests to `ubuntu-24.04-arm` to compare durations. Those hosts have
+no KVM, and the vmactions READMEs call them much slower for aarch64 guests.
+
 A failed traversal mode also appears as an error annotation with its failure
 lines and the end of its log. A failure while preparing the guest or container
 has no such annotation; read the job log.
