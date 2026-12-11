@@ -63,6 +63,20 @@ class PlatformWorkflowTest(unittest.TestCase):
                 for method in re.findall(r'\bsync: *([^\s$},]+)', job):
                     self.assertIn(method, ('rsync', 'scp'))
 
+    def test_pvs_studio_runs_only_where_its_environment_deploys(self):
+        workflow = code(WORKFLOWS / 'pvs-studio.yml')
+        push = re.search(r'(?m)^  push:\n    branches: \[(.*)\]$', workflow)
+        self.assertIsNotNone(push)
+        self.assertEqual([b.strip(" '") for b in push.group(1).split(',')],
+                         ['main', 'releases/**'])
+        gate = re.search(r'(?m)^    if: >-\n((?:      .*\n)+)', workflow)
+        self.assertIsNotNone(gate)
+        for part in ("github.ref_type == 'branch'",
+                     "github.ref_name == 'main'",
+                     "startsWith(github.ref_name, 'releases/')"):
+            self.assertIn(part, gate.group(1))
+        self.assertIn('\n    environment: PVS-Studio\n', workflow)
+
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()
         mainline = re.search(r"name => 'mainline', nginx => '([\d.]+)'",
