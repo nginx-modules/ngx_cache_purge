@@ -36,9 +36,11 @@ class PlatformWorkflowTest(unittest.TestCase):
         self.assertIn('ubuntu-24.04', hosts)
         self.assertLessEqual(hosts, {
             'ubuntu-24.04',
-            "${{ inputs.arm64_host && matrix.arch != 'x86_64' && "
+            "&vm_runner ${{ inputs.arm64_host && matrix.arch == 'aarch64' && "
             "'ubuntu-24.04-arm' || 'ubuntu-24.04' }}",
+            '*vm_runner',
         })
+        self.assertEqual(workflow.count('runs-on: *vm_runner'), 2)
 
     def test_vm_step_is_pinned_restricted_and_last(self):
         jobs = re.split(r'(?m)^  (?=[\w-]+:$)',
@@ -79,13 +81,16 @@ class PlatformWorkflowTest(unittest.TestCase):
 
     def test_emulated_guests_stretch_the_runtime_waits(self):
         workflow = code(WORKFLOWS / 'vm.yml')
-        scale = ("TEST_NGINX_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '1' "
+        scale = ("${{ matrix.arch == 'x86_64' && '1' "
                  "|| matrix.arch == 'sparc64' && '8' || '4' }}")
+        self.assertIn('TEST_NGINX_TIME_SCALE: &vm_time_scale ' + scale,
+                      workflow)
         for name in ('freebsd', 'openbsd', 'netbsd'):
             job = re.split(r'(?m)^  (?=[\w-]+:$)',
                            workflow.split(f'\n  {name}:\n')[1])[0]
             with self.subTest(job=name):
-                self.assertIn(scale, job)
+                if name != 'freebsd':
+                    self.assertIn('TEST_NGINX_TIME_SCALE: *vm_time_scale', job)
                 self.assertIn('\n          envs: TEST_NGINX_TIME_SCALE\n', job)
 
     def test_nginx_version_matches_ci_mainline(self):
