@@ -77,8 +77,9 @@ sub dump_state {
         my $log = eval { read_file("$s->{root}/error.log") };
         diag('status: ' . (defined $v ? JSON::PP::encode_json($v->{cache})
                                       : "unavailable: $@"));
-        diag('error.log tail: ' . join('', (split /^/, $log // '')[-30 .. -1]))
-            if defined $log;
+        my @lines = split /^/, $log // '';
+        diag('error.log tail: ' . join('', @lines[($#lines > 29 ? $#lines - 29 : 0) .. $#lines]))
+            if @lines;
     };
 }
 
@@ -1463,7 +1464,8 @@ subtest 'unreadable scan roots return an explicit HTTP problem' => sub {
             : request($s, '/cache/*', 'PURGE');
         unlink $s->{cache} or die $!;
         rename "$s->{cache}.saved", $s->{cache} or die $!;
-        is($r->{status}, 500, 'scan failure is not reported as success');
+        is($r->{status}, 500, 'scan failure is not reported as success')
+            or do { diag('response: ' . JSON::PP::encode_json($r)); dump_state($s)->() };
         is($r->{headers}{'cache-purge-code'}, 'scan_failed', 'specific scan error header');
         is($r->{headers}{'content-type'}, 'application/problem+json', 'scan error uses problem JSON');
         my $body = decode_json($r->{content});
