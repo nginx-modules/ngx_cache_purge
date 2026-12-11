@@ -30,8 +30,15 @@ class PlatformWorkflowTest(unittest.TestCase):
                           'pull_request_target', 'workflow_run',
                           'workflow_call', 'self-hosted'):
             self.assertNotIn(forbidden, workflow)
-        self.assertEqual(set(re.findall(r'runs-on: (.*)', workflow)),
-                         {'ubuntu-24.04'})
+        # Fixed GitHub-hosted labels only: the dispatch flag selects between
+        # them and never reaches runs-on as text.
+        hosts = set(re.findall(r'runs-on: (.*)', workflow))
+        self.assertIn('ubuntu-24.04', hosts)
+        self.assertLessEqual(hosts, {
+            'ubuntu-24.04',
+            "${{ inputs.arm64_host && matrix.arch != 'x86_64' && "
+            "'ubuntu-24.04-arm' || 'ubuntu-24.04' }}",
+        })
 
     def test_vm_step_is_pinned_restricted_and_last(self):
         jobs = re.split(r'(?m)^  (?=[\w-]+:$)',
