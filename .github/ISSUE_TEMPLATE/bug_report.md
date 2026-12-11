@@ -2,7 +2,7 @@
 name: 🐛 Bug Report
 about: Create a report to help us reproduce and fix a bug
 title: "[BUG] "
-labels: bug
+labels: type/bug
 assignees: ''
 ---
 
@@ -11,7 +11,7 @@ A clear and concise description of what the bug is.
 
 ### Environment
 - Nginx version: 
-- Module version / branch: (e.g. master, releases/3.0.x)
+- Module version / branch: (e.g. main, releases/4.0, releases/3.0, releases/2.5)
 - OS / Platform: 
 
 ### To Reproduce
