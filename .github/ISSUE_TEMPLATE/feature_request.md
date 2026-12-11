@@ -2,7 +2,7 @@
 name: ✨ Feature Request
 about: Suggest an idea or new feature for this project
 title: '[FEAT] '
-labels: enhancement
+labels: type/feature
 assignees: ''
 ---
 
