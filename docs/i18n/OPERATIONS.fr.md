@@ -231,7 +231,7 @@ Compilez et exécutez la suite complète dans Docker :
 
 ```sh
 make test-all
-NGINX_VERSION=1.31.10 make test-all
+NGINX_VERSION=1.31.11 make test-all
 ```
 
 Depuis `t/`, les services Compose existants restent disponibles :
