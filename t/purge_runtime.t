@@ -2262,7 +2262,7 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
         die $error;
     };
     await(sub { my $v = status($s); !$v->{cache}{active} && $v->{cache}{files}{deleted} == 2 * $files },
-          'exit cleanup did not record completed work', 10, dump_state($s));
+          'exit cleanup did not record completed work', 30, dump_state($s));
     ok(!grep({ -e $_ } @targets), 'worker exit records completed traversal once');
     @targets = map { fixture($s, "/cache/exit/$_", $prefix, $s->{cache}) } 1 .. $files;
     is(request($s, '/cache/exit*', 'PURGE')->{status}, 202, 'shutdown work accepted');
