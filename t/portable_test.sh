@@ -22,8 +22,8 @@ fail() {
 annotate() {
     printf '::error title=%s::' "$1"
     {
-        grep -E 'not ok|Assertion|Bail|[Ee]rror:|command failed|Failed test' \
-            "$2" | head -n 20
+        grep -E -e 'not ok|Assertion|Bail|[Ee]rror:|command failed|Failed test' \
+            -e '^timed out:| at [^ ]+ line [0-9]+\.|Looks like|^ *# (status|response):' "$2" | head -n 20
         echo '--- last lines ---'
         tail -n 20 "$2"
     } | LC_ALL=C cut -c 1-300 | LC_ALL=C sed 's/%/%25/g; s/$/%0A/' |
@@ -110,5 +110,13 @@ cp -R . "$base/module"
 chown -R "$user" "$base/module"
 chown "$user" "$base"
 
+# Emulated guests stretch the runtime test's waits; anything but a small
+# positive integer means no stretching.
+case ${TEST_NGINX_TIME_SCALE:-1} in
+[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) scale=${TEST_NGINX_TIME_SCALE:-1} ;;
+*) scale=1 ;;
+esac
+
 su "$user" -c "env PATH='$path' HOME='$base/home' TMPDIR=/tmp \
+    TEST_NGINX_TIME_SCALE='$scale' \
     sh '$base/module/t/portable_test.sh' --build '$base' '$version' '$cc'"

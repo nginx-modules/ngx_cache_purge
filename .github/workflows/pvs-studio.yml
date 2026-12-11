@@ -2,7 +2,7 @@ name: PVS-Studio
 
 on:
   push:
-    branches: [ main, 'releases/**', 'dev/**' ]
+    branches: [ main, 'releases/**' ]
     paths-ignore:
       - 'README*.md'
       - 'docs/**'
@@ -27,8 +27,14 @@ env:
 jobs:
   analyze:
     name: PVS-Studio / NGINX 1.31.11
-    # Analyze branches only, including manual runs; Dependabot lacks secrets.
-    if: github.ref_type == 'branch' && github.actor != 'dependabot[bot]'
+    # The PVS-Studio environment holds the license secrets and deploys only
+    # from main and releases/**. Skip other refs, manual runs included,
+    # instead of failing on the environment's branch policy. Dependabot
+    # lacks secrets.
+    if: >-
+      github.ref_type == 'branch' &&
+      (github.ref_name == 'main' || startsWith(github.ref_name, 'releases/')) &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     environment: PVS-Studio
     timeout-minutes: 30

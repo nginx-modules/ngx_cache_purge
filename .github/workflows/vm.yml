@@ -17,6 +17,14 @@ on:
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
+    inputs:
+      # AnyVM runs only aarch64 guests on a Linux ARM64 host, and those
+      # runners have no KVM. Off by default; run both ways to compare
+      # durations.
+      arm64_host:
+        description: Run the aarch64 guests on ubuntu-24.04-arm
+        type: boolean
+        default: false
   pull_request:
     branches: [ main, 'releases/**', 'dev/**' ]
     paths:
@@ -28,7 +36,8 @@ permissions: {}
 cache-mode: none
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A comparison run must not cancel the other one.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arm64_host || false }}
   cancel-in-progress: true
 
 env:
@@ -37,8 +46,12 @@ env:
 jobs:
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: &vm_runner ${{ inputs.arm64_host && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: &vm_time_scale ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,12 +83,17 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: pkg install -y perl5
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   openbsd:
     name: OpenBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: *vm_runner
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
       matrix:
@@ -93,12 +111,17 @@ jobs:
           disable-cache: true
           debug-on-error: false
           token: ''
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   netbsd:
     name: NetBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: *vm_runner
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +142,7 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: /usr/sbin/pkg_add perl
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   dragonflybsd:
