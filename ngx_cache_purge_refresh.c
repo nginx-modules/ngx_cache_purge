@@ -621,7 +621,7 @@ ngx_http_cache_refresh_step(ngx_event_t *ev)
     ngx_http_cache_refresh_t *job = ev->data;
     ngx_http_cache_refresh_scan_t *scan;
     ngx_http_cache_refresh_entry_t *entry;
-    ngx_http_cache_purge_main_conf_t *main;
+    ngx_http_cache_purge_main_conf_t *cmcf;
     ngx_http_request_t *r = job->request;
     ngx_str_t *filter, encoded, logical;
     ngx_int_t rc;
@@ -659,7 +659,7 @@ ngx_http_cache_refresh_step(ngx_event_t *ev)
         scan->capacity = job->conf->refresh_batch;
         job->scan = scan;
         ngx_cache_refresh_current = job;
-        main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+        cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
         scan->path = *job->cache->path;
         scan->deadline = job->deadline;
         ngx_memcpy(scan->after, job->after, 32);
@@ -671,7 +671,7 @@ ngx_http_cache_refresh_step(ngx_event_t *ev)
         }
         ngx_memcpy(scan->filter.data, filter[0].data, filter[0].len);
         ngx_http_cache_purge_walk_init(&scan->walk, &scan->path.name,
-                                       main->protection, main->paths, ngx_cycle->log);
+                                       cmcf->protection, cmcf->paths, ngx_cycle->log);
         scan->walk.namespace = job->conf->namespace;
         scan->walk.visit = ngx_http_cache_refresh_collect;
         scan->cursor.ctx = &scan->walk;
@@ -772,7 +772,7 @@ ngx_int_t
 ngx_http_cache_refresh_start(ngx_http_request_t *r)
 {
     ngx_http_cache_refresh_t *job;
-    ngx_http_cache_purge_main_conf_t *main;
+    ngx_http_cache_purge_main_conf_t *cmcf;
     ngx_pool_t *pool;
     ngx_http_cleanup_t *cleanup;
     ngx_list_part_t *part;
@@ -792,8 +792,8 @@ ngx_http_cache_refresh_start(ngx_http_request_t *r)
     job->request = r;
     job->cache = r->cache->file_cache;
     job->conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
-    main = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-    job->queue = main->queue;
+    cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
+    job->queue = cmcf->queue;
     job->deadline = ngx_current_msec + job->conf->refresh_timeout;
     ngx_memset(job->after, '0', 32);
     found = 0;
