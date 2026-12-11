@@ -57,9 +57,14 @@ sub write_file {
     close $fh or die "$path: $!";
 }
 
+# Emulated guests run the same walks many times slower. Their jobs set
+# TEST_NGINX_TIME_SCALE to stretch every wait; it never shortens one.
+my $time_scale = ($ENV{TEST_NGINX_TIME_SCALE} // '') =~ /^[1-9]\d{0,2}$/
+                 ? $ENV{TEST_NGINX_TIME_SCALE} : 1;
+
 sub await {
     my ($test, $why, $seconds, $state) = @_;
-    my $deadline = time + ($seconds || 10);
+    my $deadline = time + ($seconds || 10) * $time_scale;
     while (time < $deadline) {
         return if $test->();
         sleep 0.01;
