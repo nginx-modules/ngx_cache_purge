@@ -2,7 +2,7 @@
 name: ✨ Feature Request
 about: Suggest an idea or new feature for this project
 title: '[FEAT] '
-labels: enhancement
+labels: type/feature
 assignees: ''
 ---
 
@@ -14,5 +14,6 @@ A clear and concise description of what you want to happen.
 
 ### Target Version
 - [ ] `main` (v4)
-- [ ] Requires backporting to `releases/stable-3.0`
-- [ ] Requires backporting to `releases/stable-2.5`
+- [ ] Requires backporting to `releases/4.0`
+- [ ] Requires backporting to `releases/3.0`
+- [ ] Requires backporting to `releases/2.5`
