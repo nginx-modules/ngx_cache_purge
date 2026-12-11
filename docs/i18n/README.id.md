@@ -41,7 +41,7 @@
 
 ## Kompatibilitas
 
-Untuk produksi, gunakan rilis NGINX yang masih dipelihara. POSIX/UNIX merupakan target utama; dukungan Windows masih eksperimental. Thread bersifat opsional. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+Untuk produksi, gunakan rilis NGINX yang masih dipelihara. Membangun modul memerlukan NGINX 1.11.2 atau yang lebih baru, atau rilis lama yang dibangun dengan OpenSSL: sebelum 1.11.2, NGINX tidak memiliki implementasi SHA-1 bawaan. POSIX/UNIX merupakan target utama; dukungan Windows masih eksperimental. Thread bersifat opsional. Persistensi namespace membutuhkan kunci Linux open-file-description dan backend sistem berkas yang relatif terhadap deskriptor; di platform lain namespace tetap melayani dan menginvalidasi di memori, tetapi tidak ada snapshot yang pernah dipulihkan. Di Windows namespace dilaporkan aktif meskipun pemeriksaan kepercayaan, kunci, dan pemulihan tidak dikompilasi, dan snapshot tetap ditulis saat shutdown. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -95,7 +95,17 @@ Bintang harus menjadi byte terakhir kunci yang dievaluasi, bukan sekadar jalur U
 
 ### Invalidasi generasi
 
-Generasi kunci mencegah permintaan baru memakai konten lama setelah PURGE, termasuk respons lama yang baru selesai ditulis. Berkas dihapus secara terpisah. Namespace berbagi aturan invalidasi; pertahankan direktori statusnya saat memulai ulang.
+Kunci generasi mencegah permintaan baru menjangkau entri yang sudah diinvalidasi, termasuk file basi yang baru ditulis lebih lambat oleh permintaan lama yang masih berjalan. Kontrak lengkapnya ada di [operasi kunci generasi](OPERATIONS.id.md#the-clean-restart-contract).
+
+Epoch dan aturan invalidasi sebuah namespace dapat bertahan lintas restart yang rapi. Master meng-commit keduanya ke direktori status saat shutdown dan memulihkannya saat start berikutnya, tetapi hanya jika status persisten itu dapat dibuktikan tepercaya. Kontraknya:
+
+- **Pulihkan hanya yang tepercaya, selain itu cold start, jangan pernah membangkitkan kembali.** Start yang tidak menemukan snapshot tepercaya dimulai dengan epoch acak yang baru. File cache yang ada kemudian tetap tidak dapat diakses sampai diminta lagi, sehingga origin melihat miss sampai cache hangat; entri yang sudah diinvalidasi tidak pernah kembali.
+- **Shutdown yang bersih dipersisten; kill paksa tidak menjanjikan apa pun.** Pada master foreground (`daemon off`) dan mode proses tunggal, SIGTERM atau SIGQUIT memulai snapshot awal yang terbatas dan best-effort (paling lama sekitar lima detik) selagi worker masih keluar; shutdown final meng-commit sekali lagi. Dengan `daemon on` bawaan, hanya snapshot shutdown final yang berjalan. Snapshot yang terputus atau gagal meninggalkan penanda dirty dan start berikutnya cold start. Pemulihan dari SIGKILL sembarangan tidak dijanjikan.
+- **Persistensi tidak pernah menghentikan nginx.** Direktori status yang tidak tersedia atau tidak tepercaya, kunci yang hilang, master hidup kedua, atau CSPRNG OS yang tidak tersedia dicatat dalam log dan ditampilkan di JSON status. Sebagian besar kasus menurunkan namespace: invalidasi tetap bekerja di memori, tidak ada status yang dapat dipulihkan yang ditulis, dan start berikutnya cold start. Jika epoch yang aman tidak dapat dibentuk, cache namespace dimatikan dan setiap permintaan diteruskan ke origin sampai nginx di-restart. Satu-satunya pengecualian bukan masalah persistensi: bila masker sinyal master tidak dapat dipulihkan setelah sinyal diblokir untuk watchdog, proses keluar dengan status 2 (lihat [panduan operasi](OPERATIONS.id.md#shutdown-early-and-final-snapshots)).
+- **Kepercayaan diputuskan dari hak istimewa nyata, di Linux.** Persistensi mensyaratkan master dan worker-nya berjalan sebagai pengguna berbeda, direktori status milik master yang induknya tidak dapat ditulis pihak lain, serta kunci Linux open-file-description. Master yang berbagi UID dengan worker-nya (nginx rootless, `user root`, atau master non-root mana pun) tidak pernah memulihkan atau menerbitkan snapshot; tidak ada opt-in. Namespace itu berjalan tanpa persistensi hanya selama catatan lineage dapat dicabut, yaitu selama induk direktori status merupakan milik pribadi master; selain itu cache dimatikan dan permintaan diteruskan, dengan alasan `same-uid` pada kedua kasus. Kunci dan direktori status tidak memberi jaminan platform yang lebih luas; sistem berkas jaringan dan status yang dibagi antar-versi modul tidak tercakup.
+- `nginx -t` dan `nginx -T` tidak menyentuh status ini.
+
+Operator harus menjaga direktori status, induknya, dan direktori kontrol modul (`/var/lib/ngx-cache-purge`) agar tidak dapat ditulis penyerang selama masa hidup cache, dan mereset status setelah pelanggaran apa pun. Persyaratan direktori dan alasan degraded ada di [referensi direktif](DIRECTIVES.id.md#cache_purge_namespace), prosedur penyiapan dan reset di [migrasi](MIGRATION.id.md#enabling-namespace-persistence).
 
 <a id="conditional-refresh"></a>
 
@@ -431,7 +441,7 @@ Setelah kunci dihapus, semua varian gzip/Vary pada jalur berbeda ikut dihapus ot
 
 ## Migrasi
 
-Perubahan struktur SHM memerlukan restart penuh. Sintaks metode/ACL dan handler protokol tetap tersedia. v4 memakai JSON secara default, kode hasil yang sama pada header dan isi, serta `200 no_match` untuk entri yang tidak ada. `cache_purge_legacy_status` hanya menghasilkan peringatan. Perbarui klien sesuai [kontrak HTTP](../HTTP_RESPONSES.md). Kapasitas mencakup tugas yang sudah ditetapkan; kelebihan beban menunggu penerimaan. Duplikat aktif dapat menjadwalkan penelusuran ulang.
+Perubahan struktur SHM memerlukan restart penuh. Sintaks metode/ACL dan handler protokol tetap tersedia. v4 memakai JSON secara default, kode hasil yang sama pada header dan isi, serta `200 no_match` untuk entri yang tidak ada. `cache_purge_legacy_status` hanya menghasilkan peringatan. Perbarui klien sesuai [kontrak HTTP](../HTTP_RESPONSES.md). Kapasitas mencakup tugas yang sudah ditetapkan; kelebihan beban menunggu penerimaan. Duplikat aktif dapat menjadwalkan penelusuran ulang. Persistensi namespace merupakan opt-in lanjutan yang membutuhkan Linux, pengguna master dan worker yang terpisah, serta direktori status milik master. Lihat [rincian migrasi](MIGRATION.id.md).
 
 <a id="documentation"></a>
 

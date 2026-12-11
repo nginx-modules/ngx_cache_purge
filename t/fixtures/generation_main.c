@@ -1,4 +1,6 @@
-int main(void)
+#include <dirent.h>
+
+int main(int argc, char **argv)
 {
     ngx_http_cache_purge_generation_t state;
     ngx_http_cache_purge_namespace_t ns;
@@ -55,7 +57,9 @@ int main(void)
     assert(state.serial == generation + 1);
     busy = 0;
     fail_alloc = allocations + 1;
-    assert(ngx_http_cache_purge_generation_invalidate(&ns, &b, 0, NULL) == NGX_OK);
+    assert(ngx_http_cache_purge_generation_invalidate(&ns, &b, 0, NULL)
+           == NGX_CACHE_PURGE_NAMESPACE_FULL);
+    assert(state.full == 1); /* explicit storage failure, not silent success */
     assert(ngx_http_cache_purge_generation_lookup(&state, &a) == state.serial);
     assert(state.exact == NULL && state.prefix == NULL); /* pressure broadens safely */
     fail_alloc = 0;
@@ -97,6 +101,178 @@ int main(void)
     assert(state.serial == (uint64_t) -1 && !locked);
     buffer[3] = 'x';
     assert(ngx_http_cache_purge_generation_stale(&ns, &key) == NGX_DECLINED);
+
+    /* Once an early snapshot starts, a late mutation must not escape it. */
+    {
+        ngx_pool_t    pool;
+        ngx_log_t     log;
+        ngx_path_t    path;
+        ngx_str_t     one, two;
+        ngx_http_cache_purge_rule_t  *node;
+        uint64_t      serial;
+
+        assert(argc == 2);
+        memset(&pool, 0, sizeof(pool));
+        memset(&log, 0, sizeof(log));
+        memset(&path, 0, sizeof(path));
+        pool.log = &log;
+        path.name.data = (u_char *) argv[1];
+        path.name.len = strlen(argv[1]);
+        ns.pool = &pool;
+        ns.state_path = &path;
+        ns.name.data = (u_char *) "images";
+        ns.name.len = 6;
+        one.data = (u_char *) "a";
+        one.len = 1;
+        two.data = (u_char *) "b";
+        two.len = 1;
+
+        state.serial = state.baseline = 1;
+        state.full = 0;
+        state.exact = state.prefix = NULL;
+        state.allocated = state.tail = state.garbage = NULL;
+        state.committed_serial = 1;
+        state.mutation_in_progress = 0;
+        state.poisoned = 0;
+        zone.shm.log = &log;
+
+        assert(ngx_http_cache_purge_generation_invalidate(&ns, &one,
+                                                          0, NULL) == NGX_OK);
+        serial = state.serial;
+        assert(ngx_http_cache_purge_generation_persist_locked(&ns, 1)
+               == NGX_OK);
+        assert(ngx_http_cache_purge_generation_invalidate(&ns, &two,
+                                                          0, NULL) == NGX_ABORT);
+        assert(state.serial == serial);
+
+        /*
+         * A link planted at the legacy predictable temporary name must be
+         * neither followed nor truncated: publication now draws an
+         * unpredictable exclusive name that is never pre-unlinked, so the
+         * planted link keeps its target bytes and survives untouched while
+         * the snapshot still commits and no temporary is left behind.
+         */
+        {
+            char         link_path[512], victim[512], bytes[8];
+            struct stat  sb;
+            FILE        *f;
+            size_t       n;
+
+            snprintf(victim, sizeof(victim), "%s/victim", argv[1]);
+            snprintf(link_path, sizeof(link_path), "%s/images.%ld.tmp",
+                     argv[1], (long) ngx_pid);
+
+            f = fopen(victim, "w");
+            assert(f != NULL);
+            assert(fputs("keep", f) >= 0);
+            assert(fclose(f) == 0);
+
+            (void) unlink(link_path);
+            assert(symlink(victim, link_path) == 0);
+
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_OK);
+
+            /* The mutation evidence gate: unfinished evidence makes the
+             * final snapshot refuse and latch the namespace poisoned for
+             * the rest of the run, and poisoned is sticky. */
+            state.mutation_in_progress = 1;
+            state.committed_serial = state.serial - 1;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            assert(state.poisoned == 1);
+            state.mutation_in_progress = 0;
+            state.committed_serial = state.serial;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            state.poisoned = 0;
+
+            f = fopen(victim, "r");
+            assert(f != NULL);
+            n = fread(bytes, 1, sizeof(bytes), f);
+            assert(fclose(f) == 0);
+            assert(n == 4 && memcmp(bytes, "keep", 4) == 0);
+            assert(lstat(link_path, &sb) == 0 && S_ISLNK(sb.st_mode));
+
+            /* the unpredictable temporary was renamed over the snapshot;
+             * the only namespace .tmp left is the planted link itself */
+            {
+                DIR           *d = opendir(argv[1]);
+                struct dirent *e;
+                const char    *planted = strrchr(link_path, '/') + 1;
+                int            unexpected = 0;
+
+                assert(d != NULL);
+                while ((e = readdir(d)) != NULL) {
+                    size_t len = strlen(e->d_name);
+                    if (len > 4 && memcmp(e->d_name + len - 4, ".tmp", 4) == 0
+                        && strstr(e->d_name, "images.") == e->d_name
+                        && strcmp(e->d_name, planted) != 0)
+                    {
+                        unexpected++;
+                    }
+                }
+                closedir(d);
+                assert(unexpected == 0);
+            }
+        }
+
+        /*
+         * A cycle planted in the rule trie, which any worker can write, must
+         * not turn the master's snapshot walk into an endless loop: the walk
+         * gives up after a bounded number of nodes, the publication is
+         * refused and the committed snapshot keeps its bytes.
+         */
+        {
+            ngx_http_cache_purge_rule_t         loop;
+            ngx_http_cache_purge_rule_t        *saved;
+            ngx_http_cache_purge_rule_write_t  ctx;
+            u_char                              path[NGX_CACHE_PURGE_LOGICAL_KEY_MAX + 1];
+            u_char                              before[4096], after[4096];
+            char                                snapshot[512];
+            FILE                               *f;
+            size_t                              n, m;
+
+            snprintf(snapshot, sizeof(snapshot), "%s/images.state", argv[1]);
+            f = fopen(snapshot, "r");
+            assert(f != NULL);
+            n = fread(before, 1, sizeof(before), f);
+            assert(fclose(f) == 0);
+            assert(n > 0 && n < sizeof(before));
+
+            memset(&loop, 0, sizeof(loop));
+            loop.sibling = &loop;   /* at the baseline it emits no rule */
+            loop.generation = state.baseline;
+
+            memset(&ctx, 0, sizeof(ctx));
+            assert(ngx_http_cache_purge_rule_walk(&state, &loop, path,
+                   NGX_CACHE_PURGE_LOGICAL_KEY_MAX,
+                   ngx_http_cache_purge_rule_write, &ctx, &log) == NGX_ERROR);
+            assert(ctx.count == 0);
+
+            saved = state.exact;
+            state.exact = &loop;
+            assert(ngx_http_cache_purge_generation_persist_locked(&ns, 0)
+                   == NGX_ERROR);
+            state.exact = saved;
+
+            f = fopen(snapshot, "r");
+            assert(f != NULL);
+            m = fread(after, 1, sizeof(after), f);
+            assert(fclose(f) == 0);
+            assert(m == n && memcmp(before, after, n) == 0);
+        }
+
+        while (state.allocated != NULL) {
+            node = state.allocated;
+            state.allocated = node->allocated;
+            ngx_shmtx_lock(&slab.mutex);
+            ngx_slab_free_locked(&slab, node);
+            ngx_shmtx_unlock(&slab.mutex);
+        }
+    }
+
+    assert(live == 0 && !locked);
     puts("generation, conditional admission, memory pressure and rollover checked");
     return 0;
 }
