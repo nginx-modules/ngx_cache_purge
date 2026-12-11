@@ -64,7 +64,7 @@ sub await {
         return if $test->();
         sleep 0.01;
     }
-    die "$why\n";
+    die "timed out: $why\n";
 }
 
 sub config {
@@ -619,6 +619,9 @@ sub stop_server {
 }
 
 END {
+    # waitpid() overwrites $?, which Test::Builder reads as the exit status: a
+    # die with a server still running would look like a clean exit (254).
+    my $status = $?;
     for my $s (@servers) {
         next unless $s->{pid};
         kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
@@ -626,6 +629,7 @@ END {
         waitpid($s->{pid}, 0);
         stop_origin($s);
     }
+    $? = $status;
 }
 
 sub warm {
