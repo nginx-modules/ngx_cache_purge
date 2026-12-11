@@ -484,8 +484,12 @@ sustained storage-latency measurements remain separate qualification work.
 ### PVS-Studio
 
 `.github/workflows/pvs-studio.yml` runs a separate PVS-Studio check on pushes
-to `main`, `releases/**` and `dev/**`, weekly on the default branch, and through
-manual dispatch on branches. Pull requests and tags do not run this check.
+to `main` and `releases/**`, weekly on the default branch, and through
+manual dispatch on those branches. The `PVS-Studio` environment that holds the
+license secrets deploys only from `main` and `releases/**`, so the job skips
+any other ref instead of failing on the environment's branch policy; keep
+`dev/**` out of that policy, because every pusher to a matching branch could
+then read the license. Pull requests and tags do not run this check.
 README, `docs/`, license and issue/PR-template-only branch changes skip it;
 Scheduled runs and manual dispatch on branches still run the check. Add
 **Actions secrets** `PVS_STUDIO_LICENSE_NAME` and
