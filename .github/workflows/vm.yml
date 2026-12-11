@@ -47,6 +47,10 @@ jobs:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
     runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,12 +82,17 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: pkg install -y perl5
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   openbsd:
     name: OpenBSD ${{ matrix.release }} ${{ matrix.arch }}
     runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -101,12 +110,17 @@ jobs:
           disable-cache: true
           debug-on-error: false
           token: ''
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   netbsd:
     name: NetBSD ${{ matrix.release }} ${{ matrix.arch }}
     runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    env:
+      # Emulated guests are many times slower than KVM ones; the runtime
+      # test stretches its waits by this factor.
+      TEST_NGINX_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,6 +141,7 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: /usr/sbin/pkg_add perl
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   dragonflybsd:

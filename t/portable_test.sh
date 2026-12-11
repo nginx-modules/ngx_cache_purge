@@ -110,5 +110,13 @@ cp -R . "$base/module"
 chown -R "$user" "$base/module"
 chown "$user" "$base"
 
+# Emulated guests stretch the runtime test's waits; anything but a small
+# positive integer means no stretching.
+case ${TEST_NGINX_TIME_SCALE:-1} in
+[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) scale=${TEST_NGINX_TIME_SCALE:-1} ;;
+*) scale=1 ;;
+esac
+
 su "$user" -c "env PATH='$path' HOME='$base/home' TMPDIR=/tmp \
+    TEST_NGINX_TIME_SCALE='$scale' \
     sh '$base/module/t/portable_test.sh' --build '$base' '$version' '$cc'"
