@@ -17,6 +17,13 @@ on:
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
+    inputs:
+      # arm64 runners have no KVM, and vmactions advises against them for
+      # aarch64 guests. Off by default; run both ways to compare durations.
+      arm64_host:
+        description: Run the non-x86_64 guests on ubuntu-24.04-arm
+        type: boolean
+        default: false
   pull_request:
     branches: [ main, 'releases/**', 'dev/**' ]
     paths:
@@ -28,7 +35,8 @@ permissions: {}
 cache-mode: none
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A comparison run must not cancel the other one.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arm64_host || false }}
   cancel-in-progress: true
 
 env:
@@ -37,7 +45,7 @@ env:
 jobs:
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -74,7 +82,7 @@ jobs:
 
   openbsd:
     name: OpenBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -97,7 +105,7 @@ jobs:
 
   netbsd:
     name: NetBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arm64_host && matrix.arch != 'x86_64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
