@@ -689,7 +689,7 @@ no cache configured for this location
 --- error_code eval
 [200, 200, 200, 200]
 --- response_body eval
-["fallback", "fallback", qr/"code":"purged"/, "origin"]
+["fallback", "fallback", qr/^(?=.*"code":"purged")(?=.*"deleted":0[,}])/s, "origin"]
 --- no_error_log
 cache open returned
 [alert]
@@ -737,7 +737,7 @@ cache open returned
 --- error_code eval
 [502, 200, 200]
 --- response_body eval
-[qr/502/, qr/"code":"purged"/, qr/"code":"no_match"/]
+[qr/502/, qr/^(?=.*"code":"purged")(?=.*"deleted":0[,}])/s, qr/"code":"no_match"/]
 --- no_error_log
 cache open returned
 [alert]
@@ -774,6 +774,7 @@ cache open returned
 --- error_code eval
 [200, 200, 200, 502]
 --- response_body eval
-["origin", "fallback", qr/"code":"purged"/, qr/502/]
+["origin", "fallback", qr/^(?=.*"code":"purged")(?=.*"deleted":1[,}])/s, qr/502/]
 --- no_error_log
 cache open returned
+[alert]
