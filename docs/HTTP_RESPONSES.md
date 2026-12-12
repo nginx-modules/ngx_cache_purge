@@ -14,7 +14,7 @@ The status endpoint reports aggregate queue and cleanup counters. It is not a pe
 
 | HTTP | `Cache-Purge-Code` / JSON `code` | Meaning |
 |---|---|---|
-| 200 | `purged` | Matching files were deleted synchronously |
+| 200 | `purged` | Matching files were deleted synchronously, or a cached upstream error (an entry with no file) was invalidated; `deleted` counts only unlinked files, so it is `0` in the second case |
 | 200 | `no_match` | The synchronous operation found no matching entry |
 | 202 | `accepted` | Physical cleanup was admitted or coalesced |
 | 200 | `invalidated` | Logical invalidation was published and cleanup admitted |

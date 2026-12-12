@@ -498,6 +498,7 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
 {
     ngx_http_cache_purge_main_conf_t *cmcf;
     ngx_http_cache_purge_walk_ctx_t ctx;
+    ngx_http_cache_purge_result_t result;
     ngx_int_t rc, walk_rc;
 
 # if (NGX_HAVE_FILE_AIO)
@@ -510,6 +511,7 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
     switch (rc) {
     case NGX_OK:
     case NGX_DECLINED:
+    case NGX_DONE:
         r->write_event_handler = ngx_http_request_empty_handler;
         ngx_memzero(&ctx, sizeof(ctx));
         walk_rc = NGX_OK;
@@ -519,6 +521,18 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
         }
         if (rc == NGX_OK && ctx.files_deleted != (ngx_uint_t) -1) {
             ctx.files_deleted++;
+        }
+        if (rc == NGX_DONE && walk_rc == NGX_OK && ctx.files_deleted == 0
+            && ctx.delete_errors == 0 && ctx.scan_errors == 0)
+        {
+            /* a cached error without a file was invalidated: purged, but
+             * no file was unlinked, so "deleted" stays 0 */
+            ngx_memzero(&result, sizeof(result));
+            result.counted = 1;
+            result.code = NGX_PURGE_RESULT_PURGED;
+            ngx_http_finalize_request(r,
+                                      ngx_http_cache_purge_send_result(r, &result));
+            return;
         }
         ngx_http_finalize_request(r, ngx_http_cache_purge_walk_reply(r, &ctx, walk_rc));
         return;
@@ -540,14 +554,86 @@ ngx_http_cache_purge_handler(ngx_http_request_t *r)
 
 /* -- file cache purge --------------------------------------------------- */
 
-ngx_int_t
-ngx_http_file_cache_purge(ngx_http_request_t *r)
+/* Survives the re-entry after NGX_AGAIN (aio): the second open may finish
+ * on a later event, and the handler runs this function again from the top. */
+typedef struct {
+    unsigned  error_cleared:1;
+} ngx_http_cache_purge_state_t;
+
+/*
+ * nginx can keep an upstream error (an intercepted status with error_page, or
+ * a cached 502/504) as a state of the node in the keys zone.  While it is
+ * valid, ngx_http_file_cache_open() returns that status (c->error) instead of
+ * looking at the file, which may still exist from before the error was cached.
+ * Drop the error state so the node is an ordinary one again; the caller opens
+ * it a second time and purges whatever file is left.  ngx_http_file_cache_free()
+ * copies c->error back into the node when the request ends, so the
+ * request-side copy is cleared as well.  valid_sec must be cleared too: any
+ * other request that was served this error before the purge also writes its
+ * c->error back at its end, but with c->valid_sec 0 it leaves valid_sec alone,
+ * so the error it restores is already expired.
+ */
+static ngx_int_t
+ngx_http_cache_purge_clear_error(ngx_http_request_t *r)
 {
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
     ngx_int_t               rc;
 
-    switch (ngx_http_file_cache_open(r)) {
+    c     = r->cache;
+    cache = c->file_cache;
+    rc    = NGX_DECLINED;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    if (c->node->error) {
+        c->node->error      = 0;
+        c->node->valid_sec  = 0;
+        c->node->valid_msec = 0;
+        rc = NGX_OK;
+    }
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    c->error = 0;
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_file_cache_purge(ngx_http_request_t *r)
+{
+    ngx_http_file_cache_t  *cache;
+    ngx_http_cache_t       *c;
+    ngx_http_cache_purge_state_t  *st;
+    ngx_int_t               rc, orc, noent;
+
+    st = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
+    if (st == NULL) {
+        st = ngx_pcalloc(r->pool, sizeof(ngx_http_cache_purge_state_t));
+        if (st == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_http_set_ctx(r, st, ngx_http_cache_purge_module);
+    }
+
+    /* result when no file is found: NGX_DONE when a cached error was
+     * invalidated (nothing unlinked), NGX_DECLINED when there was nothing */
+    noent = st->error_cleared ? NGX_DONE : NGX_DECLINED;
+
+    orc = ngx_http_file_cache_open(r);
+
+    if (r->cache->error != 0 && orc == (ngx_int_t) r->cache->error) {
+        if (ngx_http_cache_purge_clear_error(r) == NGX_OK) {
+            st->error_cleared = 1;
+            noent = NGX_DONE;
+        }
+
+        orc = ngx_http_file_cache_open(r);
+    }
+
+    switch (orc) {
     case NGX_OK:
     case NGX_HTTP_CACHE_STALE:
 # if (nginx_version >= 8001) \
@@ -557,7 +643,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         break;
 
     case NGX_DECLINED:
-        return NGX_DECLINED;
+        return noent;
 
 # if (NGX_HAVE_FILE_AIO)
     case NGX_AGAIN:
@@ -575,7 +661,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 
     if (!c->node->exists) {
         ngx_shmtx_unlock(&cache->shpool->mutex);
-        return NGX_DECLINED;
+        return noent;
     }
 
 # if (nginx_version >= 1000001)
@@ -590,6 +676,8 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 # if (nginx_version >= 8001) \
      || ((nginx_version < 8000) && (nginx_version >= 7060))
     c->node->updating = 0;
+    /* the update lock taken by the open is released here, not at cleanup */
+    c->updating = 0;
 # endif
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
@@ -599,6 +687,10 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
     {
         ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "ngx_cache_purge: deleted \"%V\"", &c->file.name);
+    }
+
+    if (rc == NGX_DECLINED) {
+        return noent;
     }
 
     return rc == NGX_ERROR ? NGX_BUSY : rc;
