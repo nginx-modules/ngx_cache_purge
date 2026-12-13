@@ -467,6 +467,8 @@ ngx_http_cache_purge_background_handler(ngx_event_t *ev)
         ngx_http_cache_purge_recover(work->conf->queue);
     }
 
+    ngx_http_cache_purge_index_tick(work->conf);
+
     /* Keep batch progress across timer slices and thread completions. */
     for ( ;; ) {
         rc = ngx_http_cache_purge_process_queue(cycle, 0);
@@ -553,6 +555,47 @@ ngx_http_cache_purge_thread_done(ngx_event_t *ev)
 
 
 /* -- queue operations --------------------------------------------------- */
+
+ngx_int_t
+ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *name, ngx_str_t *lookup, ngx_str_t *pool_name)
+{
+    ngx_http_cache_purge_queue_t       *queue;
+    ngx_http_cache_purge_queue_item_t  *item;
+    ngx_http_cache_purge_path_t        *path;
+    uint32_t                           hash;
+
+    queue = cmcf->queue;
+    hash = ngx_crc32_short(lookup->data, lookup->len);
+
+    if (!ngx_shmtx_trylock(&queue->shpool->mutex)) {
+        return NGX_AGAIN;
+    }
+
+    path = ngx_http_cache_purge_path_find(queue, name);
+    if (path == NULL) {
+        ngx_shmtx_unlock(&queue->shpool->mutex);
+        return NGX_ERROR;
+    }
+
+    if (ngx_str_rbtree_lookup(&path->rbtree, lookup, hash) != NULL) {
+        ngx_shmtx_unlock(&queue->shpool->mutex);
+        return NGX_OK;
+    }
+
+    item = ngx_http_cache_purge_queue_item_alloc(queue, path, lookup, hash, 0,
+                                                 pool_name, cmcf->protection);
+    if (item == NULL) {
+        ngx_shmtx_unlock(&queue->shpool->mutex);
+        return NGX_AGAIN;
+    }
+
+    ngx_http_cache_purge_queue_item_link(queue, item);
+    ngx_shmtx_unlock(&queue->shpool->mutex);
+
+    return NGX_OK;
+}
+
 
 /* Lock-free: path records are published with a barrier and never removed. */
 ngx_http_cache_purge_path_t *
@@ -885,6 +928,11 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
                  * core inactive expiry owns their remaining physical cleanup. */
                 work->cursor.started = work->cursor.complete = 1;
             }
+        } else if (item->node.str.data[0] == 'I'
+                   && ngx_http_cache_purge_index_build_begin(&work->ctx)
+                      != NGX_OK)
+        {
+            work->cursor.started = work->cursor.complete = 1;
         }
 #if (NGX_THREADS && !NGX_WIN32)
         work->pool = work->task != NULL
@@ -985,6 +1033,9 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
         ngx_slab_free_locked(queue->shpool, item);
     }
     ngx_shmtx_unlock(&queue->shpool->mutex);
+    if (!replay) {
+        ngx_http_cache_purge_index_build_end(&work->ctx, !retry);
+    }
     work->item = NULL;
     work->event.cancelable = 1;
     return NGX_AGAIN;
