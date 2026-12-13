@@ -576,8 +576,7 @@ ngx_http_cache_purge_path_find(ngx_http_cache_purge_queue_t *queue,
 }
 
 
-/* The zone lock is held.  Active work retains its admission credit until
- * final completion. */
+/* Active work retains its admission credit until final completion. */
 ngx_http_cache_purge_queue_item_t *
 ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_path_t *path, ngx_str_t *lookup, uint32_t hash,
@@ -614,7 +613,6 @@ ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
 }
 
 
-/* The zone lock is held. */
 void
 ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_queue_item_t *item)

@@ -428,6 +428,12 @@ ngx_http_cache_purge_path_contains(const ngx_str_t *path,
 
 ngx_int_t
 ngx_http_cache_purge_access_handler(ngx_http_request_t *r);
+/*
+ * Caller must hold cache->shpool->mutex while looking up or clearing a node.
+ * A node returned by ngx_http_cache_purge_cache_node() is valid only while
+ * that lock remains held. Do not hold this lock together with
+ * queue->shpool->mutex, in either order.
+ */
 ngx_http_file_cache_node_t *
 ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5);
 void
@@ -467,6 +473,21 @@ ngx_http_cache_purge_path_find(ngx_http_cache_purge_queue_t *queue,
 ngx_int_t
 ngx_http_cache_purge_probe_credit(ngx_http_cache_purge_queue_t *queue,
     ngx_flag_t take);
+/*
+ * Caller must hold queue->shpool->mutex continuously from the duplicate
+ * lookup in path->rbtree through ngx_http_cache_purge_queue_item_link().
+ * This keeps the lookup, capacity check, allocation, and publication in one
+ * critical section: allocation checks queue->size + queue->running against
+ * queue->max_size, but does not reserve capacity.
+ *
+ * The caller must check path->rbtree before allocating; allocation does not
+ * deduplicate. lookup is 'L' + key (key length <=
+ * NGX_CACHE_PURGE_KEY_MAX_LEN) or 'G' + namespace name. hash is
+ * ngx_crc32_short(lookup->data, lookup->len).
+ *
+ * If allocation succeeds but linking is skipped, free the item with
+ * ngx_slab_free_locked() before releasing the zone mutex.
+ */
 ngx_http_cache_purge_queue_item_t *
 ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_path_t *path, ngx_str_t *lookup, uint32_t hash,

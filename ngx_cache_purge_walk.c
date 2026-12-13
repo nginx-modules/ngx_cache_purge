@@ -648,9 +648,8 @@ ngx_http_cache_purge_md5_decode(ngx_str_t *path, u_char *md5)
 
 
 /*
- * The cache lock is held.  The tree key is the native-width, native-endian
- * MD5 prefix; the remaining bytes are compared in the same order as the
- * cache rbtree.
+ * The tree key is the native-width, native-endian MD5 prefix; the remaining
+ * bytes are compared in the same order as the cache rbtree.
  */
 ngx_http_file_cache_node_t *
 ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5)
@@ -692,7 +691,7 @@ ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5)
 }
 
 
-/* The cache lock is held.  Clear the accounting of a node whose file goes. */
+/* Clear the accounting of a node whose file goes. */
 void
 ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
     ngx_http_file_cache_node_t *fcn)
