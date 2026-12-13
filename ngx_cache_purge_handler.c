@@ -82,8 +82,6 @@ ngx_http_cache_purge_defer(ngx_http_request_t *r)
     ngx_http_cache_purge_request_t  *pr;
     ngx_http_cleanup_t              *cln;
     ngx_http_cache_purge_main_conf_t *cmcf;
-    ngx_http_cache_purge_path_t      *path;
-    ngx_str_t                       *name;
 
     cln = ngx_http_cleanup_add(r, sizeof(*pr));
     if (cln == NULL) {
@@ -109,17 +107,11 @@ ngx_http_cache_purge_defer(ngx_http_request_t *r)
         }
     }
     cmcf = ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module);
-    name = &r->cache->file_cache->path->name;
-    for (path = cmcf->queue->paths; path != NULL; path = path->next) {
-        if (path->name.len == ngx_http_cache_purge_path_length(name)
-            && ngx_http_cache_purge_path_equal(path->name.data, name->data,
-                                               path->name.len))
-        {
-            pr->path = path;
-            ngx_http_cache_purge_stat_wait(path, 1);
-            ngx_http_cache_purge_stat_add(path, NGX_PURGE_OVERFLOW, 1);
-            break;
-        }
+    pr->path = ngx_http_cache_purge_path_find(cmcf->queue,
+                                              &r->cache->file_cache->path->name);
+    if (pr->path != NULL) {
+        ngx_http_cache_purge_stat_wait(pr->path, 1);
+        ngx_http_cache_purge_stat_add(pr->path, NGX_PURGE_OVERFLOW, 1);
     }
     r->main->count++;
     ngx_add_timer(&pr->event, 10);
@@ -664,15 +656,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         return noent;
     }
 
-# if (nginx_version >= 1000001)
-    cache->sh->size -= c->node->fs_size;
-    c->node->fs_size  = 0;
-# else
-    cache->sh->size -= (c->node->length + cache->bsize - 1) / cache->bsize;
-    c->node->length   = 0;
-# endif
-
-    c->node->exists = 0;
+    ngx_http_cache_purge_cache_node_clear(cache, c->node);
 # if (nginx_version >= 8001) \
      || ((nginx_version < 8000) && (nginx_version >= 7060))
     c->node->updating = 0;
