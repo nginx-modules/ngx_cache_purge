@@ -215,6 +215,12 @@ static ngx_command_t  ngx_http_cache_purge_module_commands[] = {
       ngx_http_cache_purge_index_conf,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
+    { ngx_string("cache_purge_index_reconcile"),
+      NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_sec_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof(ngx_http_cache_purge_main_conf_t, index_reconcile), NULL },
+
     { ngx_string("cache_purge_vary_aware"),
       NGX_HTTP_MAIN_CONF|NGX_CONF_FLAG,
       ngx_http_cache_purge_flag,
@@ -677,6 +683,7 @@ ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf)
     cmcf->throttle_ms         = NGX_CONF_UNSET_MSEC;
     cmcf->vary_aware          = NGX_CONF_UNSET;
     cmcf->index_size          = NGX_CONF_UNSET_SIZE;
+    cmcf->index_reconcile     = NGX_CONF_UNSET;
 
     return cmcf;
 }
@@ -703,6 +710,14 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
                              NGX_CACHE_PURGE_THROTTLE_MS_DEFAULT);
     /* Default off: vary-aware walk adds cost; opt in explicitly */
     ngx_conf_init_value(cmcf->vary_aware,          0);
+    ngx_conf_init_value(cmcf->index_reconcile,     600);
+
+    if (cmcf->index_reconcile == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "ngx_cache_purge: cache_purge_index_reconcile "
+                           "must be greater than 0");
+        return NGX_CONF_ERROR;
+    }
 
     /* The capacity and batch size are positive task limits. */
     if (cmcf->queue_size == 0) {

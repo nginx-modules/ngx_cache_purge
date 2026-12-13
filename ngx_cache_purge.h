@@ -250,6 +250,7 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                        *paths;
     ngx_http_cache_purge_protection_t  *protection;
     size_t                              index_size;
+    time_t                              index_reconcile;
     ngx_array_t                         index_shares;
     ngx_array_t                         indexes;
     ngx_str_t                           index_pool;
@@ -325,6 +326,7 @@ typedef struct {
     ngx_dir_t                          *parent_dir;
     ngx_http_cache_purge_namespace_t   *namespace;
     ngx_http_cache_purge_index_t       *index;
+    ngx_uint_t                          index_generation;
     /* Replaces deletion. NGX_ABORT stops the walk; parent_dir is valid
      * only during the call. */
     ngx_int_t                       (*visit)(void *ctx, ngx_str_t *path);

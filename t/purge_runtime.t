@@ -130,6 +130,8 @@ sub config {
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
+    $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
+    my $inactive = $s->{inactive} || '1h';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -226,7 +228,7 @@ http {
     $gateway_http
     client_body_temp_path $s->{root}/client-temp;
     proxy_temp_path $s->{temp};
-    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=1h;
+    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=$inactive;
     proxy_cache_path $s->{cache_b} levels=1:2 keys_zone=b:2m inactive=1h;
     cache_purge_background_queue $background;
     cache_purge_queue_size $s->{capacity};
@@ -2461,6 +2463,89 @@ subtest 'an unreadable cache directory fails the index build once' => sub {
     unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
            'the failed build does not ask for another PURGE');
     is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
+    stop_server($s);
+};
+
+subtest 'a full key index is emptied and rebuilt from the disk' => sub {
+    my %options = (index => $small_index, index_full => 1, reconcile => '3s',
+                   controlled_origin => 1, background => 0);
+    my $s = start_server('index-rebuild', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @fixtures = map { fixture($s, "/cache/fill/$_", $prefix) } 1 .. $full_files;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-rebuild', %options);
+    await(sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ },
+          'the index did not run full', 20);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink @fixtures;
+    is(index_built($s, 'a'), 1, 'the rebuild indexes only the files left on disk');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    stop_server($s);
+};
+
+subtest 'a response in flight across an index reset is recorded' => sub {
+    my %options = (index => $small_index, index_full => 1, reconcile => '1s',
+                   controlled_origin => 1, background => 0, body_hold => 120);
+    my $s = start_server('index-reset-late', %options);
+    is(index_built($s, 'a'), 0, 'the empty cache is indexed');
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
+    for (my $i = 0; $i < $full_files && !$full->(); $i++) {
+        request($s, "/cache/fill-$i");
+    }
+    await($full, 'the index did not run full');
+    find(sub {
+        unlink $_ if -f $_ && /^[0-9a-f]{32}$/ && read_file($_) =~ /\nKEY: [^\n]*\/cache\/fill-/;
+    }, $s->{cache});
+    await(sub { (() = read_file("$s->{root}/error.log")
+                      =~ /key index of cache "a" built with/g) >= 2 },
+          'the index was not rebuilt', 60);
+    ok(!-e "$s->{root}/body-finished", 'the late response is held across the rebuild');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    stop_server($s);
+};
+
+subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
+    my %options = (index => '1m', reconcile => '1s', inactive => '1s',
+                   controlled_origin => 1);
+    my $s = start_server('index-reconcile', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    fixture($s, "/cache/evicted/$_", $prefix) for 1 .. 16;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-reconcile', %options);
+    is(index_built($s, 'a'), 17, 'every file is indexed');
+    my $get = sub {
+        my ($encoding) = @_;
+        my $response = finish_request(pending_request($s, '/cache/varied', 'GET', undef,
+                                                      { 'Accept-Encoding' => $encoding }));
+        like($response, qr/^HTTP\/1\.1 200 /, "$encoding: the response completes");
+    };
+    write_file("$s->{root}/vary", '');
+    $get->('gzip');
+    unlink "$s->{root}/vary" or die $!;
+    # NGINX looks for a variant, then stores the response under the main name.
+    $get->('br');
+    my $dropped;
+    await(sub {
+        $dropped = 0;
+        $dropped += $_ for read_file("$s->{root}/error.log")
+            =~ /key index of cache "a" dropped (\d+) entries of evicted files/g;
+        $dropped >= 19;
+    }, 'evicted entries were not dropped', 120);
+    is($dropped, 19, 'evicted files and the unwritten variant are dropped once the cache is loaded');
     stop_server($s);
 };
 
