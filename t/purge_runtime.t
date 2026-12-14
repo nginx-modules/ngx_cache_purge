@@ -465,7 +465,7 @@ sub start_origin {
                 if ($body_block) {
                     print {$client} substr($body, 0, 65536);
                     write_file("$s->{root}/body-started", $request);
-                    my $until = time + 15;
+                    my $until = time + ($s->{body_hold} || 15);
                     sleep 0.005 until -f "$s->{root}/body-release" || time >= $until;
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
@@ -2200,6 +2200,30 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
        'responses excluded by proxy_no_cache are not recorded');
     is($fills->('index-no-valid', '', 'missing'), 0,
        'responses without a cache validity are not recorded');
+};
+
+subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
+    my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
+    my %old = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    $s->{index} = '1m';
+    reload_server($s);
+    like(read_file("$s->{root}/error.log"),
+         qr/key index of cache "a" is built once the \d+ processes started before it have exited/,
+         'the reload reports the processes it waits for');
+    sleep 2;
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
+           'the index is not built while an old worker still writes');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
+    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    is(index_built($s, 'a'), 1, 'the build indexes the file the old worker stored');
+    stop_server($s);
 };
 
 subtest 'an unreadable cache directory fails the index build once' => sub {

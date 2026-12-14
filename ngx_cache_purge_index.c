@@ -36,6 +36,9 @@ typedef struct {
     ngx_uint_t         state;
     ngx_uint_t         generation;
     ngx_uint_t         entries;
+    ngx_pid_t         *writers;
+    ngx_uint_t         nwriters;
+    time_t             writers_checked;
 } ngx_http_cache_purge_index_sh_t;
 
 struct ngx_http_cache_purge_index_s {
@@ -562,12 +565,47 @@ ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
 }
 
 
+/* Processes older than the zone store files without recording them. */
+static ngx_uint_t
+ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh)
+{
+    ngx_uint_t  i, n;
+
+    if (sh->nwriters == 0) {
+        return 0;
+    }
+
+    if (sh->writers_checked == ngx_time()) {
+        return 1;
+    }
+
+    sh->writers_checked = ngx_time();
+
+    for (i = 0, n = 0; i < sh->nwriters; i++) {
+        if (ngx_http_cache_purge_process_running(sh->writers[i])) {
+            sh->writers[n++] = sh->writers[i];
+        }
+    }
+
+    sh->nwriters = n;
+    if (n != 0) {
+        return 1;
+    }
+
+    ngx_slab_free_locked(ngx_http_cache_purge_index_pool(ix), sh->writers);
+    sh->writers = NULL;
+
+    return 0;
+}
+
+
 void
 ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t    **ix;
-    ngx_uint_t                        i, state;
+    ngx_uint_t                        i, state, waiting;
     ngx_str_t                         build = ngx_string("I");
 
     ix = cmcf->indexes.elts;
@@ -575,10 +613,12 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
     for (i = 0; i < cmcf->indexes.nelts; i++) {
         sh = ngx_http_cache_purge_index_lock(ix[i]);
         state = sh->state;
+        waiting = ngx_http_cache_purge_index_writers_running(ix[i], sh);
         ngx_http_cache_purge_index_unlock(ix[i]);
 
-        if (state == NGX_CACHE_PURGE_INDEX_EMPTY
-            || state == NGX_CACHE_PURGE_INDEX_BUILDING)
+        if (!waiting
+            && (state == NGX_CACHE_PURGE_INDEX_EMPTY
+                || state == NGX_CACHE_PURGE_INDEX_BUILDING))
         {
             (void) ngx_http_cache_purge_queue_task(cmcf,
                                                    &ix[i]->cache->path->name,
@@ -665,6 +705,52 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+/* Runs in the master before it starts the new workers. */
+static ngx_int_t
+ngx_http_cache_purge_index_writers(ngx_shm_zone_t *zone,
+    ngx_slab_pool_t *shpool, ngx_http_cache_purge_index_sh_t *sh)
+{
+    ngx_http_cache_purge_index_t  *ix = zone->data;
+    ngx_pid_t                      pid, upgrade;
+    ngx_int_t                      i;
+    ngx_uint_t                     n;
+
+    upgrade = ngx_http_cache_purge_upgrade_master();
+    n = upgrade != 0;
+
+    for (i = 0; i < ngx_last_process; i++) {
+        n += ngx_http_cache_purge_process_pid(&ngx_processes[i]) != 0;
+    }
+
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    sh->writers = ngx_slab_alloc(shpool, n * sizeof(ngx_pid_t));
+    if (sh->writers == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (upgrade != 0) {
+        sh->writers[sh->nwriters++] = upgrade;
+    }
+
+    for (i = 0; i < ngx_last_process; i++) {
+        pid = ngx_http_cache_purge_process_pid(&ngx_processes[i]);
+        if (pid != 0) {
+            sh->writers[sh->nwriters++] = pid;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, zone->shm.log, 0,
+                  "ngx_cache_purge: key index of cache \"%V\" is built "
+                  "once the %ui processes started before it have exited",
+                  &ix->cache->shm_zone->shm.name, sh->nwriters);
+
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
 {
@@ -687,7 +773,7 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     shpool->log_nomem = 0;
     shpool->data = sh;
 
-    return NGX_OK;
+    return ngx_http_cache_purge_index_writers(zone, shpool, sh);
 }
 
 
