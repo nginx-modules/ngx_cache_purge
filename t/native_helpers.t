@@ -168,6 +168,9 @@ subtest 'bounded traversal and allocation-error cleanup' => sub {
     write_file("$tmp/walk.c", fixture('directory_walk_shim') . "$1\n\n"
                . platform_function('de_info')
                . platform_function('file_info')
+               . "#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)\n"
+               . function('foreign', read_file("$root/ngx_cache_purge_posix.h"))
+               . "#endif\n"
                . platform_function('open_dir')
                . join("\n", map { function($_) }
                       qw(walk_name walk_open walk_close walk_step walk))

@@ -117,6 +117,7 @@ sub config {
         sprintf "\ncache_purge_namespace %s%02d 128k %s/purge-state;", 'n' x 30, $_, $s->{root}
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
+    my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -220,6 +221,7 @@ http {
     cache_purge_batch_size $s->{batch};
     cache_purge_throttle_ms $s->{throttle};
     cache_purge_vary_aware on;
+    $index
     $response
     $legacy
     server {
@@ -463,7 +465,7 @@ sub start_origin {
                 if ($body_block) {
                     print {$client} substr($body, 0, 65536);
                     write_file("$s->{root}/body-started", $request);
-                    my $until = time + 15;
+                    my $until = time + ($s->{body_hold} || 15);
                     sleep 0.005 until -f "$s->{root}/body-release" || time >= $until;
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
@@ -521,7 +523,12 @@ sub start_server {
         make_path(dirname($s->{cache}), "$s->{cache}.real");
         symlink "$s->{cache}.real", $s->{cache} or die $!;
     }
-    make_path($s->{cache}, $s->{cache_b}, "$s->{root}/origin", "$s->{root}/logs");
+    make_path($s->{cache}, "$s->{root}/origin", "$s->{root}/logs");
+    if ($s->{cache_b_file}) {
+        write_file($s->{cache_b}, 'not a cache directory');
+    } else {
+        make_path($s->{cache_b});
+    }
     write_file("$s->{root}/health", 'ready');
     write_file("$s->{root}/origin/$_", "cache fixture $_") for qw(warm item);
     start_origin($s) if $s->{controlled_origin};
@@ -606,6 +613,15 @@ sub stop_server {
     if ($s->{scan_root_fault}) {
         @severe = grep {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
+        } @severe;
+    }
+    if ($s->{index_full}) {
+        @severe = grep { !/\[crit\].*ngx_cache_purge: key index of cache "a" is full/ } @severe;
+    }
+    if ($s->{cache_b_file}) {
+        @severe = grep {
+            !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/
+            && !/\[crit\].*ngx_cache_purge: key index of cache "b" is not built/
         } @severe;
     }
     if ($s->{class_rejected}) {
@@ -2103,6 +2119,168 @@ subtest 'PR72: every walk skips descendant links and accepts a linked root' => s
         }
         stop_server($s);
     }
+};
+
+# Eight pages for each of the two cache zones, the smallest index allowed,
+# and a file count that fills it at any page size and pointer width.
+my $page_size = POSIX::sysconf(POSIX::_SC_PAGESIZE);
+my $small_index = 16 * $page_size;
+my $full_files = 1024 * $page_size / 4096;
+
+sub index_built {
+    my ($s, $zone) = @_;
+    my $entries;
+    await(sub {
+        ($entries) = read_file("$s->{root}/error.log")
+                     =~ /key index of cache "\Q$zone\E" built with (\d+) entries/;
+        defined $entries;
+    }, "key index of cache $zone was not built", 20);
+    return $entries;
+}
+
+sub keyed_files {
+    my ($s, $key) = @_;
+    my @found;
+    find(sub {
+        return unless -f $_ && /^[0-9a-f]{32}$/;
+        push @found, $File::Find::name if index(read_file($_), "\nKEY: $key\n") >= 0;
+    }, $s->{cache});
+    return @found;
+}
+
+subtest 'the key index is built from the cache directory' => sub {
+    my $s = start_server('index-build', index => '1m', background => 0);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
+    my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-build', index => '1m', background => 0);
+    is(index_built($s, 'a'), 1 + @targets,
+       'the build indexes the files at their own paths');
+    is(request($s, '/cache/indexed/*', 'PURGE')->{status}, 200,
+       'wildcard still answered by the walk');
+    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
+    stop_server($s);
+};
+
+subtest 'a full key index stops its build' => sub {
+    my $s = start_server('index-full', index => $small_index, index_full => 1);
+    my $prefix = warm($s);
+    stop_server($s);
+    fixture($s, "/cache/full/$_", $prefix) for 1 .. $full_files;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-full', index => $small_index, index_full => 1);
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "a" is full/ }, 'the index did not run full', 20);
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
+           'a full index is not reported as built');
+    stop_server($s);
+};
+
+subtest 'only responses that are stored are recorded in the key index' => sub {
+    my $fills = sub {
+        my ($name, $settings, $path) = @_;
+        my $s = start_server($name, index => $small_index, index_full => 1,
+                             cache_settings => $settings);
+        is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
+        make_path("$s->{root}/origin/stored");
+        my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
+        for (my $i = 0; $i < $full_files && !$full->(); $i++) {
+            write_file("$s->{root}/origin/stored/$i", "object $i\n");
+            request($s, "/cache/$path/$i");
+        }
+        my $filled = $full->() ? 1 : 0;
+        stop_server($s);
+        return $filled;
+    };
+    is($fills->('index-no-cache-off', 'proxy_no_cache 0;', 'stored'), 1,
+       'stored responses fill the index');
+    is($fills->('index-no-cache-on', 'proxy_no_cache 1;', 'stored'), 0,
+       'responses excluded by proxy_no_cache are not recorded');
+    is($fills->('index-no-valid', '', 'missing'), 0,
+       'responses without a cache validity are not recorded');
+    is($fills->('index-no-cache-header',
+                'add_header X-No-Store 1; proxy_no_cache $sent_http_x_no_store;', 'stored'), 0,
+       'proxy_no_cache sees the headers that later filters add');
+};
+
+subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
+    my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
+    my %old = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    $s->{index} = '1m';
+    reload_server($s);
+    like(read_file("$s->{root}/error.log"),
+         qr/key index of cache "a" is built once the \d+ processes started before it have exited/,
+         'the reload reports the processes it waits for');
+    sleep 2;
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
+           'the index is not built while an old worker still writes');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
+    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    is(index_built($s, 'a'), 1, 'the build indexes the file the old worker stored');
+    stop_server($s);
+};
+
+subtest 'a build queued before a reload waits for the old workers too' => sub {
+    my $s = start_server('index-reload-queued', index => '1m', cache_b_file => 1,
+                         controlled_origin => 1, body_hold => 120);
+    my %old = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    my ($failures, $since) = (0, time);
+    await(sub {
+        my $n = () = read_file("$s->{root}/error.log")
+                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g;
+        ($failures, $since) = ($n, time) if $n != $failures;
+        $failures && time - $since >= 3 && status($s, '/status-b')->{cache}{pending}{total} == 1
+    }, 'the build of cache b did not reach its 10 second retry', 20);
+    unlink $s->{cache_b} or die $!;
+    make_path($s->{cache_b});
+    $s->{index} = '2m';
+    reload_server($s);
+    is(status($s, '/status-b')->{cache}{pending}{total}, 1, 'the retry is still queued');
+    await(sub { my $v = status($s, '/status-b')->{cache};
+                $v->{pending}{total} == 0 && $v->{active} == 0 },
+          'the queued retry was not processed', 20);
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "b" built/,
+           'the queued build does not run while an old worker still writes');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
+    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    is(index_built($s, 'b'), 0, 'the index of cache b is built afterwards');
+    stop_server($s);
+};
+
+subtest 'an unreadable cache directory fails the index build once' => sub {
+    my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
+    my $failures = sub { scalar(() = read_file("$s->{root}/error.log")
+                                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g) };
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "b" is not built, \d+ files or directories could not be read/ },
+          'the failed build was not reported', 30);
+    my $walks = $failures->();
+    cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
+    sleep 3;
+    is($failures->(), $walks, 'the failed build is not retried');
+    my $cleanup = status($s, '/status-b')->{cache}{cleanup};
+    is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
+              'the failed build is not counted as failed cleanup');
+    unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
+           'the failed build does not ask for another PURGE');
+    is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
+    stop_server($s);
 };
 
 subtest 'path protection, concurrent walks and diagnostics' => sub {
