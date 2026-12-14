@@ -2232,19 +2232,26 @@ subtest 'a reload that adds the key index builds it after the old workers exit' 
 subtest 'a build queued before a reload waits for the old workers too' => sub {
     my $s = start_server('index-reload-queued', index => '1m', cache_b_file => 1,
                          controlled_origin => 1, body_hold => 120);
-    my $failures = sub { scalar(() = read_file("$s->{root}/error.log")
-                                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g) };
-    await(sub { $failures->() >= 3 }, 'the build of cache b was not retried', 20);
-    unlink $s->{cache_b} or die $!;
-    make_path($s->{cache_b});
     my %old = map { $_ => 1 } live_workers($s);
     write_file("$s->{root}/body-block", '');
     my $late = pending_request($s, '/cache/late', 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
+    my ($failures, $since) = (0, time);
+    await(sub {
+        my $n = () = read_file("$s->{root}/error.log")
+                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g;
+        ($failures, $since) = ($n, time) if $n != $failures;
+        $failures && time - $since >= 3 && status($s, '/status-b')->{cache}{pending}{total} == 1
+    }, 'the build of cache b did not reach its 10 second retry', 20);
+    unlink $s->{cache_b} or die $!;
+    make_path($s->{cache_b});
     $s->{index} = '2m';
     reload_server($s);
-    sleep 12;
+    is(status($s, '/status-b')->{cache}{pending}{total}, 1, 'the retry is still queued');
+    await(sub { my $v = status($s, '/status-b')->{cache};
+                $v->{pending}{total} == 0 && $v->{active} == 0 },
+          'the queued retry was not processed', 20);
     unlike(read_file("$s->{root}/error.log"), qr/key index of cache "b" built/,
            'the queued build does not run while an old worker still writes');
     write_file("$s->{root}/body-release", '');
