@@ -2200,6 +2200,9 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
        'responses excluded by proxy_no_cache are not recorded');
     is($fills->('index-no-valid', '', 'missing'), 0,
        'responses without a cache validity are not recorded');
+    is($fills->('index-no-cache-header',
+                'add_header X-No-Store 1; proxy_no_cache $sent_http_x_no_store;', 'stored'), 0,
+       'proxy_no_cache sees the headers that later filters add');
 };
 
 subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
@@ -2223,6 +2226,33 @@ subtest 'a reload that adds the key index builds it after the old workers exit' 
     like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
     await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
     is(index_built($s, 'a'), 1, 'the build indexes the file the old worker stored');
+    stop_server($s);
+};
+
+subtest 'a build queued before a reload waits for the old workers too' => sub {
+    my $s = start_server('index-reload-queued', index => '1m', cache_b_file => 1,
+                         controlled_origin => 1, body_hold => 120);
+    my $failures = sub { scalar(() = read_file("$s->{root}/error.log")
+                                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g) };
+    await(sub { $failures->() >= 3 }, 'the build of cache b was not retried', 20);
+    unlink $s->{cache_b} or die $!;
+    make_path($s->{cache_b});
+    my %old = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    $s->{index} = '2m';
+    reload_server($s);
+    sleep 12;
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "b" built/,
+           'the queued build does not run while an old worker still writes');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
+    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    is(index_built($s, 'b'), 0, 'the index of cache b is built afterwards');
     stop_server($s);
 };
 

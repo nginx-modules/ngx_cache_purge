@@ -441,23 +441,29 @@ ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
 }
 
 
+/* no_cache may read headers that later filters add. */
 static ngx_int_t
 ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
 {
     ngx_http_cache_purge_index_t  *ix;
+    ngx_int_t                      rc;
 
-    if (ngx_http_cache_purge_index_will_store(r)) {
-        ix = ngx_http_cache_purge_index_of_cache(
-                 ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
-                 r->cache->file_cache);
-
-        if (ix != NULL) {
-            ngx_http_cache_purge_index_record(ix, r->cache,
-                                              r->connection->log);
-        }
+    rc = ngx_http_cache_purge_next_header_filter(r);
+    if (rc == NGX_ERROR || rc > NGX_OK
+        || !ngx_http_cache_purge_index_will_store(r))
+    {
+        return rc;
     }
 
-    return ngx_http_cache_purge_next_header_filter(r);
+    ix = ngx_http_cache_purge_index_of_cache(
+             ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
+             r->cache->file_cache);
+
+    if (ix != NULL) {
+        ngx_http_cache_purge_index_record(ix, r->cache, r->connection->log);
+    }
+
+    return rc;
 }
 
 
@@ -496,6 +502,51 @@ ngx_http_cache_purge_index_build_visit(void *data, ngx_str_t *path)
 }
 
 
+/* Processes older than the zone store files without recording them. */
+static ngx_uint_t
+ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh)
+{
+    ngx_uint_t  i, n;
+
+    if (sh->nwriters == 0) {
+        return 0;
+    }
+
+    if (sh->writers_checked == ngx_time()) {
+        return 1;
+    }
+
+    sh->writers_checked = ngx_time();
+
+    for (i = 0, n = 0; i < sh->nwriters; i++) {
+        if (ngx_http_cache_purge_process_running(sh->writers[i])) {
+            sh->writers[n++] = sh->writers[i];
+        }
+    }
+
+    sh->nwriters = n;
+    if (n != 0) {
+        return 1;
+    }
+
+    ngx_slab_free_locked(ngx_http_cache_purge_index_pool(ix), sh->writers);
+    sh->writers = NULL;
+
+    return 0;
+}
+
+
+static ngx_uint_t
+ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh)
+{
+    return (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
+            || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
+           && !ngx_http_cache_purge_index_writers_running(ix, sh);
+}
+
+
 ngx_int_t
 ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx)
 {
@@ -512,9 +563,7 @@ ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx)
     rc = NGX_DECLINED;
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
-        || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
-    {
+    if (ngx_http_cache_purge_index_buildable(ix, sh)) {
         sh->state = NGX_CACHE_PURGE_INDEX_BUILDING;
         ctx->index = ix;
         ctx->index_generation = sh->generation;
@@ -565,61 +614,22 @@ ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
 }
 
 
-/* Processes older than the zone store files without recording them. */
-static ngx_uint_t
-ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
-    ngx_http_cache_purge_index_sh_t *sh)
-{
-    ngx_uint_t  i, n;
-
-    if (sh->nwriters == 0) {
-        return 0;
-    }
-
-    if (sh->writers_checked == ngx_time()) {
-        return 1;
-    }
-
-    sh->writers_checked = ngx_time();
-
-    for (i = 0, n = 0; i < sh->nwriters; i++) {
-        if (ngx_http_cache_purge_process_running(sh->writers[i])) {
-            sh->writers[n++] = sh->writers[i];
-        }
-    }
-
-    sh->nwriters = n;
-    if (n != 0) {
-        return 1;
-    }
-
-    ngx_slab_free_locked(ngx_http_cache_purge_index_pool(ix), sh->writers);
-    sh->writers = NULL;
-
-    return 0;
-}
-
-
 void
 ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t    **ix;
-    ngx_uint_t                        i, state, waiting;
+    ngx_uint_t                        i, buildable;
     ngx_str_t                         build = ngx_string("I");
 
     ix = cmcf->indexes.elts;
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
         sh = ngx_http_cache_purge_index_lock(ix[i]);
-        state = sh->state;
-        waiting = ngx_http_cache_purge_index_writers_running(ix[i], sh);
+        buildable = ngx_http_cache_purge_index_buildable(ix[i], sh);
         ngx_http_cache_purge_index_unlock(ix[i]);
 
-        if (!waiting
-            && (state == NGX_CACHE_PURGE_INDEX_EMPTY
-                || state == NGX_CACHE_PURGE_INDEX_BUILDING))
-        {
+        if (buildable) {
             (void) ngx_http_cache_purge_queue_task(cmcf,
                                                    &ix[i]->cache->path->name,
                                                    &build, &cmcf->index_pool);
