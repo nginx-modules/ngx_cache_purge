@@ -323,6 +323,8 @@ typedef struct {
     ngx_http_cache_purge_namespace_t   *namespace;
     ngx_http_cache_purge_index_t       *index;
     ngx_uint_t                          index_generation;
+    /* Replaces deletion. NGX_ABORT stops the walk; parent_dir is valid
+     * only during the call. */
     ngx_int_t                       (*visit)(void *ctx, ngx_str_t *path);
     /* Exact Vary matching also invalidates native cache nodes. */
     ngx_http_file_cache_t  *cache;
@@ -464,6 +466,12 @@ ngx_http_cache_purge_traffic_class_commit(ngx_http_cache_purge_main_conf_t *cmcf
     ngx_log_t *log);
 ngx_int_t
 ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle);
+/*
+ * build_begin() runs on an initialized walk context: NGX_OK sets ctx->index
+ * and ctx->visit, NGX_DECLINED means skip the walk. build_end() runs once,
+ * when the task will not replay. These and tick() take the index mutex; never
+ * call them with queue->shpool->mutex held.
+ */
 void
 ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_flag_t complete);
@@ -519,6 +527,10 @@ ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_queue_item_t *item);
 ngx_int_t
 ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r);
+/*
+ * Takes queue->shpool->mutex itself. NGX_OK: queued or already queued.
+ * NGX_AGAIN: busy or full. NGX_ERROR: unknown cache path.
+ */
 ngx_int_t
 ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
     ngx_str_t *name, ngx_str_t *lookup, ngx_str_t *pool_name);
