@@ -416,15 +416,34 @@ ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
 }
 
 
+static ngx_flag_t
+ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
+{
+    ngx_http_upstream_t  *u;
+
+    u = r->upstream;
+    if (r->cache == NULL || u == NULL || !u->cacheable || r->cached
+        || r->cache->file_cache == NULL || r->cache->keys.nelts == 0)
+    {
+        return 0;
+    }
+
+    if (ngx_http_test_predicates(r, u->conf->no_cache) != NGX_OK) {
+        return 0;
+    }
+
+    return r->cache->valid_sec != 0
+           || ngx_http_file_cache_valid(u->conf->cache_valid,
+                                        u->headers_in.status_n) != 0;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
 {
     ngx_http_cache_purge_index_t  *ix;
 
-    if (r->cache != NULL && r->upstream != NULL && r->upstream->cacheable
-        && !r->cached && r->cache->file_cache != NULL
-        && r->cache->keys.nelts != 0)
-    {
+    if (ngx_http_cache_purge_index_will_store(r)) {
         ix = ngx_http_cache_purge_index_of_cache(
                  ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
                  r->cache->file_cache);

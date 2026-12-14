@@ -2178,6 +2178,30 @@ subtest 'a full key index stops its build' => sub {
     stop_server($s);
 };
 
+subtest 'only responses that are stored are recorded in the key index' => sub {
+    my $fills = sub {
+        my ($name, $settings, $path) = @_;
+        my $s = start_server($name, index => $small_index, index_full => 1,
+                             cache_settings => $settings);
+        is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
+        make_path("$s->{root}/origin/stored");
+        my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
+        for (my $i = 0; $i < $full_files && !$full->(); $i++) {
+            write_file("$s->{root}/origin/stored/$i", "object $i\n");
+            request($s, "/cache/$path/$i");
+        }
+        my $filled = $full->() ? 1 : 0;
+        stop_server($s);
+        return $filled;
+    };
+    is($fills->('index-no-cache-off', 'proxy_no_cache 0;', 'stored'), 1,
+       'stored responses fill the index');
+    is($fills->('index-no-cache-on', 'proxy_no_cache 1;', 'stored'), 0,
+       'responses excluded by proxy_no_cache are not recorded');
+    is($fills->('index-no-valid', '', 'missing'), 0,
+       'responses without a cache validity are not recorded');
+};
+
 subtest 'an unreadable cache directory fails the index build once' => sub {
     my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
     my $failures = sub { scalar(() = read_file("$s->{root}/error.log")
@@ -2189,6 +2213,11 @@ subtest 'an unreadable cache directory fails the index build once' => sub {
     cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
     sleep 3;
     is($failures->(), $walks, 'the failed build is not retried');
+    my $cleanup = status($s, '/status-b')->{cache}{cleanup};
+    is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
+              'the failed build is not counted as failed cleanup');
+    unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
+           'the failed build does not ask for another PURGE');
     is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
     stop_server($s);
 };

@@ -845,7 +845,7 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     ngx_http_cache_purge_queue_t       *queue;
     ngx_http_cache_purge_queue_item_t  *item, *head;
     ngx_int_t                          rc;
-    ngx_uint_t                         replay, i, retry, inspected;
+    ngx_uint_t                         replay, i, retry, cleanup, inspected;
     ngx_http_cache_purge_namespace_t  **namespaces;
 
     queue = work->conf->queue;
@@ -982,6 +982,7 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     }
 
     retry = work->ctx.scan_errors || work->ctx.delete_errors;
+    cleanup = work->ctx.index == NULL;
     replay = item->rerun || !work->cursor.complete;
     if (replay) {
         item->retries = 0;
@@ -992,8 +993,8 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
                             : item->retries == 1 ? 1000 : 10000);
         item->retries++;
         replay = 1;
-        ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_RETRIED, 1);
-    } else if (retry) {
+        ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_RETRIED, cleanup);
+    } else if (retry && cleanup) {
         ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_EXHAUSTED, 1);
         ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
                       "ngx_cache_purge: cleanup of \"%V\" exhausted three "
@@ -1006,7 +1007,7 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_DELETE_ERRORS,
                                 work->ctx.delete_errors);
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_SCAN_ERRORS,
-                                work->ctx.scan_errors);
+                                cleanup ? work->ctx.scan_errors : 0);
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_DELETED_BYTES,
                                 work->ctx.bytes_deleted);
     queue->running--;
