@@ -323,7 +323,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Liên kết location với không gian tên có sẵn, cung cấp `$cache_purge_key`. Dùng biến này làm toàn bộ `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` hoặc `uwsgi_cache_key`, kể cả location PURGE riêng tương ứng. Nếu khóa bản địa mở rộng khác khóa sinh ra, PURGE trả `500` thay vì xác nhận vô hiệu hóa nghiêm ngặt. Không tham chiếu `$cache_purge_key` trong chính biểu thức logic của nó. Khóa logic tối đa 8096 byte. Chỉ liên kết location tham gia khi nơi khác cần hành vi cũ; không có `off` để bỏ liên kết kế thừa.
+Liên kết location với không gian tên có sẵn, cung cấp `$cache_purge_key`. Dùng biến này làm toàn bộ `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` hoặc `uwsgi_cache_key`, kể cả location PURGE riêng tương ứng. Nếu khóa bản địa mở rộng khác khóa sinh ra, PURGE trả `500` thay vì xác nhận vô hiệu hóa nghiêm ngặt. Không tham chiếu `$cache_purge_key` trong chính biểu thức logic của nó. Khóa logic tối đa 8096 byte. PURGE có biểu thức khai triển thành chuỗi rỗng (ví dụ `"$arg_v"` khi thiếu tham số) bị từ chối với `400 empty_selector`; chỉ `*` và `purge_all` mới chọn toàn bộ không gian tên. Mọi yêu cầu có biểu thức rỗng cũng dùng chung một mục cache, vì vậy hãy đưa vào biểu thức một phần không rỗng, chẳng hạn URI. Chỉ liên kết location tham gia khi nơi khác cần hành vi cũ; không có `off` để bỏ liên kết kế thừa.
 
 <a id="proxy_cache_refresh"></a>
 

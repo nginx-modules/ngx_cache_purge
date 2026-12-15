@@ -319,6 +319,12 @@ ngx_http_cache_purge_generation_invalidate(ngx_http_cache_purge_namespace_t *ns,
         ngx_shmtx_unlock(&slab->mutex);
         return NGX_DECLINED;
     }
+    if (!all && key->len == 0) {
+        /* Backstop: only "*" and purge_all select the whole namespace. This
+         * tests the original length, as "*" is reduced to zero below. */
+        ngx_shmtx_unlock(&slab->mutex);
+        return NGX_DECLINED;
+    }
     if (state->serial == (uint64_t) -1) {
         ngx_shmtx_unlock(&slab->mutex);
         return NGX_ERROR;

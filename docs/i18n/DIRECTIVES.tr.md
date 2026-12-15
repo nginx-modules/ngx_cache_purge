@@ -323,7 +323,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Location’ı mevcut ad alanına bağlayıp `$cache_purge_key` sunar. İlgili ayrı PURGE location’ı dahil `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` veya `uwsgi_cache_key` değerinin tamamını bu değişkene ayarlayın. Açılmış yerel anahtar üretilenden farklıysa PURGE, sıkı geçersizleştirme iddiası yerine `500` verir. `$cache_purge_key` kendi mantıksal ifadesinde kullanılmamalıdır. Mantıksal üst sınır 8096 bayt. Eski davranış gereken diğer location’ları bağlamayın; miras alınan bağı iptal eden `off` yoktur.
+Location’ı mevcut ad alanına bağlayıp `$cache_purge_key` sunar. İlgili ayrı PURGE location’ı dahil `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` veya `uwsgi_cache_key` değerinin tamamını bu değişkene ayarlayın. Açılmış yerel anahtar üretilenden farklıysa PURGE, sıkı geçersizleştirme iddiası yerine `500` verir. `$cache_purge_key` kendi mantıksal ifadesinde kullanılmamalıdır. Mantıksal üst sınır 8096 bayt. İfadesi boş dizeye açılan bir PURGE (örneğin bağımsız değişkeni olmayan `"$arg_v"`) `400 empty_selector` ile reddedilir; tüm ad alanını yalnızca `*` ve `purge_all` seçer. İfadesi boş olan tüm istekler ayrıca tek bir önbellek girdisini paylaşır; bu yüzden ifadeye URI gibi boş olmayan bir parça ekleyin. Eski davranış gereken diğer location’ları bağlamayın; miras alınan bağı iptal eden `off` yoktur.
 
 <a id="proxy_cache_refresh"></a>
 

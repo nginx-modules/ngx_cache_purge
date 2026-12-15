@@ -323,7 +323,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-将 location 绑定到已有命名空间并提供 `$cache_purge_key`。将完整的 `proxy_cache_key`、`fastcgi_cache_key`、`scgi_cache_key` 或 `uwsgi_cache_key` 设为此变量，对应的独立 PURGE location 也必须如此。若展开后的原生键与生成键不同，PURGE 返回 `500`，不会声称完成严格失效。逻辑表达式中不要引用 `$cache_purge_key` 自身。逻辑键最大 8096 字节。若其他 location 需要传统语义，仅绑定参与的 location；没有用于取消继承绑定的 `off` 形式。
+将 location 绑定到已有命名空间并提供 `$cache_purge_key`。将完整的 `proxy_cache_key`、`fastcgi_cache_key`、`scgi_cache_key` 或 `uwsgi_cache_key` 设为此变量，对应的独立 PURGE location 也必须如此。若展开后的原生键与生成键不同，PURGE 返回 `500`，不会声称完成严格失效。逻辑表达式中不要引用 `$cache_purge_key` 自身。逻辑键最大 8096 字节。表达式展开为空字符串的 PURGE（例如缺少参数的 `"$arg_v"`）会被 `400 empty_selector` 拒绝；只有 `*` 和 `purge_all` 才能选择整个命名空间。表达式为空的所有请求还会共用同一个缓存条目，因此请在表达式中包含 URI 等非空部分。若其他 location 需要传统语义，仅绑定参与的 location；没有用于取消继承绑定的 `off` 形式。
 
 <a id="proxy_cache_refresh"></a>
 

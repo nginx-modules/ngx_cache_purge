@@ -202,6 +202,15 @@ ngx_http_cache_purge_dispatch(ngx_http_request_t *r)
         return ngx_http_cache_refresh_start(r);
     }
 # endif
+    if (conf->namespace != NULL && !conf->conf->purge_all && len == 0) {
+        /* An empty logical selector names no key: it must not widen to the
+         * whole namespace, which only "*" and purge_all select. */
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "ngx_cache_purge: empty selector for namespace \"%V\" "
+                      "rejected, use \"*\" or purge_all to invalidate it",
+                      &conf->namespace->name);
+        return ngx_http_cache_purge_reply(r, NGX_PURGE_RESULT_EMPTY_SELECTOR);
+    }
     if (conf->namespace != NULL
         || (cmcf->background_purge
             && (conf->conf->purge_all || ngx_http_cache_purge_is_partial(r))))

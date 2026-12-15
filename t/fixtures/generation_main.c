@@ -64,7 +64,17 @@ int main(void)
     assert(before - live <= 64 && live == 0);
 
     /* The trie loop must visit a single-byte selector, but never an empty one. */
-    assert(ngx_http_cache_purge_generation_invalidate(&ns, &empty, 0, NULL) == NGX_OK);
+    before = state.serial;
+    generation = state.baseline;
+    assert(ngx_http_cache_purge_generation_invalidate(&ns, &empty, 0, NULL)
+           == NGX_DECLINED);
+    assert(state.serial == before && state.baseline == generation);
+    assert(state.exact == NULL && state.prefix == NULL && live == 0 && !locked);
+
+    /* A literal "*" and purge_all keep their namespace-wide semantics. */
+    assert(ngx_http_cache_purge_generation_invalidate(&ns, &all, 0, NULL) == NGX_OK);
+    assert(state.baseline == state.serial && live == 0);
+    assert(ngx_http_cache_purge_generation_invalidate(&ns, &empty, 1, NULL) == NGX_OK);
     assert(state.baseline == state.serial && live == 0);
     assert(ngx_http_cache_purge_generation_invalidate(&ns, &one, 0, NULL) == NGX_OK);
     assert(ngx_http_cache_purge_generation_lookup(&state, &one) == state.serial);
@@ -88,7 +98,7 @@ int main(void)
     assert(state.exact == NULL && state.prefix == NULL);
     while (state.garbage != NULL) {
         before = live;
-        assert(ngx_http_cache_purge_generation_invalidate(&ns, &empty, 0, NULL) == NGX_OK);
+        assert(ngx_http_cache_purge_generation_invalidate(&ns, &all, 0, NULL) == NGX_OK);
         assert(before - live <= 64);
     }
     assert(live == 0 && !locked);

@@ -22,6 +22,7 @@ The status endpoint reports aggregate queue and cleanup counters. It is not a pe
 | 200 | `refresh_complete` | REFRESH scan/page processing finished; inspect entry results |
 | 200 | `refresh_incomplete` | REFRESH needs continuation or reached its time limit |
 | 400 | `invalid_selector` | Selector exceeds the supported key length |
+| 400 | `empty_selector` | A namespace PURGE selector expanded to an empty string; use `*` or `purge_all` to invalidate the whole namespace |
 | 400 | `invalid_cursor` | REFRESH cursor is not a single 32-digit hexadecimal value |
 | 403 | `access_denied` | Module access list rejected the client |
 | 405 | `method_not_allowed` | Wrong method for a dedicated endpoint; `Allow` lists accepted methods |
@@ -33,7 +34,7 @@ The status endpoint reports aggregate queue and cleanup counters. It is not a pe
 
 Missing entries are successful idempotent outcomes (`200 no_match`), not failed HTTP preconditions. Generation invalidation of an absent key still returns `invalidated`. A completed REFRESH can contain origin/transport errors for individual entries; inspect its existing `results` and continuation fields. See [REFRESH semantics and edge cases](REFRESH.md) for origin-status policy, metadata limitations, cancellation and retry behavior. A directory scan failure returns `500 scan_failed`; it does not return a normal continuation document.
 
-Physical wildcard prefixes are limited to 511 bytes excluding the trailing `*`. Exact keys with Vary-aware traversal have the same 511-byte limit. Namespace selectors allow 8096 bytes including a trailing `*`. Oversized selectors are rejected before deletion; physical `purge_all` does not need a prefix. Native cache-file validation has its separate 8192-byte key limit.
+Physical wildcard prefixes are limited to 511 bytes excluding the trailing `*`. Exact keys with Vary-aware traversal have the same 511-byte limit. Namespace selectors allow 8096 bytes including a trailing `*`. Empty namespace selectors are rejected with `400 empty_selector` and change nothing; only a literal `*` or `purge_all` selects the whole namespace. Oversized selectors are rejected before deletion; physical `purge_all` does not need a prefix. Native cache-file validation has its separate 8192-byte key limit.
 
 The module does not translate errors generated before its handler runs by NGINX request parsing, authentication, access phases or other modules. Core body-discard errors also retain core handling. Memory exhaustion and a closed connection can prevent even an error response from being delivered. Custom filters or internal redirects can replace responses. This catalog covers module-owned terminal outcomes, not every possible NGINX/network failure.
 

@@ -50,6 +50,7 @@ static const ngx_http_cache_purge_response_t ngx_http_cache_purge_responses[] = 
     NGX_PURGE_RESPONSE(200, "refresh_complete", "OK", "The refresh scan finished; inspect each entry result."),
     NGX_PURGE_RESPONSE(200, "refresh_incomplete", "OK", "Refresh is incomplete; inspect the cursor and entry results."),
     NGX_PURGE_RESPONSE(400, "invalid_selector", "Bad Request", "The selector exceeds the supported key length."),
+    NGX_PURGE_RESPONSE(400, "empty_selector", "Bad Request", "An empty selector is rejected; use * or purge_all to invalidate the whole namespace."),
     NGX_PURGE_RESPONSE(400, "invalid_cursor", "Bad Request", "Provide one cursor containing exactly 32 hexadecimal digits."),
     NGX_PURGE_RESPONSE(405, "method_not_allowed", "Method Not Allowed", "Use a method listed in the Allow header."),
     NGX_PURGE_RESPONSE(403, "access_denied", "Forbidden", "The client is not permitted to purge this cache."),

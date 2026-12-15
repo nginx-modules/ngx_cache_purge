@@ -323,7 +323,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-location を既存の名前空間に結び付け、`$cache_purge_key` を提供します。`proxy_cache_key`、`fastcgi_cache_key`、`scgi_cache_key`、`uwsgi_cache_key` の全体をこの変数に設定し、対応する別 PURGE location にも同じ設定を適用します。展開したネイティブキーが生成キーと異なる PURGE は、厳密な無効化を装わず `500` で失敗します。論理式内で `$cache_purge_key` 自身を参照しないでください。論理キーは最大 8096 バイトです。他の location で従来の動作が必要なら参加する location のみに設定してください。継承した設定を解除する `off` はありません。
+location を既存の名前空間に結び付け、`$cache_purge_key` を提供します。`proxy_cache_key`、`fastcgi_cache_key`、`scgi_cache_key`、`uwsgi_cache_key` の全体をこの変数に設定し、対応する別 PURGE location にも同じ設定を適用します。展開したネイティブキーが生成キーと異なる PURGE は、厳密な無効化を装わず `500` で失敗します。論理式内で `$cache_purge_key` 自身を参照しないでください。論理キーは最大 8096 バイトです。式が空文字列に展開される PURGE（例: 引数のない `"$arg_v"`）は `400 empty_selector` で拒否されます。名前空間全体を選択できるのは `*` と `purge_all` のみです。式が空のリクエストはすべて 1 つのキャッシュエントリを共有するため、URI など空にならない部分を式に含めてください。他の location で従来の動作が必要なら参加する location のみに設定してください。継承した設定を解除する `off` はありません。
 
 <a id="proxy_cache_refresh"></a>
 
