@@ -668,7 +668,9 @@ no cache configured for this location
 # Test::Nginx runs master and workers as root, so the namespace
 # demotes itself to non-persistent with an explicit alert; that alert is
 # the intended behavior here, any other alert still fails the test.
-["\\[alert\\](?! ngx_cache_purge: namespace \"refresh_if\": master and worker processes run as the same user)"]
+# Test::Nginx compares a plain string literally, so the exclusion has to
+# be a pattern; it allows the process identifier after "[alert]".
+[qr/\[alert\](?! \d+#\d+: ngx_cache_purge: namespace "refresh_if": master and worker processes run as the same user)/]
 
 === TEST 26: PURGE of an upstream error kept only in the keys zone (error_page) removes it
 --- http_config eval: $::HttpConfig
