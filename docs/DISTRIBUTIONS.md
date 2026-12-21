@@ -1,7 +1,7 @@
 # Distribution packages
 
 The packages and ports below are maintained by their respective distribution
-or community projects. The matrix is a snapshot checked on **2026-12-08**;
+or community projects. The matrix is a snapshot checked on **2026-12-21**;
 package versions and architecture coverage can change independently of this
 repository.
 
@@ -16,8 +16,8 @@ commitment from a distribution.
 | --- | --- | ---: | ---: | --- |
 | `bookworm` | 12 · oldstable | `1:2.3-4` | 2.3 · pre-fork | [package](https://packages.debian.org/bookworm/libnginx-mod-http-cache-purge) |
 | `trixie` | 13 · stable | `1:2.5.3-3` | 2.5.3 · this fork | [package](https://packages.debian.org/trixie/libnginx-mod-http-cache-purge) |
-| `forky` | 14 · testing | `1:3.0.4-1` | 3.0.4 · this fork | [package](https://packages.debian.org/forky/libnginx-mod-http-cache-purge) |
-| `sid` | unstable | `1:3.0.4-1` | 3.0.4 · this fork | [package](https://packages.debian.org/sid/libnginx-mod-http-cache-purge) |
+| `forky` | 14 · testing | `1:4.0.2-1` | 4.0.2 · this fork | [package](https://packages.debian.org/forky/libnginx-mod-http-cache-purge) |
+| `sid` | unstable | `1:4.0.2-1` | 4.0.2 · this fork | [package](https://packages.debian.org/sid/libnginx-mod-http-cache-purge) |
 
 Sources: [Debian package tracker](https://tracker.debian.org/pkg/libnginx-mod-http-cache-purge) · [all-suite package search](https://packages.debian.org/search?keywords=libnginx-mod-http-cache-purge&searchon=names&suite=all&section=all).
 
@@ -46,11 +46,11 @@ revision.
 
 | Branch | Branch status | Module source | Package index |
 | --- | --- | ---: | --- |
-| `v3.21` | on-request support; EOL 2026-11-01 | 2.5.3 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.21&name=nginx-mod-http-cache-purge) |
+| `v3.21` | on-request support · main EOL 2026-11-01 | 2.5.3 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.21&name=nginx-mod-http-cache-purge) |
 | `v3.22` | stable · main | 2.5.3 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.22&name=nginx-mod-http-cache-purge) |
 | `v3.23` | stable · main | 2.5.4 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.23&name=nginx-mod-http-cache-purge) |
-| `v3.24` | stable · main | 3.0.4 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.24&name=nginx-mod-http-cache-purge) |
-| `v3.25` | stable · newly released 2026-12-03 | not published yet | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.25&name=nginx-mod-http-cache-purge) |
+| `v3.24` | stable · main and community | 3.0.4 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.24&name=nginx-mod-http-cache-purge) |
+| `v3.25` | stable · released 2026-12-03 · main and community | 3.0.4 | [packages](https://pkgs.alpinelinux.org/packages?branch=v3.25&name=nginx-mod-http-cache-purge) |
 | `edge` | rolling development | 3.0.4 | [packages](https://pkgs.alpinelinux.org/packages?branch=edge&name=nginx-mod-http-cache-purge) |
 
 The index is architecture-specific: select the target architecture before
@@ -62,11 +62,11 @@ See [Alpine release branches](https://www.alpinelinux.org/releases/) and the
 
 | System | Package or port | Packaging source and details |
 | --- | --- | --- |
-| Arch Linux | [`nginx-mod-cache_purge`](https://archlinux.org/packages/extra/x86_64/nginx-mod-cache_purge/) | Extra repository; [PKGBUILD](https://gitlab.archlinux.org/archlinux/packaging/packages/nginx-mod-cache_purge/-/blob/main/PKGBUILD) |
+| Arch Linux | [`nginx-mod-cache_purge`](https://archlinux.org/packages/extra/x86_64/nginx-mod-cache_purge/) | Extra repository; package `3.0.4-1` for x86_64 (built against NGINX `1.30.5`); [PKGBUILD](https://gitlab.archlinux.org/archlinux/packaging/packages/nginx-mod-cache_purge/-/blob/main/PKGBUILD) |
 | Arch Linux AUR | [`nginx-mainline-mod-cache_purge`](https://aur.archlinux.org/packages/nginx-mainline-mod-cache_purge) | Community-maintained recipe for `nginx-mainline`; [PKGBUILD](https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h=nginx-mainline-mod-cache_purge) |
-| Gentoo | [`www-nginx/ngx-cache-purge`](../packaging/gentoo/README.md) | Ebuilds maintained in this repository; not part of the official Gentoo repository |
-| FreeBSD / NGINX | [`www/nginx-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge/Makefile); supplies sources for the NGINX ports |
-| FreeBSD / Angie | [`www/angie-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge/Makefile); dynamic Angie module |
+| Gentoo | [`www-nginx/ngx-cache-purge`](https://github.com/gentoo/gentoo/tree/master/www-nginx/ngx-cache-purge) | Official Gentoo repository: `4.0.2-r1` (`~amd64 ~arm64`, testing keywords; not yet stabilized); [ebuild](https://github.com/gentoo/gentoo/blob/master/www-nginx/ngx-cache-purge/ngx-cache-purge-4.0.2-r1.ebuild). Separately maintained ebuilds with the latest releases are kept in this repository, outside the official Gentoo repository: [packaging/gentoo](../packaging/gentoo/README.md) |
+| FreeBSD / NGINX | [`www/nginx-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge) | Port for module source `3.0.4`; [Port Makefile](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge/Makefile); supplies sources for the NGINX ports |
+| FreeBSD / Angie | [`www/angie-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge) | Angie dynamic module, source `3.0.2`; current 2026Q4 quarterly port version `3.0.2_5,1`; [Port Makefile](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge/Makefile) |
 
 ## Version and binary compatibility
 
@@ -83,8 +83,9 @@ or operating system can be loaded by another. See [dynamic module
 compatibility](BINARY_MODULES.md) and [migration requirements](MIGRATION.md).
 
 This repository's CI matrix is separate from downstream package availability:
-the Alpine architecture workflow currently builds against Alpine `3.24`,
-while the standard build and integration workflows use Ubuntu `24.04`. Those
+the Alpine architecture workflow currently builds against Alpine `3.24`;
+the standard integration matrix uses Ubuntu `24.04` (with Ubuntu `20.04` in
+extended checks), and the compatibility build lane uses Ubuntu `24.04`. Those
 jobs do not certify every downstream package listed above. See
 [`arch.yml`](../.github/workflows/arch.yml) and
 [`build-test-release.yml`](../.github/workflows/build-test-release.yml).
