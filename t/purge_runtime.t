@@ -4033,8 +4033,9 @@ C
 # The OS CSPRNG can fail after the very first draw.  Every epoch candidate
 # must be prepared before anything touches the state directory, so a
 # transient failure disables the run without leaving a single artifact.
-subtest 'entropy failing after the first draw disables the trusted boot before any state write' => sub {
-    skip_unless_trusted();
+# Both subtests share the preload.  The root-only one also runs where the
+# trusted deployment cannot be set up, so it is built outside that gate.
+sub entropy_fault_preload {
     my $preload = "$base/entropy-transient.so";
     my $source = "$base/entropy-transient.c";
     write_file($source, <<'C');
@@ -4065,6 +4066,12 @@ C
     system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', $source,
            '-o', $preload, '-ldl') == 0
         or die 'cannot compile the transient entropy preload';
+    return $preload;
+}
+
+subtest 'entropy failing after the first draw disables the trusted boot before any state write' => sub {
+    skip_unless_trusted();
+    my $preload = entropy_fault_preload();
 
     my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
 
@@ -4087,7 +4094,7 @@ C
 
 subtest 'entropy failing after the first draw disables the same-UID boot before any state write' => sub {
     plan skip_all => 'requires root' unless $> == 0;
-    my $preload = "$base/entropy-transient.so";
+    my $preload = entropy_fault_preload();
     my %env = (ld_preload => $preload, env => { GETRANDOM_FAIL_AFTER => 1 });
     my $u = start_server('entropy-transient-uid', workers => 1, strict => 1,
                          throttle => '60s', %env, worker_user => 'root',
