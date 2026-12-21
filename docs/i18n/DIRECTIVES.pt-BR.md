@@ -403,7 +403,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Vincula o location a um namespace existente e expõe `$cache_purge_key`. Use essa variável como chave inteira em `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` ou `uwsgi_cache_key`, inclusive no location PURGE separado correspondente. Se a chave nativa expandida divergir da gerada, PURGE retorna `500` em vez de afirmar invalidação estrita. Não referencie `$cache_purge_key` em sua própria expressão lógica. O limite lógico é 8096 bytes. Vincule somente locations participantes quando os demais precisarem da semântica legada; não existe forma `off` para cancelar uma vinculação herdada.
+Vincula o location a um namespace existente e expõe `$cache_purge_key`. Use essa variável como chave inteira em `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` ou `uwsgi_cache_key`, inclusive no location PURGE separado correspondente. Se a chave nativa expandida divergir da gerada, PURGE retorna `500` em vez de afirmar invalidação estrita. Não referencie `$cache_purge_key` em sua própria expressão lógica. O limite lógico é 8096 bytes. Um PURGE cuja expressão se expande para uma string vazia (por exemplo, `"$arg_v"` sem o argumento) é rejeitado com `400 empty_selector`; somente `*` e `purge_all` selecionam todo o namespace. Além disso, todas as requisições com expressão vazia compartilham uma única entrada de cache; inclua na expressão uma parte não vazia, como a URI. Vincule somente locations participantes quando os demais precisarem da semântica legada; não existe forma `off` para cancelar uma vinculação herdada.
 
 <a id="proxy_cache_refresh"></a>
 

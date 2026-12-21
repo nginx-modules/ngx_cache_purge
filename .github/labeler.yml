@@ -1,0 +1,81 @@
+# Persistent Label Manager rules for PR component labels.
+# Types, workflow, risk and complexity remain explicit maintainer decisions.
+# appendOnly prevents this automation from removing a maintainer-applied label.
+version: 1
+appendOnly: true
+labels:
+  - label: 'component/purge'
+    type: 'pull_request'
+    files:
+      - '^(ngx_cache_purge_handler|ngx_cache_purge_walk)\.c$'
+
+  - label: 'component/http'
+    type: 'pull_request'
+    files:
+      - '^(ngx_cache_purge_handler|ngx_cache_purge_response)\.c$'
+
+  - label: 'component/cache'
+    type: 'pull_request'
+    files:
+      - '^ngx_cache_purge_invalidation\.[ch]$'
+
+  - label: 'component/shared-memory'
+    type: 'pull_request'
+    files:
+      - '^ngx_cache_purge_invalidation\.[ch]$'
+
+  - label: 'component/config'
+    type: 'pull_request'
+    files:
+      - '^config$'
+      - '^\.github/(ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md)$'
+
+  - label: 'component/core'
+    type: 'pull_request'
+    files:
+      - '^(ngx_cache_purge_module\.c|ngx_cache_purge\.h)$'
+
+  - label: 'component/refresh'
+    type: 'pull_request'
+    files:
+      - '^ngx_cache_purge_refresh\.c$'
+
+  - label: 'component/queue'
+    type: 'pull_request'
+    files:
+      - '^ngx_cache_purge_queue\.c$'
+
+  - label: 'component/platform'
+    type: 'pull_request'
+    files:
+      - '^(config|ngx_cache_purge_(posix|win32|upstream)\.h)$'
+      - '^\.github/workflows/(arch|vm)\.yml$'
+      - '^t/ci_matrix\.pl$'
+
+  - label: 'component/packaging'
+    type: 'pull_request'
+    files:
+      - '^packaging/.*$'
+      - '^docs/DISTRIBUTIONS\.md$'
+
+  - label: 'component/tests'
+    type: 'pull_request'
+    files:
+      - '^t/.*$'
+
+  - label: 'component/ci'
+    type: 'pull_request'
+    files:
+      - '^\.github/workflows/.*$'
+      - '^\.github/actions/.*$'
+      - '^\.github/dependabot\.yml$'
+      - '^tools/.*$'
+      - '^Makefile$'
+      - '^t/(Dockerfile|docker-compose\.test\.yml|ci_matrix\.pl|build_verify\.pl|pvs_studio\.sh|pvs_targets\.pl|portable_test\.sh|test_(platform_workflows|pvs_studio|release)\.py)$'
+
+  - label: 'component/docs'
+    type: 'pull_request'
+    files:
+      - '^docs/.*\.md$'
+      - '^README\.md$'
+      - '^\.github/CONTRIBUTING\.md$'

@@ -403,7 +403,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Lie le location à un espace existant et expose `$cache_purge_key`. Cette variable doit être la totalité de `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` ou `uwsgi_cache_key`, y compris dans le location PURGE distinct. Une clé native développée différente de la clé générée fait échouer PURGE avec `500`, sans prétendre à une invalidation stricte. Ne référencez pas `$cache_purge_key` dans sa propre expression. Maximum logique : 8096 octets. Ne liez que les locations participants si les autres gardent l’ancien fonctionnement ; aucun `off` n’annule une liaison héritée.
+Lie le location à un espace existant et expose `$cache_purge_key`. Cette variable doit être la totalité de `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` ou `uwsgi_cache_key`, y compris dans le location PURGE distinct. Une clé native développée différente de la clé générée fait échouer PURGE avec `500`, sans prétendre à une invalidation stricte. Ne référencez pas `$cache_purge_key` dans sa propre expression. Maximum logique : 8096 octets. Un PURGE dont l’expression se développe en chaîne vide (par exemple `"$arg_v"` sans l’argument) est rejeté avec `400 empty_selector` ; seuls `*` et `purge_all` sélectionnent tout l’espace. De plus, toutes les requêtes dont l’expression est vide partagent une même entrée de cache ; incluez dans l’expression une partie non vide, comme l’URI. Ne liez que les locations participants si les autres gardent l’ancien fonctionnement ; aucun `off` n’annule une liaison héritée.
 
 <a id="proxy_cache_refresh"></a>
 

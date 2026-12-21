@@ -403,7 +403,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Bindet die Location an einen vorhandenen Namespace und stellt `$cache_purge_key` bereit. Den vollständigen `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` oder `uwsgi_cache_key` auf diese Variable setzen, auch in separaten PURGE-Locations. Weicht der ausgewertete native Schlüssel ab, endet PURGE mit `500`, statt strenge Invalidierung vorzutäuschen. `$cache_purge_key` darf nicht in seinem eigenen logischen Ausdruck vorkommen. Logische Schlüssel sind höchstens 8096 Bytes lang. Nur beteiligte Locations binden, wenn andere Legacy-Semantik brauchen; ein `off` zum Aufheben einer geerbten Bindung existiert nicht.
+Bindet die Location an einen vorhandenen Namespace und stellt `$cache_purge_key` bereit. Den vollständigen `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` oder `uwsgi_cache_key` auf diese Variable setzen, auch in separaten PURGE-Locations. Weicht der ausgewertete native Schlüssel ab, endet PURGE mit `500`, statt strenge Invalidierung vorzutäuschen. `$cache_purge_key` darf nicht in seinem eigenen logischen Ausdruck vorkommen. Logische Schlüssel sind höchstens 8096 Bytes lang. Ein PURGE, dessen Ausdruck zu einer leeren Zeichenfolge expandiert (z. B. `"$arg_v"` ohne das Argument), wird mit `400 empty_selector` abgelehnt; nur `*` und `purge_all` wählen den gesamten Namespace aus. Alle Anfragen mit leerem Ausdruck teilen sich außerdem einen Cache-Eintrag; nehmen Sie daher einen nicht leeren Teil wie die URI in den Ausdruck auf. Nur beteiligte Locations binden, wenn andere Legacy-Semantik brauchen; ein `off` zum Aufheben einer geerbten Bindung existiert nicht.
 
 <a id="proxy_cache_refresh"></a>
 

@@ -403,7 +403,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Mengikat location ke namespace yang ada dan menyediakan `$cache_purge_key`. Gunakan variabel ini sebagai seluruh `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key`, atau `uwsgi_cache_key`, termasuk location PURGE terpisah terkait. Bila kunci native hasil ekspansi berbeda dari kunci generasi, PURGE gagal dengan `500` alih-alih mengklaim invalidasi ketat. Jangan merujuk `$cache_purge_key` dalam ekspresinya sendiri. Batas kunci logis 8096 byte. Ikat hanya location peserta bila lainnya perlu perilaku lama; tidak ada `off` untuk membatalkan ikatan warisan.
+Mengikat location ke namespace yang ada dan menyediakan `$cache_purge_key`. Gunakan variabel ini sebagai seluruh `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key`, atau `uwsgi_cache_key`, termasuk location PURGE terpisah terkait. Bila kunci native hasil ekspansi berbeda dari kunci generasi, PURGE gagal dengan `500` alih-alih mengklaim invalidasi ketat. Jangan merujuk `$cache_purge_key` dalam ekspresinya sendiri. Batas kunci logis 8096 byte. PURGE yang ekspresinya menghasilkan string kosong (misalnya `"$arg_v"` tanpa argumen) ditolak dengan `400 empty_selector`; hanya `*` dan `purge_all` yang memilih seluruh namespace. Semua permintaan dengan ekspresi kosong juga berbagi satu entri cache, jadi sertakan bagian yang tidak kosong, seperti URI, dalam ekspresi. Ikat hanya location peserta bila lainnya perlu perilaku lama; tidak ada `off` untuk membatalkan ikatan warisan.
 
 <a id="proxy_cache_refresh"></a>
 

@@ -386,7 +386,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Binds the location to an existing namespace and exposes `$cache_purge_key`. Set the entire `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` or `uwsgi_cache_key` to that variable, including the corresponding separate PURGE location. A PURGE whose expanded native key differs from the generated key fails with `500` instead of claiming strict invalidation. Do not refer to `$cache_purge_key` inside its own logical expression. Logical keys have a maximum of 8096 bytes. Bind only participating locations when other locations need legacy semantics; there is no `off` form to cancel an inherited binding.
+Binds the location to an existing namespace and exposes `$cache_purge_key`. Set the entire `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` or `uwsgi_cache_key` to that variable, including the corresponding separate PURGE location. A PURGE whose expanded native key differs from the generated key fails with `500` instead of claiming strict invalidation. Do not refer to `$cache_purge_key` inside its own logical expression. Logical keys have a maximum of 8096 bytes. A PURGE whose expression expands to an empty string (for example `"$arg_v"` without the argument) is rejected with `400 empty_selector`; only `*` and `purge_all` select the whole namespace. Every request whose expression is empty also shares one cache entry, so include a non-empty part such as the URI in the expression. Bind only participating locations when other locations need legacy semantics; there is no `off` form to cancel an inherited binding.
 
 ## `proxy_cache_refresh`
 

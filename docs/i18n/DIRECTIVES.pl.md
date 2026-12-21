@@ -325,7 +325,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Wiąże location z istniejącą przestrzenią i udostępnia `$cache_purge_key`. Ustaw tę zmienną jako całe `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` lub `uwsgi_cache_key`, również w oddzielnej lokalizacji PURGE. Różnica rozwiniętego klucza natywnego i wygenerowanego powoduje `500`, zamiast deklaracji ścisłej invalidacji. Nie odwołuj się do `$cache_purge_key` we własnym wyrażeniu logicznym. Limit klucza logicznego: 8096 bajtów. Wiąż tylko uczestniczące lokalizacje, gdy pozostałe wymagają starej semantyki; nie ma `off` anulującego dziedziczone wiązanie.
+Wiąże location z istniejącą przestrzenią i udostępnia `$cache_purge_key`. Ustaw tę zmienną jako całe `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` lub `uwsgi_cache_key`, również w oddzielnej lokalizacji PURGE. Różnica rozwiniętego klucza natywnego i wygenerowanego powoduje `500`, zamiast deklaracji ścisłej invalidacji. Nie odwołuj się do `$cache_purge_key` we własnym wyrażeniu logicznym. Limit klucza logicznego: 8096 bajtów. PURGE, którego wyrażenie rozwija się do pustego ciągu (na przykład `"$arg_v"` bez argumentu), jest odrzucany z `400 empty_selector`; całą przestrzeń wybierają wyłącznie `*` i `purge_all`. Wszystkie żądania z pustym wyrażeniem współdzielą też jeden wpis cache, więc umieść w wyrażeniu niepustą część, na przykład URI. Wiąż tylko uczestniczące lokalizacje, gdy pozostałe wymagają starej semantyki; nie ma `off` anulującego dziedziczone wiązanie.
 
 <a id="proxy_cache_refresh"></a>
 

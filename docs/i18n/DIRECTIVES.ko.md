@@ -325,7 +325,7 @@ Default: none; inherited when configured
 Context: http, server, location
 ```
 
-Location을 기존 네임스페이스에 바인딩하고 `$cache_purge_key`를 제공합니다. 별도 PURGE location까지 포함해 `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key`, `uwsgi_cache_key`의 전체 값을 이 변수로 설정하십시오. 확장된 네이티브 키와 생성된 키가 다르면 PURGE는 엄격한 무효화를 주장하는 대신 `500`으로 실패합니다. 자체 논리 식 안에서 `$cache_purge_key`를 참조하지 마십시오. 논리 키 최대 길이는 8096바이트입니다. 기존 의미가 필요한 location은 바인딩하지 마십시오. 상속된 바인딩을 취소하는 `off`는 없습니다.
+Location을 기존 네임스페이스에 바인딩하고 `$cache_purge_key`를 제공합니다. 별도 PURGE location까지 포함해 `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key`, `uwsgi_cache_key`의 전체 값을 이 변수로 설정하십시오. 확장된 네이티브 키와 생성된 키가 다르면 PURGE는 엄격한 무효화를 주장하는 대신 `500`으로 실패합니다. 자체 논리 식 안에서 `$cache_purge_key`를 참조하지 마십시오. 논리 키 최대 길이는 8096바이트입니다. 식이 빈 문자열로 확장되는 PURGE(예: 인수가 없는 `"$arg_v"`)는 `400 empty_selector`로 거부되며, 전체 네임스페이스는 `*`와 `purge_all`만 선택합니다. 식이 비어 있는 모든 요청은 하나의 캐시 항목을 공유하므로 URI 같은 비어 있지 않은 부분을 식에 포함하십시오. 기존 의미가 필요한 location은 바인딩하지 마십시오. 상속된 바인딩을 취소하는 `off`는 없습니다.
 
 <a id="proxy_cache_refresh"></a>
 

@@ -1,0 +1,28 @@
+name: Label pull request components
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    name: Apply changed-file component labels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Label Manager
+        uses: srvaroa/labeler@bf262763a8a8e191f5847873aecc0f29df84f957 # v1.14.0
+        with:
+          config_path: .github/labeler.yml
+          use_local_config: false
+          fail_on_error: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

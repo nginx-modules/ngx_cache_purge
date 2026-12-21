@@ -21,7 +21,7 @@ With `cache_purge_key`, two situations change what a PURGE or REFRESH client rec
 
 | HTTP | `Cache-Purge-Code` / JSON `code` | Meaning |
 |---|---|---|
-| 200 | `purged` | Matching files were deleted synchronously |
+| 200 | `purged` | Matching files were deleted synchronously, or a cached upstream error (an entry with no file) was invalidated; `deleted` counts only unlinked files, so it is `0` in the second case |
 | 200 | `no_match` | The synchronous operation found no matching entry |
 | 202 | `accepted` | Physical cleanup was admitted or coalesced |
 | 200 | `invalidated` | Logical invalidation was published and cleanup admitted |
@@ -29,6 +29,7 @@ With `cache_purge_key`, two situations change what a PURGE or REFRESH client rec
 | 200 | `refresh_complete` | REFRESH scan/page processing finished; inspect entry results |
 | 200 | `refresh_incomplete` | REFRESH needs continuation or reached its time limit |
 | 400 | `invalid_selector` | Selector exceeds the supported key length |
+| 400 | `empty_selector` | A namespace PURGE selector expanded to an empty string; use `*` or `purge_all` to invalidate the whole namespace |
 | 400 | `invalid_cursor` | REFRESH cursor is not a single 32-digit hexadecimal value |
 | 403 | `access_denied` | Module access list rejected the client |
 | 405 | `method_not_allowed` | Wrong method for a dedicated endpoint; `Allow` lists accepted methods |
@@ -44,7 +45,7 @@ Missing entries are successful idempotent outcomes (`200 no_match`), not failed 
 
 A full namespace rule table is an explicit storage failure. PURGE resets the namespace fail-safe (all existing entries become stale) and returns `507 namespace_full`; the error log records the namespace, key length and shared-zone size. REFRESH stops the page and returns `507 refresh_namespace_full` with a JSON document whose `scan_complete`, `complete` and `namespace_reset` fields describe the reset. Increase `cache_purge_namespace` and restart nginx. Do not retry against the same size.
 
-Physical wildcard prefixes are limited to 511 bytes excluding the trailing `*`. Exact keys with Vary-aware traversal have the same 511-byte limit. Namespace selectors allow 8096 bytes including a trailing `*`. Oversized selectors are rejected before deletion; physical `purge_all` does not need a prefix. Native cache-file validation has its separate 8192-byte key limit.
+Physical wildcard prefixes are limited to 511 bytes excluding the trailing `*`. Exact keys with Vary-aware traversal have the same 511-byte limit. Namespace selectors allow 8096 bytes including a trailing `*`. Empty namespace selectors are rejected with `400 empty_selector` and change nothing; only a literal `*` or `purge_all` selects the whole namespace. Oversized selectors are rejected before deletion; physical `purge_all` does not need a prefix. Native cache-file validation has its separate 8192-byte key limit.
 
 The module does not translate errors generated before its handler runs by NGINX request parsing, authentication, access phases or other modules. Core body-discard errors also retain core handling. Memory exhaustion and a closed connection can prevent even an error response from being delivered. Custom filters or internal redirects can replace responses. This catalog covers module-owned terminal outcomes, not every possible NGINX/network failure.
 

@@ -186,6 +186,12 @@ sub config {
             $refresh_batch
             allow 127.0.0.1; deny all;
         }
+        location = /by-header {
+            cache_purge_key $namespace_name \$http_x_purge_key;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_purge PURGE from 127.0.0.1;
+        }
         location = /bad-key {
             proxy_cache a;
             proxy_cache_key wrong-key;
@@ -1191,6 +1197,31 @@ subtest 'HTTP result contract and legacy directive migration' => sub {
              'legacy setting emits a configuration warning');
         stop_server($s);
     }
+};
+
+subtest 'strict empty selector never widens to the namespace' => sub {
+    my $s = start_server('strict-empty', strict => 1, throttle => '60s');
+    warm($s);
+    my $before = namespace_view($s, 'objects');
+    my $log_size = -s "$s->{root}/error.log";
+    for my $headers ({}, { 'X-Purge-Key' => '' }) {
+        my $none = request($s, '/by-header', 'PURGE', $headers);
+        is($none->{status}, 400, 'empty selector is a client error');
+        is($none->{headers}{'cache-purge-code'}, 'empty_selector', 'empty selector header code');
+        is(decode_json($none->{content})->{code}, 'empty_selector', 'empty selector problem code');
+    }
+    is_deeply(namespace_view($s, 'objects'), $before, 'empty selector leaves the generation state untouched');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'HIT', 'empty selector does not invalidate cached entries');
+    like(substr(read_file("$s->{root}/error.log"), $log_size),
+         qr/empty selector for namespace "objects" rejected/, 'empty selector is logged');
+    my $star = request($s, '/by-header', 'PURGE', { 'X-Purge-Key' => '*' });
+    is($star->{status}, 200, 'a literal * still selects the whole namespace');
+    is(decode_json($star->{content})->{code}, 'invalidated', 'literal * reports logical completion');
+    my $view = namespace_view($s, 'objects');
+    is($view->{baseline}, $view->{serial}, 'the literal * raises the baseline to the serial');
+    is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'MISS', 'the literal * invalidates cached entries');
+    is(request($s, '/all', 'PURGE')->{status}, 200, 'purge_all still selects the whole namespace');
+    stop_server($s);
 };
 
 subtest 'strict generation invalidation precedes deferred physical cleanup' => sub {
