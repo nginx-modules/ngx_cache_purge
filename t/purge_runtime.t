@@ -1200,7 +1200,12 @@ subtest 'HTTP result contract and legacy directive migration' => sub {
 };
 
 subtest 'strict empty selector never widens to the namespace' => sub {
-    my $s = start_server('strict-empty', strict => 1, throttle => '60s');
+    # The selector handling needs no trusted deployment.  Without one the
+    # namespace comes up non-persistent and reports that in an alert.
+    my %untrusted = trusted_deployment() ? ()
+        : (expected_severe => [ qr/\[alert\].*run as the same user/ ]);
+    my $s = start_server('strict-empty', strict => 1, throttle => '60s',
+                         %untrusted);
     warm($s);
     my $before = namespace_view($s, 'objects');
     my $log_size = -s "$s->{root}/error.log";
