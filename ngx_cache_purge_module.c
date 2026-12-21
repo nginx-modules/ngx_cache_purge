@@ -31,6 +31,12 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+#if !(NGX_WIN32)
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+
 
 #include "ngx_cache_purge.h"
 #include "ngx_cache_purge_upstream.h"
@@ -47,8 +53,23 @@
 
 
 static ngx_int_t
+ngx_http_cache_purge_init_module(ngx_cycle_t *cycle);
+
+
+static ngx_int_t
 ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t
+ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+static ngx_int_t
+ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf,
+    ngx_array_t **slot);
+static ngx_int_t
+ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
+    ngx_http_cache_purge_loc_conf_t *conf);
+# endif
 static ngx_int_t
 ngx_http_cache_purge_variables(ngx_conf_t *cf);
 static char *
@@ -67,8 +88,6 @@ ngx_http_cache_purge_thread_pool(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 static char *
 ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
-static ngx_int_t
-ngx_http_cache_purge_init_module(ngx_cycle_t *cycle);
 static void *
 ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf);
 static char *
@@ -243,6 +262,512 @@ static ngx_http_module_t  ngx_http_cache_purge_module_ctx = {
     ngx_http_cache_purge_merge_loc_conf     /* merge loc conf    */
 };
 
+#if !(NGX_WIN32)
+static pthread_t        ngx_cache_purge_shutdown_thread;
+
+/*
+ * Shutdown watchdog lifecycle, unified under one discipline: every field
+ * below is plain memory guarded by ngx_cache_purge_fork_mutex, and the
+ * mutex is held across fork() so the atfork child inherits it locked and
+ * releases it once.  The only lock-free reads left are the nginx shutdown
+ * flags ngx_quit and ngx_terminate themselves, which are nginx's own
+ * sig_atomic_t state written by the master's signal handler.
+ *
+ * Terminal-state rules:
+ *   - !started: no thread exists and start may create exactly one.
+ *   - started: exactly one thread exists; the unified stop sets stop and
+ *     joins it only AFTER releasing the mutex, because the thread takes
+ *     the mutex in its loop and cannot observe the stop request, let alone
+ *     exit, while the caller holds it.  A join under the mutex is the one
+ *     operation that must never happen (it self-deadlocks).
+ *   - start resets stop/done under the mutex before creating; a
+ *     successful pthread_create is accounted as started immediately.  The
+ *     signal mask the block saved is always restored before returning --
+ *     once through a bounded retry when the first restore fails -- and a
+ *     restore that keeps failing is unrecoverable process-control state:
+ *     the process exits explicitly instead of staying alive with
+ *     termination signals blocked.
+ */
+static ngx_cycle_t     *ngx_cache_purge_shutdown_cycle;
+static ngx_flag_t       ngx_cache_purge_shutdown_stop;
+static ngx_flag_t       ngx_cache_purge_shutdown_done;
+static ngx_flag_t       ngx_cache_purge_shutdown_started;
+static ngx_flag_t       ngx_cache_purge_atfork_registered;
+static ngx_flag_t       ngx_cache_purge_atfork_restart;
+static pthread_mutex_t  ngx_cache_purge_fork_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Bounded best-effort budget for the early snapshot: at most 50 attempts
+ * at 100ms spacing, so repeated persist failures can stretch the observed
+ * shutdown by roughly five seconds and never more -- no unbounded retry.
+ * Exhausting the budget leaves the dirty marker in place and lets the
+ * final exit_master snapshot act as the single backstop.
+ */
+#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS  50
+
+
+/*
+ * Test-only observability for the watchdog cycle identity.  When the
+ * environment names a directory through NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR
+ * (read once per process; only masters ever run this code, so the worker
+ * environment scrub never hides it), every publication of the newest
+ * cycle and every cycle the early snapshot actually uses is appended to
+ * <dir>/published.log and <dir>/used.log.  It never changes what the
+ * watchdog does -- pure recording -- and it is never set in a supported
+ * deployment.
+ */
+#if !(NGX_WIN32)
+static ngx_uint_t  ngx_http_cache_purge_watchdog_probe_state;
+static u_char      ngx_http_cache_purge_watchdog_probe_dir[NGX_MAX_PATH + 1];
+
+static void
+ngx_http_cache_purge_watchdog_probe(const char *which, const void *ptr)
+{
+    u_char     path[NGX_MAX_PATH + 32];
+    u_char    *p, *value;
+    ngx_fd_t   fd;
+    size_t     len;
+
+    if (ngx_http_cache_purge_watchdog_probe_state == 0) {
+        ngx_http_cache_purge_watchdog_probe_state = 2;
+        value = (u_char *) getenv("NGX_CACHE_PURGE_WATCHDOG_PROBE_DIR");
+        if (value != NULL && value[0] != 0 && ngx_strlen(value) <= NGX_MAX_PATH) {
+            ngx_memcpy(ngx_http_cache_purge_watchdog_probe_dir, value,
+                       ngx_strlen(value) + 1);
+            ngx_http_cache_purge_watchdog_probe_state = 1;
+        }
+    }
+
+    if (ngx_http_cache_purge_watchdog_probe_state != 1) {
+        return;
+    }
+
+    len = ngx_strlen(ngx_http_cache_purge_watchdog_probe_dir);
+    if (len + 1 + ngx_strlen(which) + 5 > sizeof(path)) {
+        return;
+    }
+
+    p = ngx_cpymem(path, ngx_http_cache_purge_watchdog_probe_dir, len);
+    *p++ = '/';
+    p = ngx_cpymem(p, (const u_char *) which, ngx_strlen(which));
+    ngx_memcpy(p, ".log", 5);
+
+    fd = open((const char *) path,
+              O_WRONLY|O_APPEND|O_CREAT|NGX_CACHE_PURGE_OPEN_CLOEXEC,
+              0600);
+    if (fd == NGX_INVALID_FILE) {
+        return;
+    }
+
+    {
+        u_char  line[64];
+        p = ngx_snprintf(line, sizeof(line), "%p\n", ptr);
+        (void) ngx_write_fd(fd, line, (size_t) (p - line));
+    }
+
+    (void) ngx_close_file(fd);
+}
+#else
+#define ngx_http_cache_purge_watchdog_probe(which, ptr) ((void) 0)
+#endif
+
+
+static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start(
+    ngx_cycle_t *cycle);
+static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(
+    ngx_cycle_t *cycle, ngx_flag_t daemon);
+static void ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle);
+
+
+/*
+ * Early shutdown snapshots are unavailable: every namespace demotes to
+ * non-persistent for this run and keeps serving.  Boot already left the
+ * on-disk state consistent; the trusted lineage record is poisoned, so the
+ * next start rotates instead of restoring snapshots this run could not
+ * persist.
+ */
+static void
+ngx_http_cache_purge_demote_all(ngx_cycle_t *cycle, ngx_uint_t reason)
+{
+    ngx_http_cache_purge_main_conf_t   *cmcf;
+    ngx_http_cache_purge_namespace_t  **namespaces;
+    ngx_uint_t                          i;
+
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                               ngx_http_cache_purge_module);
+    if (cmcf == NULL) {
+        return;
+    }
+
+    namespaces = cmcf->namespaces.elts;
+    for (i = 0; i < cmcf->namespaces.nelts; i++) {
+        ngx_http_cache_purge_namespace_demote(namespaces[i], reason);
+    }
+}
+
+
+/*
+ * Fork discipline: the watchdog thread must never be copied into a child.
+ * The prepare handler flags the thread for a restart, stops and joins it
+ * (through the unified stop, so the join happens without the mutex), then
+ * takes the fork mutex and keeps it locked across the fork itself, so the
+ * child inherits consistent lifecycle state plus a locked mutex that its
+ * handler releases exactly once.
+ */
+static void
+ngx_http_cache_purge_atfork_prepare(void)
+{
+    ngx_cycle_t  *cycle;
+
+    cycle = NULL;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    if (ngx_cache_purge_shutdown_started) {
+        ngx_cache_purge_atfork_restart = 1;
+        cycle = ngx_cache_purge_shutdown_cycle;
+    }
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    if (ngx_cache_purge_atfork_restart) {
+        /* The unified stop joins without the mutex. */
+        ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
+    }
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+}
+
+
+static void
+ngx_http_cache_purge_atfork_parent(void)
+{
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    if (ngx_cache_purge_atfork_restart) {
+        ngx_cache_purge_atfork_restart = 0;
+
+        if (ngx_http_cache_purge_shutdown_watchdog_start(
+                ngx_cache_purge_shutdown_cycle)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ALERT, ngx_cache_purge_shutdown_cycle->log,
+                          0,
+                          "ngx_cache_purge: cannot restart the shutdown "
+                          "watchdog after fork; every namespace is degraded "
+                          "to non-persistent for this run");
+            ngx_http_cache_purge_demote_all(ngx_cache_purge_shutdown_cycle,
+                                            NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
+        }
+    }
+}
+
+
+static void
+ngx_http_cache_purge_atfork_child(void)
+{
+    /* Private copies in the child: the thread does not exist here. */
+    ngx_cache_purge_atfork_restart = 0;
+    ngx_cache_purge_shutdown_started = 0;
+    ngx_cache_purge_shutdown_stop = 0;
+    ngx_cache_purge_shutdown_done = 0;
+
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+}
+
+
+static void *
+ngx_http_cache_purge_shutdown_watchdog(void *arg)
+{
+    ngx_cycle_t  *cycle;
+    ngx_uint_t    attempts;
+    ngx_int_t     rc;
+
+    (void) arg;
+    attempts = 0;
+
+    for (;;) {
+        cycle = NULL;
+
+        (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+
+        if (ngx_cache_purge_shutdown_stop) {
+            (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+            break;
+        }
+
+        cycle = ngx_cache_purge_shutdown_cycle;
+
+        if (!ngx_cache_purge_shutdown_done && (ngx_quit || ngx_terminate)) {
+            if (attempts >= NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS) {
+                ngx_cache_purge_shutdown_done = 1;
+                (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+                ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                              "ngx_cache_purge: the early shutdown snapshot "
+                              "attempt budget is exhausted; keeping the dirty "
+                              "marker, the final shutdown snapshot will "
+                              "retry");
+                break;
+            }
+
+            /*
+             * The mutex also excludes a concurrent fork: no child can be
+             * copied while a publication is in flight.
+             */
+#if !(NGX_WIN32)
+            ngx_http_cache_purge_watchdog_probe("used", cycle);
+#endif
+            rc = ngx_http_cache_purge_generation_persist_early(cycle);
+            attempts++;
+
+            if (rc == NGX_OK) {
+                ngx_cache_purge_shutdown_done = 1;
+                (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+                break;
+            }
+        }
+
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+        /* Interruptible enough for termination: the stop flag is re-read
+         * at most 100ms later, and SIGKILL needs no cooperation at all. */
+        ngx_msleep(100);
+    }
+
+    return NULL;
+}
+
+
+/*
+ * Requires fork_mutex held.  Publishes the newest cycle for both a running
+ * thread and a new one, then creates the watchdog when none exists.  Pure
+ * configuration checks (-t/-T) return before anything observable: no
+ * atfork registration, no signal-mask change, no thread.  Signals are
+ * blocked around the creation, and the mask rules below are absolute:
+ * every exit after a successful block either restores the caller's old
+ * mask first or stops the process explicitly, because a single-process
+ * nginx whose mask stayed blocked could never receive TERM or HUP again.
+ */
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start_locked(ngx_cycle_t *cycle)
+{
+    int       rc, restore_rc;
+    sigset_t  set, oldset;
+
+    /* Configuration checks never touch the watchdog lifecycle. */
+    if (ngx_test_config) {
+        return NGX_OK;
+    }
+#if (nginx_version >= 1009002)
+    if (ngx_dump_config) {
+        return NGX_OK;
+    }
+#endif
+
+    /* The newest cycle wins, also for an already running thread. */
+    ngx_cache_purge_shutdown_cycle = cycle;
+
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_watchdog_probe("published", cycle);
+#endif
+
+    if (ngx_cache_purge_shutdown_started) {
+        return NGX_OK;
+    }
+
+    if (!ngx_cache_purge_atfork_registered) {
+        rc = pthread_atfork(ngx_http_cache_purge_atfork_prepare,
+                            ngx_http_cache_purge_atfork_parent,
+                            ngx_http_cache_purge_atfork_child);
+        if (rc != 0) {
+            ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
+                          "ngx_cache_purge: cannot register fork handlers");
+            return NGX_ERROR;
+        }
+        ngx_cache_purge_atfork_registered = 1;
+    }
+
+    ngx_cache_purge_shutdown_stop = 0;
+    ngx_cache_purge_shutdown_done = 0;
+
+    /*
+     * The master uses sigsuspend() and must receive every process signal
+     * on its own thread.  Block signals before creation so the watchdog
+     * inherits the mask from its first instruction.
+     */
+    sigfillset(&set);
+    rc = pthread_sigmask(SIG_BLOCK, &set, &oldset);
+    if (rc != 0) {
+        /* The mask is unchanged; degrade normally. */
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
+                      "ngx_cache_purge: cannot block watchdog signals");
+        return NGX_ERROR;
+    }
+
+    rc = pthread_create(&ngx_cache_purge_shutdown_thread, NULL,
+                        ngx_http_cache_purge_shutdown_watchdog, cycle);
+    if (rc == 0) {
+        /*
+         * The thread exists from this point: account it before anything
+         * fallible so the unified stop is always able to join it.
+         */
+        ngx_cache_purge_shutdown_started = 1;
+    }
+
+    restore_rc = pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+    if (restore_rc != 0) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, restore_rc,
+                      "ngx_cache_purge: cannot restore master signals");
+        /*
+         * The caller's mask is now permanently altered, which in a
+         * single-process nginx disables every termination and reload
+         * signal: there is no master sigsuspend to bypass a blocked
+         * mask, so the process would stay alive but unresponsive.
+         * One bounded retry is allowed; if the mask still cannot be
+         * restored this is unrecoverable process-control state, not a
+         * persistence problem, and the only safe path is an explicit
+         * process exit that does not depend on delivering the signals
+         * that are now blocked.
+         */
+        restore_rc = pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+        if (restore_rc != 0) {
+            ngx_log_error(NGX_LOG_EMERG, cycle->log, restore_rc,
+                          "ngx_cache_purge: cannot restore the master "
+                          "signal mask after a bounded retry; the process "
+                          "can no longer receive termination or reload "
+                          "signals and exits now");
+            /*
+             * _exit, not exit: on the reload path this runs inside a fork
+             * handler. The C library's exit handlers call __cxa_finalize,
+             * which takes the fork handler lock that fork() holds until
+             * its handlers return; before glibc 2.35 that deadlocks every
+             * process that has ever had a thread. The log line above is
+             * already written and nothing here needs those handlers.
+             */
+            _exit(2);
+        }
+        ngx_log_error(NGX_LOG_WARN, cycle->log, 0,
+                      "ngx_cache_purge: restored the master signal mask on "
+                      "a bounded retry after the first restore failed");
+    }
+
+    if (rc != 0) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
+                      "ngx_cache_purge: cannot create the shutdown watchdog");
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start(ngx_cycle_t *cycle)
+{
+    ngx_int_t  rc;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    rc = ngx_http_cache_purge_shutdown_watchdog_start_locked(cycle);
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    return rc;
+}
+
+
+/*
+ * The single locked decision path used by init_module: a foreground
+ * master always owns the watchdog, a daemon master starts one only when a
+ * thread from a previous incarnation is still running (the single-process
+ * reload hand-off).  The started inspection, the newest-cycle publication
+ * and the create-or-reuse decision all happen in one critical section, so
+ * the watchdog thread can never observe a cycle write that raced with a
+ * lock-free reader.
+ */
+static ngx_int_t
+ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(ngx_cycle_t *cycle,
+    ngx_flag_t daemon)
+{
+    ngx_int_t  rc;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    rc = (!daemon || ngx_cache_purge_shutdown_started)
+         ? ngx_http_cache_purge_shutdown_watchdog_start_locked(cycle)
+         : NGX_OK;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    return rc;
+}
+
+
+/*
+ * The unified stop/join, usable by exit paths, atfork prepare and the
+ * start failure path alike: set the stop request under the mutex, release
+ * the mutex, and only then join.  The thread takes fork_mutex in its loop,
+ * so joining while holding it would wait for a thread that is itself
+ * waiting for the mutex -- a self-deadlock.  After a successful join the
+ * thread is accounted as gone, which keeps repeated stops idempotent and
+ * prevents duplicate or leaked threads.
+ */
+static void
+ngx_http_cache_purge_shutdown_watchdog_stop(ngx_cycle_t *cycle)
+{
+    int  rc;
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    if (!ngx_cache_purge_shutdown_started) {
+        (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+        return;
+    }
+    ngx_cache_purge_shutdown_stop = 1;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+
+    rc = pthread_join(ngx_cache_purge_shutdown_thread, NULL);
+    if (rc != 0) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, rc,
+                      "ngx_cache_purge: cannot join the shutdown watchdog");
+    }
+
+    (void) pthread_mutex_lock(&ngx_cache_purge_fork_mutex);
+    ngx_cache_purge_shutdown_started = 0;
+    (void) pthread_mutex_unlock(&ngx_cache_purge_fork_mutex);
+}
+#endif
+
+
+
+
+/*
+ * Single-process mode never runs the master hooks, so it commits the
+ * namespace state and releases the state locks here instead.
+ */
+static void
+ngx_http_cache_purge_exit_process(ngx_cycle_t *cycle)
+{
+    if (cycle != NULL && ngx_process == NGX_PROCESS_SINGLE) {
+#if !(NGX_WIN32)
+        ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
+#endif
+        ngx_http_cache_purge_generation_shutdown(cycle);
+    }
+
+    ngx_http_cache_purge_exit_worker(cycle);
+}
+
+
+/*
+ * The watchdog has stopped before the final idempotent snapshot.  The dirty
+ * marker is removed before the state lock is released.  A failed snapshot
+ * keeps its marker so the next boot rotates the epoch instead of trusting
+ * stale rules.
+ */
+static void
+ngx_http_cache_purge_exit_master(ngx_cycle_t *cycle)
+{
+#if !(NGX_WIN32)
+    ngx_http_cache_purge_shutdown_watchdog_stop(cycle);
+#endif
+    ngx_http_cache_purge_generation_shutdown(cycle);
+}
+
+
 ngx_module_t  ngx_http_cache_purge_module = {
     NGX_MODULE_V1,
     &ngx_http_cache_purge_module_ctx,
@@ -253,10 +778,76 @@ ngx_module_t  ngx_http_cache_purge_module = {
     ngx_http_cache_purge_init_worker,       /* init process */
     NULL,                                   /* init thread  */
     NULL,                                   /* exit thread  */
-    ngx_http_cache_purge_exit_worker,       /* exit process */
-    NULL,                                   /* exit master  */
+    ngx_http_cache_purge_exit_process,      /* exit process */
+    ngx_http_cache_purge_exit_master,       /* exit master  */
     NGX_MODULE_V1_PADDING
 };
+
+static ngx_int_t
+ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
+{
+    ngx_http_cache_purge_main_conf_t  *cmcf;
+#if !(NGX_WIN32)
+    ngx_core_conf_t                   *ccf;
+#endif
+
+    cmcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                               ngx_http_cache_purge_module);
+    if (cmcf == NULL) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_cache_purge_traffic_class_commit(cmcf, cycle->log)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+#if (NGX_WIN32)
+    /* Windows workers run this hook after the master has booted the state. */
+    if (ngx_process == NGX_PROCESS_WORKER) {
+        return NGX_OK;
+    }
+#endif
+
+    if (ngx_http_cache_purge_generation_boot(cycle) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+#if !(NGX_WIN32)
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+    if (cmcf->namespaces.nelts != 0
+        && ngx_http_cache_purge_persistence_active(&cmcf->namespaces)
+        && ccf != NULL)
+    {
+        /*
+         * One locked path decides whether this run needs the shutdown
+         * watchdog (always in a foreground master; on reload when a
+         * thread from a previous incarnation is still running) and
+         * publishes the newest cycle under the same mutex discipline the
+         * watchdog thread reads it with.  A failure here demotes exactly
+         * like any other watchdog unavailability: boot already left the
+         * on-disk state consistent, the exit snapshot is skipped, and the
+         * poisoned trusted lineage record makes the next boot rotate.
+         */
+        if (ngx_http_cache_purge_shutdown_watchdog_start_for_cycle(cycle,
+                                                                   ccf->daemon)
+            != NGX_OK)
+        {
+            ngx_log_error(NGX_LOG_ALERT, cycle->log, 0,
+                          "ngx_cache_purge: the shutdown watchdog is "
+                          "unavailable; every namespace is degraded to "
+                          "non-persistent for this run");
+            ngx_http_cache_purge_demote_all(cycle,
+                                            NGX_CACHE_PURGE_DEGRADED_WATCHDOG);
+        }
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
 
 /* Each worker owns one fixed key array and one active walk. */
 /* -- main configuration ------------------------------------------------- */
@@ -288,10 +879,181 @@ ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
 }
 
 
+/*
+ * "1" while the request namespace runs with its cache disabled; the value is
+ * wired into the cache_bypass/no_cache predicate lists of every namespace
+ * location at postconfiguration, so a namespace without a safe epoch passes
+ * straight through to the origin without reading or writing cache entries.
+ */
+static ngx_int_t
+ngx_http_cache_purge_bypass_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_cache_purge_loc_conf_t *conf;
+
+    (void) data;
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
+    if (conf->namespace == NULL
+        || !ngx_http_cache_purge_namespace_bypassed(conf->namespace))
+    {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+    v->data = (u_char *) "1";
+    v->len = 1;
+    v->valid = 1;
+    v->no_cacheable = 1;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+static ngx_int_t
+ngx_http_cache_purge_add_bypass_predicate(ngx_conf_t *cf, ngx_array_t **slot)
+{
+    static ngx_str_t                  expr =
+        ngx_string("$cache_purge_namespace_bypass");
+    ngx_http_compile_complex_value_t  ccv;
+    ngx_http_complex_value_t         *cv;
+
+    if (*slot == NULL || *slot == NGX_CONF_UNSET_PTR) {
+        *slot = ngx_array_create(cf->pool, 2, sizeof(ngx_http_complex_value_t));
+        if (*slot == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    cv = ngx_array_push(*slot);
+    if (cv == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memzero(&ccv, sizeof(ccv));
+    ccv.cf = cf;
+    ccv.value = &expr;
+    ccv.complex_value = cv;
+
+    return ngx_http_compile_complex_value(&ccv);
+}
+
+
+/*
+ * Every location that combines a namespace with a gateway cache receives the
+ * bypass predicate on its cache_bypass and no_cache lists.  The predicate is
+ * inert while persistence is healthy and engages automatically when the
+ * namespace cache is disabled, so stale content can never be served through
+ * a namespace that could not establish a safe epoch.  This runs from
+ * merge_loc_conf: the gateway module merges happen before this module's, so
+ * the inherited cache settings are final by then.
+ */
+static ngx_int_t
+ngx_http_cache_purge_inject_cache_bypass(ngx_conf_t *cf,
+    ngx_http_cache_purge_loc_conf_t *conf)
+{
+    if (conf->namespace == NULL) {
+        return NGX_OK;
+    }
+
+# if (NGX_HTTP_PROXY)
+    {
+        ngx_http_proxy_loc_conf_t  *plcf;
+
+        plcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_proxy_module);
+#  if (nginx_version >= 1007009)
+        if (plcf->upstream.cache > 0)
+#  else
+        if (plcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && plcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &plcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &plcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_FASTCGI)
+    {
+        ngx_http_fastcgi_loc_conf_t  *flcf;
+
+        flcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_fastcgi_module);
+#  if (nginx_version >= 1007009)
+        if (flcf->upstream.cache > 0)
+#  else
+        if (flcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && flcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &flcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &flcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_SCGI)
+    {
+        ngx_http_scgi_loc_conf_t  *slcf;
+
+        slcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_scgi_module);
+#  if (nginx_version >= 1007009)
+        if (slcf->upstream.cache > 0)
+#  else
+        if (slcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && slcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &slcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &slcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+# if (NGX_HTTP_UWSGI)
+    {
+        ngx_http_uwsgi_loc_conf_t  *ulcf;
+
+        ulcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_uwsgi_module);
+#  if (nginx_version >= 1007009)
+        if (ulcf->upstream.cache > 0)
+#  else
+        if (ulcf->upstream.cache != NGX_CONF_UNSET_PTR
+            && ulcf->upstream.cache != NULL)
+#  endif
+        {
+            if (ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &ulcf->upstream.cache_bypass) != NGX_OK
+                || ngx_http_cache_purge_add_bypass_predicate(
+                    cf, &ulcf->upstream.no_cache) != NGX_OK)
+            {
+                return NGX_ERROR;
+            }
+        }
+    }
+# endif
+
+    return NGX_OK;
+}
+# endif /* NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI */
+
+
 static ngx_int_t
 ngx_http_cache_purge_variables(ngx_conf_t *cf)
 {
     ngx_str_t             name = ngx_string("cache_purge_key");
+    ngx_str_t             bypass = ngx_string("cache_purge_namespace_bypass");
     ngx_http_variable_t  *v;
 # if (NGX_HTTP_PROXY)
     ngx_uint_t i;
@@ -307,6 +1069,13 @@ ngx_http_cache_purge_variables(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     v->get_handler = ngx_http_cache_purge_key_variable;
+
+    v = ngx_http_add_variable(cf, &bypass, NGX_HTTP_VAR_NOCACHEABLE);
+    if (v == NULL) {
+        return NGX_ERROR;
+    }
+    v->get_handler = ngx_http_cache_purge_bypass_variable;
+
 # if (NGX_HTTP_PROXY)
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         v = ngx_http_add_variable(cf, &names[i], NGX_HTTP_VAR_NOCACHEABLE);
@@ -559,20 +1328,6 @@ ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
-/* Stores the class names init_shm_zone only checked (see queue.c). */
-static ngx_int_t
-ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
-{
-    ngx_http_cache_purge_main_conf_t  *cmcf;
-
-    cmcf = ngx_http_cycle_get_module_main_conf(cycle,
-                                               ngx_http_cache_purge_module);
-    if (cmcf == NULL) {
-        return NGX_OK;
-    }
-
-    return ngx_http_cache_purge_traffic_class_commit(cmcf, cycle->log);
-}
 
 
 static char *
@@ -2174,6 +2929,11 @@ register_pool:
         && conf->conf != NULL
         && ngx_thread_pool_add(cf, &conf->thread_pool_name) == NULL)
     {
+        return NGX_CONF_ERROR;
+    }
+# endif
+# if (NGX_HTTP_FASTCGI || NGX_HTTP_PROXY || NGX_HTTP_SCGI || NGX_HTTP_UWSGI)
+    if (ngx_http_cache_purge_inject_cache_bypass(cf, conf) != NGX_OK) {
         return NGX_CONF_ERROR;
     }
 # endif

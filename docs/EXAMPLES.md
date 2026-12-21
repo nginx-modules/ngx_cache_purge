@@ -563,6 +563,8 @@ http {
 }
 ```
 
+The state directory in this example is `/var/lib/nginx/cache-purge`. The master creates it with mode `0700` when it is missing, but its parent (`/var/lib/nginx`) must be owned by the user running the nginx master and must not be writable by group or others, and persistence is active only when the master and its workers run as different users on Linux. Otherwise the namespace still serves and invalidates, but every restart is a cold start and the status reply shows a `degraded_reason`. See [enabling namespace persistence](MIGRATION.md#enabling-namespace-persistence).
+
 Request an existing, cacheable product. Repeat GET until `X-Cache-Status: HIT`, then check that product with REFRESH:
 
 ```sh

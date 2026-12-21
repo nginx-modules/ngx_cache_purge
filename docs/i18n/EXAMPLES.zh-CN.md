@@ -296,6 +296,8 @@ http {
 }
 ```
 
+此示例中的状态目录是 `/var/lib/nginx/cache-purge`。目录缺失时由 master 以 `0700` 模式创建，但其父目录（`/var/lib/nginx`）必须归运行 nginx master 的用户所有，且组和其他用户不可写；只有在 Linux 上 master 与 worker 以不同用户运行时，持久化才会生效。否则命名空间仍会服务和失效，但每次重启都是冷启动，状态响应会显示 `degraded_reason`。参见[启用命名空间持久化](MIGRATION.zh-CN.md#enabling-namespace-persistence)。
+
 先请求一个存在且可缓存的商品，重复 GET 直到 `X-Cache-Status: HIT`，再用 REFRESH 检查该商品：
 
 ```sh

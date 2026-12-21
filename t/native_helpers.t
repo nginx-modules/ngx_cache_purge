@@ -4,6 +4,7 @@ use Test::More;
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Temp qw(tempdir);
+use POSIX ();
 use Text::ParseWords qw(shellwords);
 
 my $root = dirname(abs_path(__FILE__)) . '/..';
@@ -34,6 +35,39 @@ sub run {
     is($?, 0, join(' ', @_)) or BAIL_OUT('native check failed');
 }
 
+# A wall-clock limit for the fixtures that must not be able to hang, applied
+# in Perl so that the bound also holds where no coreutils timeout binary
+# exists, as on macOS.
+sub run_bounded {
+    my ($seconds, @command) = @_;
+    my ($pid, $wait, $timed_out);
+
+    $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        exec @command or POSIX::_exit(127);
+    }
+
+    $timed_out = 0;
+    local $SIG{ALRM} = sub {
+        return if defined $wait && $wait == $pid;
+        $timed_out = 1;
+        kill 'KILL', $pid;
+    };
+    alarm $seconds;
+    do { $wait = waitpid($pid, 0); } while ($wait == -1 && $!{EINTR});
+    # The alarm is useless from here on; ignore it before it is cancelled, so
+    # that one arriving in between cannot fail a fixture that ended in time.
+    $SIG{ALRM} = 'IGNORE';
+    alarm 0;
+    $wait == $pid or die "waitpid: $!";
+    my $status = $?;
+
+    is($timed_out, 0, "@command ended within $seconds seconds")
+        or BAIL_OUT('native check failed');
+    is($status, 0, "@command") or BAIL_OUT('native check failed');
+}
+
 sub capture {
     my ($log, @command) = @_;
     my $pid = fork();
@@ -49,6 +83,31 @@ sub capture {
     return ($result, read_file($log));
 }
 
+# GNU ld --wrap is the only handle the fault-injecting fixtures have. Where
+# the linker does not provide it the fixture is skipped by name; it is never
+# weakened to make do without it.
+my %tool_ok;
+
+sub skip_without_tools {
+    my (%need) = map { $_ => 1 } @_;
+    my @missing;
+
+    if ($need{wrap} && !exists $tool_ok{wrap}) {
+        write_file("$tmp/wrap-probe.c", <<"END");
+#include <stdlib.h>
+int __real_abs(int);
+int __wrap_abs(int v) { return __real_abs(v); }
+int main(void) { return abs(-1) == 1 ? 0 : 1; }
+END
+        my ($status) = capture("$tmp/wrap-probe.log", @cc,
+                               "$tmp/wrap-probe.c", '-Wl,--wrap=abs',
+                               '-o', "$tmp/wrap-probe");
+        $tool_ok{wrap} = $status == 0;
+    }
+    push @missing, 'GNU ld --wrap' if $need{wrap} && !$tool_ok{wrap};
+    plan skip_all => 'requires ' . join(' and ', @missing) if @missing;
+}
+
 my ($sources) = read_file("$root/config") =~ /CACHE_PURGE_SRCS="([^"]+)"/s;
 die "missing module source list" unless defined $sources;
 my $source = read_file("$root/ngx_cache_purge.h")
@@ -58,9 +117,10 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
-                    ngx_http_cache_purge_(?:path|stats)_t\s+\*)\n
-                 ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
+                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|uint32_t|size_t|ssize_t|void|u_char|u_char\s*\*|ngx_flag_t|
+                    ngx_http_cache_purge_(?:path|stats)_t\s+\*|
+                    ngx_http_cache_purge_persistence_t\s*\*)\n
+                 \s*ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
         or die "missing function: $name";
     return "$1\n\n";
 }
@@ -75,6 +135,17 @@ sub platform_function {
 }
 
 sub fixture { read_file("$root/t/fixtures/$_[0].c"); }
+
+# The shim comes first and already forward-declares the type, so the product
+# definition appended after it must not typedef the name a second time:
+# clang rejects that before C11. The layout stays the product's.
+sub plain_struct {
+    my ($type, $name) = @_;
+    $type =~ s/^typedef struct /struct /
+        and $type =~ s/\}\s*\Q$name\E;/};/
+        or die "not a typedef of $name";
+    return $type;
+}
 
 subtest 'LeakSanitizer core exception keeps unrelated leaks fatal' => sub {
     plan skip_all => 'requires process-capable LeakSanitizer'
@@ -159,6 +230,115 @@ subtest 'shutdown leaves unfinished thread state intact' => sub {
                . function('exit_worker') . fixture('worker_shutdown_main'));
     run(@cc, "$tmp/exit.c", '-o', "$tmp/exit");
     run("$tmp/exit");
+};
+
+subtest 'daemonized master does not start the early shutdown watchdog' => sub {
+    write_file("$tmp/daemon-watchdog.c", fixture('daemon_watchdog_shim')
+               . function('init_module') . function('atfork_prepare')
+    . function('atfork_parent')
+    . function('atfork_child')
+    . fixture('daemon_watchdog_main'));
+    run(@cc, "$tmp/daemon-watchdog.c", '-o', "$tmp/daemon-watchdog");
+    run("$tmp/daemon-watchdog");
+};
+
+subtest 'real-thread watchdog lifecycle: a failed mask restore never joins under the mutex' => sub {
+    skip_without_tools('wrap');
+    my $module = read_file("$root/ngx_cache_purge_module.c");
+    my ($watchdog_types) = $module
+        =~ /(#if !\(NGX_WIN32\)\nstatic pthread_t\s+ngx_cache_purge_shutdown_thread;.*?#define NGX_CACHE_PURGE_EARLY_SNAPSHOT_ATTEMPTS\s+\d+\n)/s
+        or die 'missing watchdog lifecycle state';
+    my ($watchdog_protos) = $module
+        =~ /(static ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start\(\n    ngx_cycle_t \*cycle\);\nstatic ngx_int_t ngx_http_cache_purge_shutdown_watchdog_start_for_cycle\(\n    ngx_cycle_t \*cycle, ngx_flag_t daemon\);\nstatic void ngx_http_cache_purge_shutdown_watchdog_stop\(ngx_cycle_t \*cycle\);\n)/
+        or die 'missing watchdog prototypes';
+    my ($watchdog_thread) = $module
+        =~ /(static void \*\nngx_http_cache_purge_shutdown_watchdog\(void \*arg\)\n\{.*?\n\}\n)/s
+        or die 'missing watchdog thread function';
+    write_file("$tmp/watchdog-real.c",
+               fixture('watchdog_real_shim')
+               . $watchdog_types . "\n"               . "#if !(NGX_WIN32)\n"
+               . "static void ngx_http_cache_purge_watchdog_probe(const char *which, const void *ptr);\n"
+               . "#endif\n"
+               . $watchdog_protos . "\n"
+
+               . join("\n", map { function($_, $module) }
+                      qw(atfork_prepare atfork_parent atfork_child))
+               . "\n" . $watchdog_thread . "\n"
+               . join("\n", map { function($_, $module) }
+                      qw(shutdown_watchdog_start_locked
+                         shutdown_watchdog_start
+                         shutdown_watchdog_start_for_cycle
+                         shutdown_watchdog_stop))
+               . "\n#endif\n\n"
+               . fixture('watchdog_real_main'));
+    run(@cc, "$tmp/watchdog-real.c", '-o', "$tmp/watchdog-real",
+        # The fixture's no-op ngx_log_error discards the only use of the
+        # stop helper's cycle parameter.
+        '-Wno-error=unused-parameter',
+        '-Wl,--wrap=pthread_sigmask', '-Wl,--wrap=pthread_create',
+        '-Wl,--wrap=pthread_atfork', '-lpthread');
+    # The hard timeout proves the restore-failure paths cannot hang: on the
+    # reviewed tip the mutex-held join deadlocked the master here.
+    run_bounded(20, "$tmp/watchdog-real");
+};
+
+subtest 'generation mutation evidence gate' => sub {
+    my $invalidation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $invalidation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?ngx_http_cache_purge_boot_plan_t;)/s
+        or die 'missing generation state types';
+    write_file("$tmp/mutation-evidence.c",
+               fixture('mutation_evidence_shim')
+               . "$1\n\n"
+               . function('generation_evidence_refused')
+               . fixture('mutation_evidence_main'));
+    run(@cc, "$tmp/mutation-evidence.c", '-o', "$tmp/mutation-evidence");
+    run("$tmp/mutation-evidence");
+};
+
+subtest 'master persistence registry identity, phases, close-only abandon and staged rollback' => sub {
+    # The registry is driven through real open-file-description locks,
+    # the only lock backend the module accepts, and it exists on Linux alone.
+    plan skip_all => 'requires the Linux open-file-description lock backend'
+        unless $^O eq 'linux';
+    my $header = read_file("$root/ngx_cache_purge_persistence.h");
+    $header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $phases = $1;
+    $header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    my $registry = $1;
+    my $invalidation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $invalidation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?ngx_http_cache_purge_boot_plan_t;)/s
+        or die 'missing generation state types';
+    my $gen_types = $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $invalidation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    write_file("$tmp/persistence-registry.c",
+               fixture('persistence_registry_shim')
+               . "$phases\n\n$registry\n\n$gen_types\n$defines\n"
+               . function('persistence_acquire')
+               . function('persistence_abandon')
+               . function('persistence_transition')
+               . function('lineage_name_at')
+               . function('state_open_at')
+               . function('state_unlink')
+               . function('state_rename')
+               . function('sync_state_dir')
+               . function('state_unlock')
+               . function('running_remove')
+               . function('running_create')
+               . function('boot_plan_free')
+               . function('generation_rollback')
+               . fixture('persistence_registry_main'));
+    run(@cc, @asan, "-DNGX_HAVE_OPENAT=1", "-DNGX_CACHE_PURGE_HAVE_AT=1",
+        "$tmp/persistence-registry.c", '-o', "$tmp/persistence-registry");
+    run("$tmp/persistence-registry", $tmp);
 };
 
 subtest 'bounded traversal and allocation-error cleanup' => sub {
@@ -310,19 +490,183 @@ subtest 'generation rules and conditional invalidation' => sub {
     my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
     $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
         or die 'missing generation state';
+    my $generation_types = $1;
+    my ($hook_state) = $generation
+        =~ /(static ngx_uint_t  ngx_http_cache_purge_mutation_hook_state;.*?static size_t      ngx_http_cache_purge_mutation_hook_dir_len;)/s
+        or die 'missing mutation hook state';
+    $generation_types .= "\n" . $hook_state . "\n";
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
     my $code = "#include <ngx_config.h>\n#include <assert.h>\n#include <stdio.h>\n"
-               . "#include \"$root/ngx_cache_purge_invalidation.h\"\n" . $1
-               . fixture('generation_shim');
+               . "#include <ngx_sha1.h>\n"
+               . "#include \"$root/ngx_cache_purge_invalidation.h\"\n"
+               . $generation_types
+               . "\n\n" . $persistence_types . "\n";
+    $code .= "$1\n" while $generation =~ /^(#define NGX_CACHE_PURGE_\w+[^\n]*)/mg;
+    $code .= fixture('generation_shim') . fixture('generation_snapshot_shim');
     my $strings = read_file("$nginx/src/core/ngx_string.c");
     $strings =~ /(ngx_int_t\nngx_hextoi\(.*?\n})/s or die 'missing hextoi';
     $code .= "$1\n";
+    my $sha1 = read_file("$nginx/src/core/ngx_sha1.c");
+    $sha1 =~ /(static const u_char \*ngx_sha1_body\(.*)\z/s
+        or die 'missing ngx_sha1_body';
+    $code .= "$1\n";
     $code .= join("\n", map { function($_, $generation) }
                    qw(generation_lookup generation_reset generation_decode
+                      put32 put64 rule_walk rule_write
+                      state_tmp_name state_tmp_create state_tmp_commit
+                      state_tmp_install generation_evidence_refused
+                      generation_persist_locked
+                      mutation_hook mutation_complete
                       generation_invalidate generation_stale generation_current));
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/generation.c", $code . fixture('generation_main'));
-    run(@cc, @asan, @inc, "$tmp/generation.c", '-o', "$tmp/generation");
-    run("$tmp/generation");
+    run(@cc, @asan, '-Wno-unused-parameter', @inc, "$tmp/generation.c", '-o', "$tmp/generation");
+    # The hard timeout proves that a cycle planted in a rule trie cannot
+    # spin the snapshot walk forever: before the walk bound it never returned.
+    run_bounded(20, "$tmp/generation", $tmp);
+};
+
+# The snapshot validator with everything it needs: the shim, the types, the
+# defines and the extracted production bodies. The caller appends a main.
+sub snapshot_validator_code {
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $generation =~ /(typedef struct ngx_http_cache_purge_rule_s.*?)(?=typedef struct ngx_http_cache_purge_snapshot_s)/s
+        or die 'missing generation state';
+    my $generation_types = $1;
+    my ($entry_and_model) = $generation
+        =~ /(typedef struct \{\n    u_char      kind;.*?\}\s*ngx_http_cache_purge_snapshot_model_t;)/s
+        or die 'missing snapshot entry/model types';
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my ($cmp) = $generation
+        =~ /(static int\nngx_http_cache_purge_snapshot_entry_cmp\(.*?\n\})/s
+        or die 'missing snapshot entry comparator';
+    return fixture('snapshot_validate_shim')
+           . "\n$namespace\n\n$generation_types\n\n$entry_and_model\n\n"
+           . "$defines\n$cmp\n"
+           . join("\n", map { function($_, $generation) }
+                  qw(get32 get64 put32 put64 insert_rule
+                     generation_lookup snapshot_model_free
+                     snapshot_validate_model snapshot_validate
+                     snapshot_commit))
+           . "\n" . fixture('snapshot_image');
+}
+
+subtest 'restorable snapshot validation through a temporary model' => sub {
+    my $code = snapshot_validator_code() . fixture('snapshot_validate_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-validate.c", $code);
+    run(@cc, @asan, "$tmp/snapshot-validate.c", '-o', "$tmp/snapshot-validate");
+    run("$tmp/snapshot-validate");
+};
+
+subtest 'snapshot validator under a seeded mutation fuzz' => sub {
+    my $code = snapshot_validator_code() . fixture('snapshot_fuzz_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-fuzz.c", $code);
+    run(@cc, @asan, "$tmp/snapshot-fuzz.c", '-o', "$tmp/snapshot-fuzz");
+    # The hard timeout bounds a validator that ever stops making progress.
+    run_bounded(120, "$tmp/snapshot-fuzz");
+};
+
+subtest 'snapshot publication windows under syscall fault injection' => sub {
+    skip_without_tools('wrap');
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my $code = fixture('state_publish_shim')
+               . "\n$namespace\n\n$persistence_types\n\n$defines\n"
+               . join("\n", map { function($_, $generation) }
+                      qw(get32 get64 state_token state_name state_open_at
+                         state_unlink state_rename sync_state_dir entropy
+                         tmp_random state_tmp_name state_tmp_create
+                         state_tmp_commit state_tmp_install))
+               . "\n"
+               . fixture('state_publish_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/state-publish.c", $code);
+    run(@cc, @asan, '-DNGX_HAVE_OPENAT=1', '-DNGX_CACHE_PURGE_HAVE_AT=1',
+        "$tmp/state-publish.c",
+        '-Wl,--wrap=openat', '-Wl,--wrap=write', '-Wl,--wrap=read',
+        '-Wl,--wrap=fsync', '-Wl,--wrap=close', '-Wl,--wrap=renameat',
+        '-Wl,--wrap=unlinkat', '-o', "$tmp/state-publish");
+    run("$tmp/state-publish", $tmp);
+};
+
+subtest 'snapshot load under fstat and read faults' => sub {
+    skip_without_tools('wrap');
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    my $persistence_header = read_file("$root/ngx_cache_purge_persistence.h");
+    $persistence_header =~ /(typedef enum \{.*?\}\s*ngx_http_cache_purge_persistence_phase_t;)/s
+        or die 'missing persistence phase enum';
+    my $persistence_types = $1;
+    $persistence_header =~ /(struct ngx_http_cache_purge_persistence_s \{.*?\};)/s
+        or die 'missing persistence registry struct';
+    $persistence_types .= "\n\n" . $1;
+    my $inv_header = read_file("$root/ngx_cache_purge_invalidation.h");
+    my ($namespace) = $inv_header
+        =~ /(typedef struct ngx_http_cache_purge_namespace_s \{.*?\}\s*ngx_http_cache_purge_namespace_t;)/s
+        or die 'missing namespace struct';
+    $namespace = plain_struct($namespace, 'ngx_http_cache_purge_namespace_t');
+    my $defines = '';
+    my %seen_define;
+    for my $src ($inv_header, $generation) {
+        while ($src =~ /^(#define NGX_CACHE_PURGE_(\w+)[^\n]*)/mg) {
+            $defines .= "$1\n" unless $seen_define{$2}++;
+        }
+    }
+    my $code = fixture('state_publish_shim')
+               . "\n$namespace\n\n$persistence_types\n\n$defines\n"
+               . join("\n", map { function($_, $generation) }
+                      qw(state_token state_path state_name state_open_at
+                         open_refused_link snapshot_load))
+               . "\n"
+               . fixture('snapshot_load_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/snapshot-load.c", $code);
+    # Ubuntu's default fortify level redirects read/fstat to checked
+    # aliases that --wrap cannot intercept; disable it for this driver.
+    # glibc before 2.33 calls fstat through __fxstat, so both are wrapped.
+    run(@cc, @asan, '-U_FORTIFY_SOURCE', '-DNGX_HAVE_OPENAT=1',
+        '-DNGX_CACHE_PURGE_HAVE_AT=1',
+        "$tmp/snapshot-load.c",
+        '-Wl,--wrap=openat', '-Wl,--wrap=read', '-Wl,--wrap=fstat',
+        '-Wl,--wrap=fstat64', '-Wl,--wrap=__fxstat', '-Wl,--wrap=__fxstat64',
+        '-Wl,--wrap=close', '-o', "$tmp/snapshot-load");
+    run("$tmp/snapshot-load", $tmp);
 };
 
 subtest 'bounded native cache-header reader' => sub {

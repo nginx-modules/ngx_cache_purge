@@ -10,6 +10,8 @@
 
 Dengan generasi, satu penyapuan fisik per jalur/namespace menggabungkan seluruh invalidasi yang diterima. Halaman REFRESH adalah operasi HTTP terpisah, bukan tugas antrean purge.
 
+Namespace mengelompokkan kunci yang berbagi aturan invalidasi. Epoch, penghitung generasi, dan aturannya hidup di memori bersama. Restart penuh akan mereset setiap kunci ke generasi 1 dan membuat setiap file cache yang ada tidak terjangkau, sehingga modul dapat mempersistenkannya ke direktori status dan memulihkannya saat start berikutnya — tetapi hanya bila status yang dipersisten dapat terbukti tepercaya. Berbagi namespace lintas jalur cache berarti berbagi invalidasi, sedangkan pembersihan hanya menyasar jalur yang dialamati. Lihat [penyetelan kinerja](#performance-tuning) sebelum penerapan.
+
 | Permintaan dan konfigurasi | Penelusuran file | Penyelesaian HTTP |
 |---|---|---|
 | Kunci tepat lama, dengan/tanpa Vary | Worker permintaan; Vary menambah penelusuran | Setelah operasi |
@@ -49,6 +51,74 @@ Struktur internal antrean bukan ABI peningkatan. Build dengan struktur berbeda m
 Penghapusan bersifat best effort. `202` mengonfirmasi penerimaan, bukan penghapusan; putaran selesai bukan snapshot atomik. Permintaan bersamaan dapat membuat entri selama/setelah putaran, dan kesalahan file dicatat. Wildcard/purge penuh menghapus tanpa memperbarui setiap node native secara sinkron. Operasi tepat dan Vary menginvalidasi node yang cocok.
 
 Putaran latar gagal diulang setelah 100 ms, 1 s, dan 10 s, maksimal tiga kali. Tugas tertunda tetap memiliki slot penerimaan/deduplikasi sambil membiarkan tugas lain berjalan. PURGE baru mengatur ulang jendela ini. Setelah habis, tugas dihentikan dengan log error; periksa `cleanup.exhausted` dan ulangi setelah memperbaiki penyimpanan. Invalidasi generasi tetap berlaku walau pembersihan fisik gagal. File hilang adalah race yang diharapkan; file rusak dilewati tanpa pengulangan tak berujung.
+
+<a id="the-clean-restart-contract"></a>
+
+### Kontrak restart bersih
+
+Kontraknya: pulihkan hanya yang tepercaya, selain itu mulai dingin, jangan pernah hidup kembali.
+
+- **Mulai dingin.** Start yang tidak menemukan snapshot tepercaya dimulai dengan epoch baru sepuluh digit dari CSPRNG sistem operasi. Setiap file cache namespace yang ada tetap tidak terjangkau sampai diminta lagi, sehingga origin melihat MISS untuk seluruh namespace sampai cache hangat. Entri yang diinvalidasi tidak pernah kembali: file-nya membawa epoch lama atau generasi di bawah baseline yang dipulihkan.
+- **Pemulihan hangat.** Master memulihkan `<hex(name)>.state` hanya bila semua ini berlaku: tidak ada penanda dirty `<hex(name)>.running`; lease pemulihan CLEAN di `/var/lib/ngx-cache-purge` yang menyebut persis jalur status, epoch, serial, dan baseline ini; direktori induk dari direktori status yang dimiliki master dan tidak dapat ditulis oleh grup maupun pihak lain; snapshot dan catatan lineage yang merupakan file biasa milik master dengan satu link dan tanpa izin untuk grup/lain; catatan lineage yang digest SHA-1-nya atas seluruh byte snapshot dan bidang headernya cocok; dan snapshot yang lolos validasi format lengkap ke dalam model sementara pribadi sebelum status bersama disentuh. Setiap kegagalan dicatat beserta alasannya dan namespace mulai dingin; tidak ada yang dipulihkan sebagian.
+- **Status tidak tepercaya tidak pernah hidup kembali.** Run degraded mencabut pemulihan otomatis sebelum melayani dengan meracuni catatan lineage; run yang tidak dapat menerbitkan lease RUNNING sebelum mutasi pertamanya tidak caching sama sekali. Modul tidak pernah menghapus snapshot maupun catatan lineage.
+- **Tidak ada epoch aman, tidak ada caching.** Bila tidak ada epoch aman yang dapat dibentuk — tidak ada keacakan OS, direktori status yang tidak dapat dipakai secara awet, master hidup kedua yang memegang kunci, induk lineage atau direktori kontrol yang tidak tepercaya — cache namespace dimatikan dan setiap permintaan diteruskan ke origin sampai nginx di-restart. Tidak ada fallback ke penghitung yang dapat diprediksi.
+- **Persistensi tidak pernah menghentikan nginx.** Setiap kasus di atas dicatat dan ditampilkan di [respons status](DIRECTIVES.id.md#cache_purge_queue_status) sebagai `persistence: degraded` atau `disabled` dengan `degraded_reason`; lihat [tabel penyebab](DIRECTIVES.id.md#namespace-degraded-and-disabled-modes).
+
+<a id="shutdown-early-and-final-snapshots"></a>
+
+### Shutdown: snapshot awal dan akhir
+
+| Penyebaran | Yang terjadi saat SIGTERM/SIGQUIT | Setelah kill paksa |
+|---|---|---|
+| Master latar depan (`daemon off`, misalnya kontainer yang menjalankan nginx di latar depan) dan mode proses tunggal | Thread watchdog milik master mengamati shutdown dan mengambil snapshot awal yang terbatas dan best effort sementara worker masih keluar; exit master akhir commit sekali lagi | CLEAN awal bertahan bila selesai; selain itu penanda dirty tetap ada dan start berikutnya dingin |
+| `daemon on` bawaan | Modul dengan sengaja tidak memulai watchdog di master daemon, sehingga tidak ada snapshot awal yang diambil; hanya exit master akhir yang commit. Saat reload modul hanya menempel selama thread watchdog dari inkarnasi sebelumnya masih berjalan | Start berikutnya dingin |
+
+Snapshot awal dibatasi: paling banyak 50 percobaan dengan jarak sekitar 100 ms (kurang lebih lima detik), tanpa percobaan ulang tanpa batas, dan tanpa I/O file di handler sinyal. Percobaan pertama menandai namespace sebagai draining: setiap invalidasi PURGE atau REFRESH setelahnya ditolak dan dicatat, dan klien tidak mendapat respons sukses, sehingga tidak ada mutasi yang dapat mengikuti snapshot yang menghapus penanda dirty.
+
+Kedua snapshot memakai satu urutan penerbitan: snapshot → catatan lineage tepercaya → lease CLEAN → penghapusan penanda running beserta fsync direktorinya. Setiap jendela — tulis, fsync, close, rename, fsync direktori, penerbitan lineage atau lease, penghapusan penanda — bersifat fail-closed: penanda dirty tetap ada atau dipulihkan, dan penerbitan yang gagal tidak pernah melaporkan status bersih yang sudah di-commit.
+
+| Snapshot awal | Snapshot akhir | Hasil untuk start berikutnya |
+|---|---|---|
+| ok | ok | restart CLEAN normal |
+| ok | gagal | CLEAN awal dipertahankan; penanda dirty tidak dibuat ulang |
+| gagal | ok | snapshot akhir menutupinya |
+| gagal | gagal | tidak ada CLEAN tepercaya; start berikutnya merotasi epoch |
+
+`<hex(name)>.*.tmp` usang yang ditinggalkan crash disapu saat boot berikutnya di bawah kunci status. SIGKILL arbitrer tidak dicakup janji apa pun: kill saat snapshot paling banyak menyisakan file sementara dan penanda dirty, dan start berikutnya dingin. Hanya titik commit dan waktu kegagalan yang diuji yang fail-closed.
+
+`nginx -t` dan `nginx -T` tidak pernah membuat watchdog, mendaftarkan handler atfork, atau menulis status persisten. Reload mempertahankan status namespace di memori bersama, master mempertahankan deskriptornya, worker dan pembantu cache baru menutup lagi deskriptor warisannya, dan pada run yang memiliki watchdog (master foreground atau mode proses tunggal) siklus terbaru dipublikasikan kepadanya. Demosi saat runtime, misalnya watchdog yang tidak dapat dimulai ulang setelah fork, mencabut pemulihan untuk sisa run: ia menurunkan namespace, atau mematikan cache-nya bila catatan lineage tidak dapat dicabut, dan pada kedua kasus tidak ada lagi snapshot awal maupun akhir yang ditulis untuknya.
+
+Satu pengecualian sempit dari "persistensi tidak pernah menghentikan nginx": master memblokir semua sinyal hanya di sekitar pembuatan thread watchdog dan selalu memulihkan mask sebelumnya. Bila mask tetap tidak dapat dipulihkan setelah satu percobaan ulang terbatas, proses mencatat `[emerg]` dan keluar dengan status 2, karena nginx proses tunggal yang terus berjalan dengan TERM/HUP terblokir tidak akan pernah bisa dihentikan atau di-reload lagi. Ini adalah status kontrol proses yang tidak dapat dipulihkan, bukan kebijakan kegagalan persistensi; watchdog yang biasanya tidak tersedia tetap menurunkan dan tetap melayani.
+
+<a id="mutation-commits-and-snapshots"></a>
+
+### Commit mutasi dan snapshot
+
+Satu invalidasi generasi adalah urutan awet, bukan satu penyimpanan tunggal: dimulai di bawah kunci namespace, menaikkan serial, menerapkan perubahan aturan (aturan exact atau prefiks, atau reset seluruh namespace), menerbitkan generasi yang membuat aturan terlihat oleh pencarian, lalu commit. Status bersama mencatat bukti commit — `committed_serial`, `mutation_in_progress`, `poisoned`, terlihat di [respons status](DIRECTIVES.id.md#cache_purge_queue_status) — dan setiap snapshot memeriksanya sebelum menerbitkan: selama mutasi belum selesai, tidak ada snapshot yang boleh terbit bersih. Percobaan awal hanya menolak; percobaan akhir menolak dan mengunci `poisoned`, karena worker sudah tidak ada dan bukti yang belum selesai berarti pemutasi mati. Worker yang dibunuh di antara langkah awet karena itu meninggalkan bukti yang menahan penanda dirty di tempatnya, dan start berikutnya merotasi epoch alih-alih pernah mencabut entri yang diinvalidasi.
+
+Langkah-langkahnya mengambil kembali kunci namespace di antara mereka, sehingga worker yang dibunuh di tengah mutasi melepas kunci alih-alih membuat namespace macet. Satu keadaan macet sengaja berada di luar cakupan: mutex zona bersama nginx tidak robust, sehingga proses yang dibunuh saat memegang mutex penerimaan atau mutex namespace membiarkan mutex itu terkunci sampai restart penuh. Status itu tidak dipulihkan dan tidak diklaim dipulihkan; penanda dirty tetap membuat boot berikutnya gagal secara fail-closed.
+
+<a id="trust-model"></a>
+
+### Model kepercayaan
+
+- **Hak istimewa nyata, bukan label.** Kepercayaan diputuskan dari UID efektif master dan pengguna worker pada konfigurasi inti. Master bukan root tidak dapat berganti pengguna, sehingga worker-nya selalu berbagi UID-nya; master root dengan `user root` juga. Master dan worker dengan UID sama tidak punya domain kepercayaan terpisah, dan tidak ada opt-in: run seperti itu tidak pernah memulihkan atau menerbitkan snapshot. Run itu berjalan tanpa persistensi (epoch baru di memori, invalidasi tetap di memori, tidak ada status yang dapat dipulihkan yang ditulis) hanya selama catatan lineage dapat dicabut, yaitu selama induk direktori status dimiliki master dan tidak dapat ditulis oleh grup maupun pihak lain. Selain itu cache dimatikan dan permintaan diteruskan, dengan alasan yang tetap ditampilkan sebagai `same-uid` dan `persistence: "disabled"`. Worker biasa yang sepenuhnya terkompromi tidak mendapat kanal ke master root: ia tidak memegang deskriptor ke direktori status setelah `init_process`, tidak dapat membuka kunci yang tidak lagi dipegangnya, dan tidak dapat menjaga kunci tetap hidup setelah master keluar.
+- **Jalur terlindungi.** Direktori status, induknya (yang menyimpan catatan lineage), direktori kontrol `/var/lib/ngx-cache-purge` dan induknya, serta setiap leluhur relevan harus tetap tidak dapat ditulis penyerang selama masa hidup cache. Kode menolak jalur yang saat ini tidak tepercaya; kode tidak, dan tidak dapat, mendeteksi rollback lengkap yang dilakukan di luar batas yang diasumsikan. Setelah pelanggaran seperti itu operator harus mereset status atau memakai jalur baru (lihat [panduan migrasi](MIGRATION.id.md#resetting-and-recovering-namespace-state)); memperbaiki izin saja bukan prosedur pemulihan, dan jangkar kepercayaan yang tidak dapat di-rollback berada di luar cakupan.
+- **Integritas lineage, bukan autentikasi.** Catatan lineage mengikat snapshot lengkap dengan rantai SHA-1 buffer tunggal. Catatan itu mendeteksi isi yang diganti atau di-rollback dari dalam direktori status; catatan itu bukan autentikasi terhadap penulis satu-UID yang jahat, yang sejak awal tidak pernah mendapat namespace yang dapat dipulihkan.
+- **Yang tidak dilindungi batas ini: aturannya sendiri.** Aturan, epoch, dan penghitung generation berada di memori bersama yang bisa ditulis oleh setiap worker. Shutdown bersih mempertahankan aturan itu apa adanya di status persisten, dan master tidak bisa membedakan PURGE yang sah dari perubahan yang dibuat worker yang terkompromi. Reset status setelah worker terkompromi (lihat [panduan migrasi](MIGRATION.id.md#resetting-and-recovering-namespace-state)); jika tidak, restart berikutnya memulihkan aturan yang diubah sebagai status tepercaya.
+- **Kunci OFD Linux.** Master mengambil kunci open-file-description eksklusif pada `<state-directory>/.lock` dan memegang deskriptor direktori status dan kunci sepanjang run; worker, manajer cache, dan pemuat cache hanya menutup deskriptor warisan. OFD hanya mencakup penguncian dan masa hidup open-file-description serta tidak memberi jaminan platform yang lebih luas. Tidak ada fallback kunci proses lama dan tidak ada proses kunci terpisah: tanpa backend deskriptor bertambat atau backend OFD, namespace berjalan tanpa persistensi. Master hidup kedua (upgrade biner, kontainer kedua) mematikan cache namespace selama sisa hidup master itu alih-alih mempertaruhkan dua penulis. Tidak ada yang mengaktifkannya kembali saat runtime, bahkan setelah master pertama berhenti dan melepas kunci; hanya master yang start setelah master sebelumnya berhenti yang memulihkan seperti biasa (lihat [panduan migrasi](MIGRATION.id.md#binary-upgrade)).
+- **Deskriptor yang tertahan.** Worker yang entah bagaimana menyimpan salinan deskriptor kunci warisan sebelum `init_process` berjalan bisa membuat kunci tetap hidup setelah master berhenti. Kunci tetap dipegang sampai proses itu hilang; master yang start sementara itu mendapatinya dipegang dan berjalan dengan cache dimatikan (`lock-contention`) sepanjang hidupnya, sehingga restart penuh tetap diperlukan. Jendela ini terjadi sebelum permintaan apa pun diproses, dan cgroup kontainer membereskan proses yang tersisa; deployment di host menerima ini sebagai risiko residual.
+- **Cakupan platform.** Persistensi diimplementasikan untuk Linux dengan backend relatif deskriptor dan kunci OFD. Di platform POSIX lain namespace berjalan tanpa persistensi. Di Windows pemeriksaan awal kepercayaan, langkah kunci, pemeriksaan lineage dan lease, serta pemulihan tidak dikompilasi, dan Windows berada di luar kontrak persistensi yang didukung. Sebagaimana dibangun, namespace Windows karena itu naik sebagai aktif dan entri statusnya tidak menampilkan bidang `persistence`, tetapi tidak ada yang pernah dipulihkan, sementara snapshot tetap ditulis saat shutdown. Ini menggambarkan hasil build, bukan perilaku yang didukung.
+- **Pengecualian.** Status bersama antar versi modul yang berbeda dan sistem file jaringan berada di luar jaminan tepercaya; reload yang bertemu tata letak status bersama lain atau snapshot versi format lain ditolak alih-alih ditafsirkan.
+
+<a id="origin-load"></a>
+
+### Beban origin
+
+- Mulai dingin, karena alasan apa pun (start pertama, shutdown tidak bersih, snapshot gagal atau tidak tepercaya, run degraded), mengubah epoch: setiap file cache namespace yang ada menjadi tidak terjangkau dan setiap permintaan adalah MISS di origin sampai cache hangat kembali. Jadwalkan restart demikian dan perkirakan lalu lintas origin sebanding ukuran namespace.
+- Namespace yang dimatikan meneruskan setiap permintaan ke origin sampai nginx di-restart; modul tidak pernah berbalik saat runtime, sehingga lingkungan yang flapping tidak dapat menghidupmatikan cache.
+- Pemulihan hangat mempertahankan epoch dan aturan, tetapi pemuat cache asli tetap harus membangun ulang indeks memori bersamanya sendiri dari disk sebelum HIT berlanjut. Modul tidak mengubah atau mengukur proses itu; tidak ada pengukuran HIT/MISS atau amplifikasi origin saat restart untuk implementasi ini.
+- Kegagalan persistensi saat shutdown dapat menunda snapshot awal sampai sekitar lima detik sebelum snapshot akhir berjalan. Beri ruang pada timeout penghentian; kill yang datang sebelum ada snapshot yang selesai membuat start berikutnya dingin.
 
 <a id="reading-cache-files"></a>
 
@@ -173,9 +243,34 @@ Konfigurasikan `cache_purge_traffic_class` dalam konteks `http`. Variabel diperb
 | `warn` | Kunci terlalu panjang, pool dihapus, pengaturan dibatasi |
 | `error` | Akses ditolak, lookup/profil REFRESH gagal, percobaan habis; pool inti atau baca Windows gagal |
 | `crit` | Buka/stat/hapus atau operasi direktori gagal; baca POSIX inti gagal |
-| `alert` | Menutup file gagal |
-| `emerg` | Konfigurasi salah, SHM tidak kompatibel, perubahan ukuran atau alokasi metadata reload gagal |
+| `alert` | Gagal menutup file; master dan worker UID sama (`same-uid`); penanda epoch yang tidak dapat dibuat awet; tidak ada epoch aman (cache dimatikan); snapshot yang tidak muat di zona bersama; watchdog tidak tersedia |
+| `emerg` | Konfigurasi salah, SHM tidak kompatibel, perubahan ukuran atau alokasi metadata reload gagal; mask sinyal yang tidak dapat dipulihkan, diikuti `exit(2)`. Persistensi namespace: penanda dirty yang tidak dapat dibuat, disinkronkan, atau diganti, atau penanda epoch yang tidak dapat dibuat; langkah rollback yang gagal saat membatalkan boot yang dibatalkan; dua namespace yang mengarah ke direktori status yang sama atau memakai inode kunci yang sama; reload yang tidak menemukan status bersama yang dapat dipakai atau menemukan identitas namespace yang berubah |
 | `debug` | Konteks tambahan permintaan/penelusuran |
+
+Diagnostik persistensi namespace (semuanya dengan prefiks `ngx_cache_purge: `; pesan tingkat namespace juga menyebut nama namespace):
+
+| Tema pesan | Level | Makna |
+|---|---|---|
+| `master and worker processes run as the same user` | `alert` | Run tidak persisten selama catatan lineage dapat dicabut, `same-uid`; selain itu alert `no safe cache epoch` menyusul dan cache dimatikan dengan alasan yang sama |
+| `cannot create state directory`, `cannot open state path`, `must be owned by the user running the nginx master`, `cannot restrict the state directory` | `warn` | Run tidak persisten, `state-directory`; perbaiki pemilik dan mode lalu restart |
+| `no fork-safe open-file-description lock backend`, `cannot open namespace lock`, `namespace lock file is not a regular file` | `warn` | Run tidak persisten, `state-lock` |
+| `is locked by another live nginx master` | `warn` | Cache dimatikan, `lock-contention`; master kedua tidak didukung |
+| `the parent directory of the state path must be owned by the user running the nginx master` | `warn` | Cache dimatikan, `parent-directory` |
+| `cannot precommit a running restore lease` | `alert` | Cache dimatikan, `control-directory` |
+| `cannot create a running marker`, `cannot sync the running marker`, `cannot replace` | `emerg` | Penanda dirty tidak dapat dibuat atau dibuat awet; cache namespace dimatikan (`state-directory`) dan alert `no safe cache epoch` menyusul |
+| `cannot create a new epoch` | `emerg` | Penanda epoch tidak dapat dibuat (galat I/O); run degraded (`state-directory`) atau, bila catatan lineage tidak dapat dicabut, dimatikan |
+| `no safe cache epoch can be established` | `alert` | Cache dimatikan: `no-entropy` bila CSPRNG OS tidak tersedia, selain itu status persisten tidak dapat dipakai (penanda yang tidak dapat dibuat awet, induk atau direktori kontrol yang tidak tepercaya, atau hasil degraded yang catatan lineage-nya tidak dapat dicabut); restart setelah memperbaiki penyebabnya |
+| `resolve to the same state directory`, `use the same lock inode` | `emerg` | Dua namespace mengarah ke direktori atau inode kunci yang sama; seluruh boot dibatalkan dengan rollback |
+| `has no shared state`, `has no initialized shared state`, `has no active master persistence registry`, `changes state path`, `has shared state version`, `cache purge namespace zone identity changed` | `emerg` | Reload tidak menemukan status bersama yang dapat dipakai atau menemukan identitas namespace yang berubah; restart penuh diperlukan |
+| `cannot restore state directory mode during rollback`, `cannot remove new state directory` | `emerg` | Langkah rollback gagal saat membatalkan boot yang dibatalkan; periksa direktori status sebelum restart |
+| `refusing to restore the persisted state` | `warn` | Cold start dengan epoch baru; pesan menyebut lease, lineage, atau kontrak format yang gagal dan reset oleh operator |
+| `was not shut down cleanly; rotating its epoch` | `warn` | Penanda dirty ditemukan; cold start |
+| `running non-persistent for this run` | `warn` | Mode degraded dengan alasannya; invalidasi tetap bekerja di memori, tetapi tidak ada lagi snapshot awal maupun akhir yang ditulis untuk namespace dan start berikutnya dingin |
+| `is draining for a shutdown snapshot; the invalidation is rejected`, `nginx is shutting down; the purge request is rejected` | `warn` | PURGE/REFRESH terlambat saat shutdown ditolak |
+| `refusing to publish a clean snapshot because a generation mutation is unfinished` | `error` | Penanda dirty dipertahankan; start berikutnya merotasi |
+| `the early shutdown snapshot attempt budget is exhausted` | `warn` | Snapshot akhir mencoba sekali lagi |
+| `cannot restore the master signal mask ... exits now` | `emerg` | Proses keluar dengan status 2; perbaiki lingkungan yang membuat `pthread_sigmask` gagal |
+| `runs with its cache disabled; the purge request is refused` | `warn` | PURGE/REFRESH dijawab `500 cache_unavailable` |
 
 Diagnostik memakai fungsi logging NGINX native dan prefiks `ngx_cache_purge: `. NGINX menambahkan level, waktu, ID proses/thread, teks errno dan konteks permintaan/konfigurasi. Pesan file menyebut operasi gagal sebenarnya dan jalur dalam kutipan; namespace/REFRESH menyebut objek serta alasan penolakan. Gunakan parser error log NGINX standar dan filter prefiks.
 
@@ -204,6 +299,16 @@ Lihat [pemeriksaan log](../../t/TESTING.md#logging-contracts) untuk diagnostik y
 | Klien mengharapkan kode lama `412`/`404` | Hapus `cache_purge_legacy_status`; tangani `200` dengan `Cache-Purge-Code: no_match`. |
 | Varian Vary tertinggal | Aktifkan `cache_purge_vary_aware`; periksa hasil utama dan batas 511 byte. |
 | Pekerjaan diterima tampak belum selesai | Periksa tugas aktif, pemulihan, error file. `202` bukan bukti selesai; dugaan SHM rusak memerlukan restart. |
+| Status menampilkan `persistence: "degraded"`, `degraded_reason: "same-uid"` | Master dan worker-nya berbagi satu UID. Jalankan worker sebagai pengguna berbeda (`user ...;` di bawah master root) lalu restart; reload tidak mengevaluasi ulang. Sampai saat itu invalidasi bekerja di memori dan setiap restart dingin. Mode degraded ini hanya ada selama induk direktori status merupakan milik pribadi master; dengan alasan yang sama dan `persistence: "disabled"`, catatan lineage tidak dapat dicabut dan cache justru mati. |
+| `degraded_reason: "state-directory"` | Periksa bahwa direktori status ada, merupakan direktori, dimiliki pengguna master, dan tidak dapat ditulis oleh grup maupun pihak lain (`chown`, `chmod 0700`), lalu restart. |
+| `degraded_reason: "state-lock"` | Platform tidak punya backend kunci OFD, atau `.lock` bukan file biasa milik master dengan satu link dan mode `0600`. Persistensi membutuhkan Linux. |
+| `degraded_reason: "watchdog"` | Watchdog shutdown tidak dapat dibuat atau dimulai ulang, sehingga namespace didemosikan untuk run ini. Tidak ada lagi snapshot awal maupun akhir yang ditulis untuknya: catatan lineage diracuni, start berikutnya dingin, dan invalidasi tetap bekerja di memori. Periksa `alert` sebelumnya untuk galat `pthread_create`, `pthread_atfork`, atau mask sinyal. |
+| `persistence: "disabled"`, setiap permintaan MISS di origin | Baca `degraded_reason`: `no-entropy` (keacakan OS), `lock-contention` (master hidup kedua), `parent-directory` (perbaiki induk direktori status), `control-directory` (perbaiki `/var/lib/ngx-cache-purge` dan induknya), `state-directory` (penanda tidak dapat dibuat awet), atau `same-uid` dan `watchdog`: run seharusnya degraded, tetapi catatan lineage tidak dapat dicabut karena induk direktori status bukan milik pribadi master atau catatan tidak dapat ditulis, sehingga cache justru dimatikan. Perbaiki penyebabnya dan induk direktori itu lalu restart; tidak ada yang mengaktifkan kembali caching saat runtime. |
+| Semuanya MISS setelah restart | Diharapkan setelah cold start: shutdown tidak bersih, snapshot gagal atau tidak tepercaya, atau run degraded sebelumnya merotasi epoch. Periksa log untuk `was not shut down cleanly` atau `refusing to restore`, dan respons status untuk mode degraded. |
+| `committed_serial` tertinggal dari `serial` atau `mutation_in_progress: true` di respons status | Pada namespace aktif (tanpa bidang `persistence`) mutasi sedang berjalan; ketiga bidang itu hilang setelah commit. Bila menetap, worker mati di antara langkah mutasi: setiap snapshot menolak terbit bersih dan start berikutnya merotasi epoch. Entri `degraded` atau `disabled` selalu membawa ketiga bidang itu, bahkan pada nilai sehat ini: keberadaannya semata tidak berarti apa pun di sana; hanya `committed_serial` di bawah `serial` atau `mutation_in_progress: true` yang berarti. |
+| Shutdown akhir mencatat `refusing to publish a clean snapshot because a generation mutation is unfinished` | Penanda dirty dipertahankan dan start berikutnya merotasi epoch; tidak perlu tindakan selain beban origin dari cold start. `poisoned` hanya dikunci oleh snapshot akhir itu, saat worker sudah pergi, sehingga respons status normalnya tidak dapat menampilkan `poisoned: true`; jangan mencarinya di sana. |
+| PURGE atau REFRESH tidak mendapat respons saat shutdown | Diharapkan: setelah snapshot awal dimulai, invalidasi ditolak dan dicatat. Coba lagi setelah restart. |
+| PURGE atau REFRESH mengembalikan `500 cache_unavailable` | Cache namespace dimatikan; lihat baris `persistence: "disabled"`. |
 
 ---
 
@@ -252,3 +357,14 @@ docker-compose -f docker-compose.test.yml run --rm test-runtime
 Dengan plugin Compose, ganti `docker-compose` menjadi `docker compose`; Makefile mendeteksi keduanya. `nginx-test` dan `make test-all` menjalankan ketujuh `t/*.t` melalui `prove` yang sama dengan CI. Image integrasi mencakup pemeriksaan helper/layout native dan runtime pool. Build ketat tanpa thread menguji runtime inkremental. Setiap tes gagal menggagalkan perintah.
 
 Lihat [`t/TESTING.md`](../../t/TESTING.md) untuk build ketat, sanitizer, Valgrind, platform dan laporan. Seluruh job GitHub didefinisikan di `build-test-release.yml`.
+
+<a id="security"></a>
+
+## Keamanan
+
+- Batasi endpoint PURGE dengan direktif `allow` / `deny` atau lapisan autentikasi upstream. Jangan pernah mengeksposnya secara publik.
+- Atur `cache_purge_queue_size` sesuai lalu lintas untuk membatasi penggunaan memori bersama saat terjadi lonjakan permintaan.
+- Pertimbangkan memasangkan location purge dengan `limit_req` agar permintaan PURGE dibatasi terpisah dari lalu lintas normal.
+- Mode generasi: direktori status harus dimiliki pengguna yang menjalankan master nginx dan tidak boleh dapat ditulis oleh grupnya maupun pihak lain, dan persistensi membutuhkan pengguna master dan worker yang berbeda di Linux. Pelanggaran, penyebaran satu UID, master hidup kedua, atau CSPRNG OS yang hilang menurunkan atau mematikan namespace dengan status dan log yang terlihat alih-alih menghentikan nginx; lihat [model kepercayaan](#trust-model) dan [tabel penyebab](DIRECTIVES.id.md#namespace-degraded-and-disabled-modes). Jaga jalur kontrol, jalur status, dan setiap leluhur tidak dapat ditulis penyerang selama masa hidup cache, dan [reset status](MIGRATION.id.md#resetting-and-recovering-namespace-state) setelah pelanggaran apa pun: modul menolak jalur yang saat ini tidak tepercaya tetapi tidak dapat mendeteksi rollback historis.
+- Mode generasi: setiap selector PURGE yang berbeda dapat menambahkan aturan, dan panjang selector dapat mencapai 8096 byte. Kehabisan `cache_purge_namespace` akan mereset namespace, menginvalidasi seluruh entrinya, dan mengembalikan `507`. Batasi pihak yang dapat mengirim PURGE dan REFRESH, serta buat alarm bila penghitung `full` pada respons status meningkat.
+

@@ -44,6 +44,18 @@ function Drain-Queue {
     } 'Queue did not drain'
 }
 
+# NGINX keeps its error log open for writing, and File.ReadAllText asks for a
+# share mode that conflicts with that writer.
+function Read-OpenLogText([string] $Path) {
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        [IO.FileShare]::ReadWrite)
+    try {
+        (New-Object IO.StreamReader($stream)).ReadToEnd()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Nginx-Signal([string] $Signal) {
     & $Nginx -p $prefix -c conf/nginx.conf -s $Signal
     if ($LASTEXITCODE -ne 0) { throw "nginx -s $Signal failed: $LASTEXITCODE" }
@@ -240,6 +252,58 @@ http {
     Assert-True ($process.WaitForExit(15000)) 'Graceful shutdown completes'
     $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
     Assert-True ($log -notmatch '\[(crit|alert|emerg)\]') 'No unexpected severe diagnostics'
+
+    # A master that is killed leaves its running marker behind. The next start
+    # has to replace that marker instead of failing on it: unlike POSIX,
+    # Windows cannot rename a file over an existing one. The same holds for
+    # the snapshot: a second graceful shutdown publishes over the first one.
+    $markerName = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes('objects')).ToLowerInvariant()
+    $runningMarker = Join-Path $root "purge-state/$markerName.running"
+    Assert-True (-not (Test-Path $runningMarker)) 'Graceful shutdown removes the running marker'
+    $mark = (Get-Item (Join-Path $root 'logs/error.log')).Length
+    $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
+        -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
+    Wait-Until {
+        try { (Request '/origin/item').StatusCode -eq 200 } catch { $false }
+    } 'nginx did not become ready after the restart'
+    Request '/strict/item' | Out-Null
+    Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') 'The restarted master serves from the cache'
+    Nginx-Signal 'quit'
+    Assert-True ($process.WaitForExit(15000)) 'The second graceful shutdown completes'
+    Assert-True (-not (Test-Path $runningMarker)) 'The second graceful shutdown removes the running marker'
+    $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
+    Assert-True ($log.Substring($mark) -notmatch 'cannot replace') `
+        'The second graceful shutdown replaces the previous snapshot'
+
+    $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
+        -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
+    Wait-Until {
+        try { (Request '/origin/item').StatusCode -eq 200 } catch { $false }
+    } 'nginx did not become ready before the forced stop'
+    & taskkill.exe /PID $process.Id /T /F | Out-Null
+    Assert-True ($process.WaitForExit(15000)) 'Forced stop completes'
+    Assert-True (Test-Path $runningMarker) 'A killed master leaves its running marker'
+    $forcedMark = (Get-Item (Join-Path $root 'logs/error.log')).Length
+    $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
+        -ArgumentList @('-p', ('"' + $prefix + '"'), '-c', 'conf/nginx.conf') -PassThru
+    Wait-Until {
+        try { (Request '/origin/item').StatusCode -eq 200 } catch { $false }
+    } 'nginx did not become ready after the forced stop'
+    Request '/strict/item' | Out-Null
+    Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') `
+        'A start after a forced stop serves from the cache again'
+    $log = Read-OpenLogText (Join-Path $root 'logs/error.log')
+    Assert-True ($log.Substring($forcedMark) -match 'was not shut down cleanly') `
+        'The start after a forced stop takes the unclean-shutdown path'
+    $state = (Request '/status').Content | ConvertFrom-Json
+    Assert-True ($state.namespaces[0].name -eq 'objects' `
+        -and $null -eq $state.namespaces[0].persistence) `
+        'The namespace stays active after a forced stop'
+    Nginx-Signal 'quit'
+    Assert-True ($process.WaitForExit(15000)) 'Graceful shutdown completes after the forced stop'
+    $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
+    Assert-True ($log.Substring($mark) -notmatch '\[(crit|alert|emerg)\]') `
+        'No unexpected severe diagnostics around the forced stop'
 } catch {
     $failure = $_
     Write-Host ($_ | Out-String)

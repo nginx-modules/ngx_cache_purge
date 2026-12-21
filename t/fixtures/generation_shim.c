@@ -29,3 +29,7 @@ static void test_free(ngx_slab_pool_t *slab, void *p)
 #define ngx_shmtx_unlock test_unlock
 #define ngx_slab_calloc_locked test_allocate
 #define ngx_slab_free_locked test_free
+
+/* The mutation hook seam only needs the nginx globals it references:
+ * ngx_msleep is a libc macro in this tree, so nothing to stub there. */
+volatile ngx_cycle_t  *ngx_cycle;

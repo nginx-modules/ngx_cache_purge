@@ -10,6 +10,8 @@
 
 Với thế hệ, một lượt quét vật lý trên mỗi đường dẫn/không gian tên hợp nhất các vô hiệu hóa đã nhận. Trang REFRESH là thao tác HTTP riêng, không phải tác vụ hàng đợi xóa.
 
+Trạng thái namespace chỉ được khôi phục ở lần khởi động sau khi trạng thái đã lưu là đáng tin cậy; nếu không, namespace khởi động lạnh với epoch mới (hợp đồng đầy đủ: [bản tiếng Anh](../OPERATIONS.md#generation-invalidation)). Lần chạy không tới hook tắt máy để lại dấu đánh dấu và lần khởi động sau đổi epoch.
+
 | Yêu cầu và cấu hình | Duyệt tệp | Hoàn tất HTTP |
 |---|---|---|
 | Khóa chính xác kiểu cũ, có/không Vary | Worker yêu cầu; Vary thêm duyệt thư mục | Sau thao tác |
@@ -252,3 +254,14 @@ docker-compose -f docker-compose.test.yml run --rm test-runtime
 Với plugin Compose dùng `docker compose` thay `docker-compose`; Makefile nhận cả hai. `nginx-test`, `make test-all` chạy bảy bộ `t/*.t` qua cùng `prove` như CI. Image tích hợp gồm helper/bố trí bản địa và kiểm tra runtime pool. Build nghiêm ngặt không luồng thử runtime từng bước. Mọi test lỗi đều làm lệnh thất bại.
 
 Xem [`t/TESTING.md`](../../t/TESTING.md) về build nghiêm ngặt, sanitizer, Valgrind, nền tảng và báo cáo. Mọi job GitHub ở `build-test-release.yml`.
+
+<a id="security"></a>
+
+## Bảo mật
+
+- Giới hạn endpoint PURGE bằng chỉ thị `allow` / `deny` hoặc lớp xác thực upstream. Không bao giờ công khai chúng.
+- Đặt `cache_purge_queue_size` phù hợp với lưu lượng để hạn chế mức dùng bộ nhớ chia sẻ khi có đợt tăng đột biến yêu cầu.
+- Cân nhắc kết hợp location purge với `limit_req` để giới hạn yêu cầu PURGE độc lập với lưu lượng thông thường.
+- Chế độ generation: thư mục trạng thái phải thuộc về người dùng chạy nginx master và không được cho phép nhóm hoặc người khác ghi. Master tạo thư mục với chế độ `0700`, nginx không chuyển thư mục này cho người dùng worker, và nếu chủ sở hữu hoặc chế độ không đúng, quá trình khởi động không thất bại với `[emerg]`: namespace chạy ở chế độ không bền vững (lý do `state-directory`). Hãy sửa chủ sở hữu và chế độ rồi khởi động lại. Hãy chuyển trả một lần cho người dùng master mọi thư mục mà bản phát hành cũ để thuộc người dùng worker. Snapshot có CRC32 để phát hiện hỏng dữ liệu chứ không phát hiện giả mạo; do đó quyền ghi thư mục đồng nghĩa với quyền kiểm soát những mục cache nào còn có thể truy cập. Các tệp trong đó được tạo với chế độ `0600`. Việc kiểm tra chủ sở hữu và chế độ chỉ phân biệt master với worker khi chúng chạy dưới các người dùng khác nhau. Nếu master và các worker dùng chung UID (nginx rootless hoặc `user root`), không thể biết ai đã ghi tệp trạng thái: worker có thể giả mạo epoch, quy tắc và CRC32 để khiến các mục đã vô hiệu hóa có thể truy cập trở lại. Trong triển khai đó, namespace không bao giờ khôi phục hay phát hành snapshot (không có cách bật chủ động): nó chạy không bền vững (lý do `same-uid`) miễn là thư mục cha của thư mục trạng thái là riêng của master, nếu không thì cache bị tắt. Epoch mới được `fsync` cùng với thư mục trước khi sử dụng; nếu thao tác này thất bại, quá trình khởi động không thất bại: namespace chạy không bền vững, và cache bị tắt khi không thể chứng minh marker đã được lưu bền (lý do `state-directory`). Các vấn đề lưu bền không bao giờ làm NGINX dừng ([bản tiếng Anh](../OPERATIONS.md#trust-model)).
+- Chế độ generation: mỗi selector PURGE riêng biệt có thể thêm quy tắc và selector có thể dài tối đa 8096 byte. Khi `cache_purge_namespace` cạn, namespace được đặt lại, tất cả mục của nó bị vô hiệu hóa và trả về `507`. Hạn chế người được phép gửi PURGE và REFRESH, đồng thời cảnh báo khi bộ đếm `full` trong phản hồi trạng thái tăng.
+

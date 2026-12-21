@@ -219,12 +219,18 @@ location = /cache_purge_queue_status {
 | Field | Type / unit | Meaning |
 |---|---|---|
 | `name` | String | Namespace name, as it appears in the `p4:<name>:` prefix of a generation cache key |
-| `epoch` | String / 10 digits | Epoch of the running namespace state; a full restart starts a new one |
+| `epoch` | String / 10 digits | Epoch of the running namespace state; kept across a clean, trusted restart and rotated otherwise |
 | `baseline` | String / 16 lowercase hex digits | Live generation of every key that no rule has raised; a namespace-wide invalidation sets it to `serial` |
 | `serial` | String / 16 lowercase hex digits | Sequence number starting at 1, advanced by every published invalidation in this epoch |
+| `committed_serial` | String / 16 lowercase hex digits | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): sequence number of the last fully committed invalidation; a snapshot refuses to publish clean while this lags `serial` or a mutation is in flight, so an interrupted mutation can never sit behind a clean lease |
+| `mutation_in_progress` | Boolean | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): `true` while one invalidation is between its durable mutation steps; the namespace keeps serving, but no snapshot may publish clean until the mutation commits |
+| `poisoned` | Boolean | Present only while the evidence is loud in an active namespace, and always in a degraded or disabled entry (see below): `true` once the final shutdown snapshot observed an unfinished mutation (a dead mutator): every snapshot of this run refuses to publish clean and the next start rotates instead of restoring |
+| `full` | Integer / events | Rule-allocation failures that reset this namespace; nonzero means `cache_purge_namespace` was exhausted |
 | `rules` | Boolean | `true` while an exact or prefix invalidation is active, until the next namespace-wide invalidation (shared-memory pressure can broaden an invalidation to the whole namespace as well) |
+| `persistence` | String | Present only when the run is not fully persistent: `degraded` runs non-persistent (in-memory epoch), `disabled` runs with the cache turned off and passes every request through to the origin |
+| `degraded_reason` | String | Present with `persistence`: `same-uid` (master and workers share one UID; non-persistent only while the lineage record can be revoked, otherwise the cache is disabled), `state-directory` (the state directory, a dirty marker or an epoch marker could not be created, verified or proven durable), `state-lock` (no OFD lock backend, or the lock file is not a trusted regular file), `lock-contention` (another live master holds the state lock; the cache is disabled), `snapshot-io` (an allocation failed while a snapshot that had passed the lease and lineage checks was parsed into memory), `no-entropy` (the operating system CSPRNG was unavailable; the cache is disabled), `watchdog` (the shutdown watchdog could not be created or restarted; no snapshot is taken for this run), `parent-directory` (the lineage parent directory is not master-private; the cache is disabled), `control-directory` (a running restore lease could not be published in the control directory; the cache is disabled). See [degraded and disabled modes](#namespace-degraded-and-disabled-modes) |
 
-`baseline` and `serial` use the 16-digit form of the generation in a cache key, so they compare as plain strings. `namespaces_complete` is `false` when the list was cut short to fit the reply. Returned entries remain usable; treat a missing namespace as unknown. See [reading cache files in generation mode](OPERATIONS.md#reading-cache-files) for how to use these fields.
+The three mutation-evidence fields are omitted only by an active namespace while they would just restate the healthy default (a fully committed namespace); they appear as soon as one is `true`, while a mutation is in flight, or when `committed_serial` lags `serial`. Every `degraded` or `disabled` entry carries all three, together with `persistence` and `degraded_reason`, even at their healthy values, so their mere presence means nothing in such an entry. `baseline` and `serial` use the 16-digit form of the generation in a cache key, so they compare as plain strings. `namespaces_complete` is `false` when the list was cut short to fit the reply. Returned entries remain usable; treat a missing namespace as unknown. See [reading cache files in generation mode](OPERATIONS.md#reading-cache-files) for how to use these fields.
 
 `pending.full` counts full-cache operations. A wildcard whose key is `*` is a separate operation type. `active` includes pool waiters; active tasks are excluded from `queue.size` and `pending.total` but occupy admission capacity.
 
@@ -296,11 +302,81 @@ Default: none
 Context: http
 ```
 
-Groups logical keys that share invalidation rules. Declare the namespace before using it in `cache_purge_key`. Its name must contain 1–32 ASCII letters, digits, `_` or `-`. The shared-memory size must be at least eight system memory pages; this allocation is separate from the cleanup queue.
+Groups logical keys that share invalidation rules. Declare the namespace before using it in `cache_purge_key`. Its name must contain 1–32 ASCII letters, digits, `_` or `-`. The shared-memory size must be at least eight system memory pages; this allocation is separate from the cleanup queue, and declaring a namespace also creates the task queue. Each namespace must use a distinct state directory: a duplicate spelling is rejected at configuration time, and two namespaces that resolve to the same directory (through a symbolic link or a bind mount) abort the startup with a rollback. Changing the size, path or name, or adding or removing a namespace, requires a full restart; a reload that tries it is refused and the old configuration keeps serving.
 
-The state directory stores small marker files that distinguish full restarts. Keep it outside cache and temporary directories, and retain it for as long as the cache may exist. Creating a marker exclusively prevents reuse of an existing restart identifier. Deleting these markers while keeping cache files can make stale versions reachable again. No fsync/power-loss durability is promised.
+The state directory keeps the namespace epoch and rules across restarts. It is used only while the master can trust it; see [trust requirements](#namespace-trust-requirements) and [degraded and disabled modes](#namespace-degraded-and-disabled-modes). The restart contract itself is described in [generation-key operation](OPERATIONS.md#generation-invalidation).
 
-An ordinary reload retains the namespace state. Changing its size or path, or removing the namespace, requires a full restart.
+<a id="namespace-state-directory-layout"></a>
+
+### State directory layout
+
+The path is normalized at configuration time: repeated separators collapse, trailing separators are removed and `.` or `..` components are rejected, so the lineage record is always a true sibling of the directory. On POSIX the master creates the directory with mode `0700` when it is missing and never registers it with the paths NGINX hands to the worker user. On Windows the directory is created through NGINX paths instead.
+
+| File | Owner and mode | Purpose |
+|---|---|---|
+| `<state-directory>/` | master, `0700` | Directory; every file inside it is reached relative to the descriptor the master verified at startup |
+| `<state-directory>/<hex(name)>.state` | master, `0600` | Snapshot of the epoch, counters and rules; the name is the hex-encoded namespace name |
+| `<state-directory>/<hex(name)>.running` | master, `0600` | Dirty marker: present while a run is active or was not shut down cleanly |
+| `<state-directory>/<10 decimal digits>` | master, `0600` | Epoch marker, created with `O_EXCL` and fsynced before a new epoch is used |
+| `<state-directory>/.lock` | master, `0600` | Linux open-file-description write lock held by the live master |
+| `<state-directory>.p4-lineage` | master, `0600` | Trusted-side lineage record in the parent directory |
+| `/var/lib/ngx-cache-purge/<sha1-hex of the state path>.lease` | master, `0600` | Precommitted restore lease in the module control directory |
+
+The two files outside the state directory are not reached through that descriptor. The lineage record is opened by its absolute path, but only after the parent of the state directory has passed the master-private check, with `O_NOFOLLOW`, and is checked with `fstat` (a regular file owned by the master, a single link, no group/other permissions, the exact record size). The lease is protected the same way after the control directory passed its trust check.
+
+The control directory `/var/lib/ngx-cache-purge` is created with mode `0700` on first use, is independent of the state directory and must live on the master's local host. Keep the state directory outside cache and temporary directories and retain it for as long as the cache may exist. Retain the epoch marker files in particular: they are what stops a later cold start from drawing an epoch that older cache files still carry.
+
+<a id="namespace-trust-requirements"></a>
+
+### Trust requirements
+
+Trust is decided from the actual privileges at startup, never from a label such as "rootless":
+
+- **Different users.** The master and its workers must run as different users. A non-root master cannot switch users, so its workers always share its UID; a root master with `user root` shares it as well. In a same-UID deployment a worker can forge the snapshot, the epoch markers and their checksums, so the namespace never restores or publishes a snapshot. It runs non-persistent (a fresh random epoch in memory, invalidation kept in memory, no restorable state written) only while the trusted lineage record can be revoked, i.e. while the parent of the state directory is master-private; otherwise the cache is disabled and requests pass through. The reason is `same-uid` in both cases, with `persistence: "degraded"` or `"disabled"`. There is no opt-in.
+- **State directory.** Owned by the user running the master and not writable by group or others. The master opens it without following a symbolic link, records its device and inode and anchors every later operation on its files to that descriptor; other permission bits are tightened to `0700`. A violation degrades the namespace (`state-directory`); fix the owner and mode and restart. Move a directory that an older release left owned by the worker user back to the master user once, for example `chown <master-user> <state-directory> && chmod 0700 <state-directory>`. Mounted volumes that remap owners need the same ownership as seen by the master.
+- **Parent directory.** The parent of the state directory holds the lineage record and must itself be owned by the master and not writable by group or others. Otherwise automatic restore can never be revoked, and the namespace cache is disabled (`parent-directory`) instead of serving state that cannot be trusted.
+- **Control directory.** `/var/lib/ngx-cache-purge` and its parent must be master-owned and not writable by group or others. The run must publish a RUNNING lease there before it accepts its first mutation; if it cannot, the cache is disabled (`control-directory`).
+- **Lock file.** `.lock` must be a regular file owned by the master with no hard links and no group/other permissions; anything else degrades the namespace (`state-lock`).
+- **Ancestors.** The control path, the state path, their parents and every relevant ancestor must remain non-attacker-writable for the entire lifetime of the cache. A fully compromised ordinary worker must get no path to write them.
+- **Rules in shared memory.** The epoch, the generation counters and the rule trie live in shared memory, which every worker can write. The master writes them to the snapshot as they are at shutdown and cannot tell a legitimate PURGE from a change made by a compromised worker, so the requirements above protect the persisted files, not their content. After a worker compromise, reset the state (see [migration](MIGRATION.md#resetting-and-recovering-namespace-state)): otherwise the next clean shutdown persists whatever the worker changed there, and the next start restores it as trusted.
+
+The code rejects currently untrusted paths and serves degraded or disabled. It does not detect a historical rollback: a snapshot-and-record pair rewritten by a master-equivalent attacker, or a complete state rolled back outside the assumed boundary, is not noticed, and automatic restore trusts a path again once its permissions look right. Permission repair is therefore not a recovery procedure; after any such violation reset the state or configure a genuinely fresh state path (see [migration](MIGRATION.md#resetting-and-recovering-namespace-state)). A non-rollbackable trust anchor is out of scope for this module.
+
+<a id="namespace-degraded-and-disabled-modes"></a>
+
+### Degraded and disabled modes
+
+Persistence problems never stop NGINX, with one narrow exception that is not a persistence problem: when the master signal mask cannot be restored after signals were blocked for the watchdog, the process logs `[emerg]` and exits with status 2 (see [operations](OPERATIONS.md#shutdown-early-and-final-snapshots)). Each namespace reports its mode in the [status reply](#cache_purge_queue_status): a healthy namespace shows neither field; otherwise `persistence` is `degraded` or `disabled` and `degraded_reason` names the cause.
+
+| `degraded_reason` | Trigger | Effect |
+|---|---|---|
+| `same-uid` | Master and workers share one UID | Never restores or publishes a snapshot; non-persistent with a fresh in-memory epoch while the lineage record can be revoked, otherwise cache disabled with the reason unchanged |
+| `state-directory` | The state directory cannot be created or opened, is not a directory, or its owner or mode is wrong; or a dirty marker or epoch marker could not be created or proven durable | Non-persistent; cache disabled when a marker could not be proven durable |
+| `state-lock` | No OFD lock backend on this platform, or the lock file is not a trusted regular master-owned single-link file | Non-persistent. A Windows build never reports this reason: its preflight and lock step are compiled out and the namespace is reported as active without ever restoring (see [platform scope](OPERATIONS.md#trust-model)) |
+| `lock-contention` | Another live master holds the state lock (binary upgrade, second container) | Cache disabled for the rest of that master's life; requests pass through; only a full restart re-enables it (see [migration](MIGRATION.md#binary-upgrade)) |
+| `no-entropy` | The OS CSPRNG delivered no randomness | Cache disabled; requests pass through |
+| `parent-directory` | The parent of the state directory is not master-private | Cache disabled; requests pass through; a dirty marker is left so that a later permission repair cannot restore the old snapshot |
+| `control-directory` | A RUNNING lease could not be published in the control directory | Cache disabled; requests pass through |
+| `snapshot-io` | An allocation failed while a snapshot that had passed the lease and lineage checks was parsed into memory | Non-persistent. A snapshot that fails a link, owner, mode, length, format or checksum check is refused with a `[warn]` and a cold start instead and never produces this reason; no test covers this reason |
+| `watchdog` | The shutdown watchdog could not be created or restarted | Non-persistent: neither an early nor a final snapshot is taken and the next start is cold; cache disabled instead when the lineage record cannot be revoked |
+
+Every `degraded` outcome, at boot or from a runtime demote, passes the same revocation step before the namespace serves: the run poisons the lineage record, and when it cannot — the parent of the state directory is not master-private, or the record cannot be written — the cache is disabled instead and the reason is kept. `same-uid`, `watchdog` and every other degraded reason can therefore also appear with `persistence: "disabled"`. In `degraded` mode the namespace serves and invalidates from memory: PURGE and REFRESH keep working, no snapshot is taken, and the next start is cold. In `disabled` mode the namespace cache is turned off: the module adds `$cache_purge_namespace_bypass` to `proxy_cache_bypass` and `proxy_cache_no_cache` (and the FastCGI, SCGI and uWSGI equivalents) of every location that binds a namespace with a cache, the value is `1` only while the namespace is disabled, and every request then passes through to the origin without reading or writing cache entries. PURGE and REFRESH answer `500 cache_unavailable`. The origin sees every request until nginx is restarted. A mode decided at startup stays for the whole run, including across reloads: a reload never re-evaluates the environment, so a same-UID, untrusted-directory or no-entropy namespace keeps its mode, reason and in-memory epoch and never resumes snapshot writes or caching until a full restart decides again.
+
+<a id="namespace-restore-rotation-and-reset"></a>
+
+### Restore, rotation and reset
+
+At startup the master restores `<hex(name)>.state` only while all of these hold: no dirty marker exists; a CLEAN lease in the control directory names exactly this state path, epoch, serial and baseline; the parent directory is master-private; the snapshot and the lineage record are regular master-owned single-link files without group/other permissions; the record's SHA-1 digest of the complete snapshot and its header fields match; and the snapshot passes the full format validation into a private temporary model before any shared state is touched. A violation, even one whose CRC32 was recomputed, is refused loudly with the named contract, starts cold with a fresh epoch and never partially restores. Otherwise the namespace starts cold, keeps serving and logs a `[warn]` that names the operator recovery. A dirty marker means the previous run did not commit: the epoch rotates so every existing cache entry becomes unreachable, and invalidated entries stay unreachable. When both exclusive epoch candidates collide with pre-existing markers, the cache is disabled rather than caching under a conflicting epoch.
+
+The snapshot detects corruption with a CRC32 but cannot detect forgery; the lineage record's SHA-1 binds the complete snapshot so that a body replacement cannot pass while the record stays trusted. Neither is authentication against a same-UID writer: that deployment never persists, and a master-equivalent attacker is outside the boundary. A degraded run revokes automatic restore before it serves by poisoning the lineage record (a record that never authorizes restore); when it cannot, the cache is disabled instead. The module never deletes the snapshot or the lineage record.
+
+The reset boundary is uniform: deleting only the state files or only the lease never restores the old snapshot (the refused run starts cold and warm restarts resume after its own clean commit), while deleting the state files and the lease record, or configuring a genuinely fresh state path, resets everything immediately. The procedure is in [migration](MIGRATION.md#resetting-and-recovering-namespace-state).
+
+### Shutdown
+
+The restart contract is documented in [operations](OPERATIONS.md#the-clean-restart-contract): a bounded, best-effort early snapshot in a foreground master or single-process mode, a final snapshot at master exit, and no promise for an arbitrary SIGKILL. `nginx -t` and `nginx -T` only validate the configuration: they do not lock, restore, rotate, create or remove any state and do not start the watchdog.
+
+A snapshot whose rules do not fit the configured shared zone keeps the namespace persistent, rotates the epoch so every existing cache entry is invalidated, and logs an `[alert]`; increase `cache_purge_namespace` and restart nginx. Rule-allocation failure at runtime resets the namespace and returns `507 namespace_full` (`refresh_namespace_full` for REFRESH).
 
 ## `cache_purge_key`
 

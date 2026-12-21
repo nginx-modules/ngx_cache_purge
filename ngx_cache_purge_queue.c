@@ -28,6 +28,8 @@
 
 #include <ngx_config.h>
 #include "ngx_cache_purge.h"
+#include "ngx_cache_purge_invalidation.h"
+#include "ngx_cache_purge_persistence.h"
 
 #if (NGX_HTTP_CACHE)
 
@@ -316,6 +318,26 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle)
     ngx_flag_t                       use_threads;
 #endif
 
+#if !(NGX_WIN32)
+    /*
+     * OFD + init_process close-only: a forked worker or cache helper
+     * inherits references to the master's persistence control
+     * descriptors, which would otherwise keep the open-file-description
+     * lock alive after the master exits and let a fully compromised
+     * helper reach the state directory through a descriptor that path
+     * checks no longer govern.  Abandonment closes exactly those
+     * inherited descriptors: it never unlocks, unlinks, rewrites state or
+     * publishes anything.  The master itself never runs this hook and the
+     * single-process nginx is the master equivalent, so both retain their
+     * descriptors.
+     */
+    if (ngx_process == NGX_PROCESS_WORKER
+        || ngx_process == NGX_PROCESS_HELPER)
+    {
+        (void) ngx_http_cache_purge_persistence_abandon(cycle->log);
+    }
+#endif
+
     if (ngx_process != NGX_PROCESS_WORKER
         && ngx_process != NGX_PROCESS_SINGLE)
     {
@@ -580,6 +602,9 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
         return NGX_ERROR;
     }
     if (ngx_exiting || ngx_terminate || ngx_quit) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "ngx_cache_purge: nginx is shutting down; the purge "
+                      "request is rejected");
         return NGX_ABORT;
     }
 
@@ -1348,29 +1373,104 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
         return ngx_http_cache_purge_reply(r, NGX_PURGE_RESULT_INTERNAL_ERROR);
     }
 
-    /* Generation state per namespace (one snapshot each, taken under that
+    /*
+     * Generation state per namespace (one snapshot each, taken under that
      * namespace's own lock). It lets a tool that reads cache files classify
      * them without guessing; see "Reading cache files in generation mode" in
      * docs/OPERATIONS.md. A list that does not fit is cut short and flagged,
-     * so a large configuration can never turn the status reply into an error. */
+     * so a large configuration can never turn the status reply into an error.
+     * The degraded fields are omitted for healthy namespaces, like by_class,
+     * and so are the mutation evidence counters while a namespace is fully
+     * committed.  An entry carrying the evidence counters, `persistence`
+     * and `degraded_reason` can reach 320 bytes, more than the historic
+     * NGX_CACHE_PURGE_STATUS_NS_MAX reserve, so the truncation check uses a
+     * wider per-entry budget and never starts an entry that cannot fit.
+     */
+#define NGX_CACHE_PURGE_STATUS_NS_DEGRADED  (NGX_CACHE_PURGE_STATUS_NS_MAX + 176)
     p = ngx_snprintf(p, last - p, ",\"namespaces\":[");
     namespaces = cmcf->namespaces.elts;
     complete = 1;
     for (i = 0; i < cmcf->namespaces.nelts; i++) {
-        if ((size_t) (last - p) < NGX_CACHE_PURGE_STATUS_NS_MAX
+        if ((size_t) (last - p) < NGX_CACHE_PURGE_STATUS_NS_DEGRADED
                                   + NGX_CACHE_PURGE_STATUS_NS_TAIL)
         {
             complete = 0;
             break;
         }
         ngx_http_cache_purge_generation_view(namespaces[i], &view);
-        p = ngx_snprintf(p, last - p,
-                         "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
-                         "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
-                         "\"rules\":%s}",
-                         (u_char *) (i ? "," : ""), &namespaces[i]->name,
-                         (size_t) 10, view.epoch, view.baseline, view.serial,
-                         (u_char *) (view.rules ? "true" : "false"));
+        if (view.persistence == NGX_CACHE_PURGE_PERSISTENCE_ACTIVE) {
+            /* Active namespaces never fake a degraded state: loud mutation
+             * evidence changes which fields appear, never the mode.  Only
+             * a fully committed run keeps the historic compact shape. */
+            if (!view.mutation_in_progress && !view.poisoned
+                && view.committed_serial == view.serial)
+            {
+                p = ngx_snprintf(p, last - p,
+                                 "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                                 "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                                 "\"full\":%uL,\"rules\":%s}",
+                                 (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                                 (size_t) 10, view.epoch, view.baseline, view.serial,
+                                 view.full,
+                                 (u_char *) (view.rules ? "true" : "false"));
+            } else {
+                p = ngx_snprintf(p, last - p,
+                                 "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                                 "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                                 "\"full\":%uL,\"rules\":%s,"
+                                 "\"committed_serial\":\"%016xL\","
+                                 "\"mutation_in_progress\":%s,\"poisoned\":%s}",
+                                 (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                                 (size_t) 10, view.epoch, view.baseline, view.serial,
+                                 view.full,
+                                 (u_char *) (view.rules ? "true" : "false"),
+                                 view.committed_serial,
+                                 (u_char *) (view.mutation_in_progress
+                                             ? "true" : "false"),
+                                 (u_char *) (view.poisoned ? "true" : "false"));
+            }
+        } else {
+            static const ngx_str_t  degraded_reasons[] = {
+                ngx_string("none"),
+                ngx_string("same-uid"),
+                ngx_string("state-directory"),
+                ngx_string("state-lock"),
+                ngx_string("lock-contention"),
+                ngx_string("snapshot-io"),
+                ngx_string("no-entropy"),
+                ngx_string("watchdog"),
+                ngx_string("parent-directory"),
+                ngx_string("control-directory"),
+                ngx_string("unknown")
+            };
+            ngx_str_t  reason =
+                degraded_reasons[view.degraded_reason
+                                 < sizeof(degraded_reasons)
+                                   / sizeof(degraded_reasons[0]) - 1
+                                 ? view.degraded_reason
+                                 : sizeof(degraded_reasons)
+                                   / sizeof(degraded_reasons[0]) - 1];
+
+            p = ngx_snprintf(p, last - p,
+                             "%s{\"name\":\"%V\",\"epoch\":\"%*s\","
+                             "\"baseline\":\"%016xL\",\"serial\":\"%016xL\","
+                             "\"full\":%uL,\"rules\":%s,"
+                             "\"committed_serial\":\"%016xL\","
+                             "\"mutation_in_progress\":%s,\"poisoned\":%s,"
+                             "\"persistence\":\"%s\",\"degraded_reason\":\"%V\"}",
+                             (u_char *) (i ? "," : ""), &namespaces[i]->name,
+                             (size_t) 10, view.epoch, view.baseline, view.serial,
+                             view.full,
+                             (u_char *) (view.rules ? "true" : "false"),
+                             view.committed_serial,
+                             (u_char *) (view.mutation_in_progress
+                                         ? "true" : "false"),
+                             (u_char *) (view.poisoned ? "true" : "false"),
+                             (u_char *) (view.persistence
+                                         == NGX_CACHE_PURGE_PERSISTENCE_DISABLED
+                                         ? "disabled" : "degraded"),
+                             &reason);
+        }
     }
     p = ngx_snprintf(p, last - p, "],\"namespaces_complete\":%s}",
                      (u_char *) (complete ? "true" : "false"));

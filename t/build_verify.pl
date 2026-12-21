@@ -79,6 +79,8 @@ for my $unit ($sources =~ /(ngx_cache_purge_\w+)\.c/g) {
     run(shellwords($cc), @strict, @includes, '-c', "$module/$unit.c", '-o', $target);
     for my $guards (['-DNGX_DEBUG=0'], ['-DNGX_HTTP_CACHE=0'],
                     ['-DNGX_HTTP_PROXY=0'],
+                    ['-DNGX_HAVE_OPENAT=0'],
+                    ['-DNGX_HAVE_OPENAT=0', '-DNGX_DEBUG=0'],
                     [map { "-DNGX_HTTP_$_=0" } qw(PROXY FASTCGI SCGI UWSGI)]) {
         run(shellwords($cc), @strict, @$guards, @includes,
             '-c', "$module/$unit.c", '-o', "$target.guards-check");
@@ -90,6 +92,7 @@ run('make', '-f', 'objs/Makefile', '-j2', 'objs/nginx',
 $ENV{CC} = $cc;
 $ENV{NGINX_SOURCE} = $source;
 $ENV{TEST_NGINX_BINARY} = "$source/objs/nginx";
+$ENV{TEST_NGINX_VERIFY} = 1;
 $ENV{TEST_NGINX_WORKERS} = $workers;
 $ENV{TEST_NGINX_FILES} = $files;
 $ENV{TEST_NGINX_SANITIZE} = $sanitize || 0;

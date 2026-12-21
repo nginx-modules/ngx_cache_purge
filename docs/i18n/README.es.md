@@ -41,7 +41,7 @@
 
 ## Compatibilidad
 
-En producción, use una versión de NGINX que siga recibiendo mantenimiento. POSIX/UNIX es la plataforma principal; Windows es experimental. Los hilos son opcionales. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
+En producción, use una versión de NGINX que siga recibiendo mantenimiento. Para compilar el módulo se necesita NGINX 1.11.2 o posterior, o una versión anterior compilada con OpenSSL: antes de 1.11.2, NGINX no incorpora una implementación SHA-1 propia. POSIX/UNIX es la plataforma principal; Windows es experimental. Los hilos son opcionales. La persistencia del espacio de nombres necesita bloqueos Linux open-file-description y un backend de sistema de ficheros relativo al descriptor; en otras plataformas un espacio de nombres sigue sirviendo e invalidando en memoria, pero nunca se restaura ninguna instantánea. En Windows el espacio de nombres se informa como activo aunque las comprobaciones de confianza, el bloqueo y la restauración no estén compilados, y en el apagado todavía se escribe una instantánea. [NGINX / CI](../../t/TESTING.md#compatibility-matrix).
 
 <a id="distribution-packages"></a>
 
@@ -95,7 +95,17 @@ El asterisco debe ser el último byte de la clave evaluada, no solo de la ruta U
 
 ### Invalidación por generaciones
 
-Las generaciones de claves impiden que nuevas solicitudes obtengan contenido antiguo después de PURGE, incluso si una respuesta se escribe tarde. Los archivos se eliminan por separado. Un espacio de nombres comparte reglas de invalidación; conserve su directorio de estado entre reinicios.
+Las claves de generación impiden que nuevas solicitudes alcancen entradas invalidadas, incluidos los ficheros obsoletos que escriben más tarde solicitudes antiguas aún en curso. El contrato completo está en [operación con claves de generación](OPERATIONS.es.md#the-clean-restart-contract).
+
+La época y las reglas de invalidación de un espacio de nombres pueden sobrevivir a un reinicio ordenado. El master las confirma en un directorio de estado al apagar y las restaura en el siguiente arranque, pero solo cuando el estado persistido es demostrablemente fiable. El contrato es:
+
+- **Restaurar solo lo fiable; en caso contrario, arrancar en frío, y nunca resucitar.** Un arranque que no encuentra ninguna instantánea fiable comienza con una época nueva aleatoria. Los ficheros de caché existentes quedan entonces inalcanzables hasta que se vuelven a solicitar, de modo que el origen ve fallos de caché hasta que la caché está caliente; las entradas invalidadas nunca vuelven.
+- **Los apagados limpios persisten; una terminación forzada no promete nada.** En un master en primer plano (`daemon off`) y en modo de proceso único, SIGTERM o SIGQUIT inicia una instantánea temprana limitada y de mejor esfuerzo (unos cinco segundos como máximo) mientras los workers todavía están saliendo; el apagado final confirma de nuevo. Con el `daemon on` por defecto solo se ejecuta la instantánea final. Una instantánea interrumpida o fallida deja un marcador dirty y el siguiente arranque es en frío. No se promete la recuperación tras un SIGKILL arbitrario.
+- **La persistencia nunca detiene nginx.** Un directorio de estado no disponible o no fiable, un bloqueo ausente, un segundo master vivo o un CSPRNG del sistema operativo no disponible se registran y se exponen en el JSON de estado. En la mayoría de los casos el espacio de nombres se degrada: la invalidación sigue funcionando en memoria, no se escribe ningún estado restaurable y el siguiente arranque es en frío. Cuando no puede establecerse una época segura, la caché del espacio de nombres se desactiva y cada petición pasa al origen hasta que nginx se reinicia. La única excepción no es un problema de persistencia: cuando la máscara de señales del master no puede restaurarse después de bloquear las señales para el watchdog, el proceso termina con estado 2 (véase la [guía de operación](OPERATIONS.es.md#shutdown-early-and-final-snapshots)).
+- **La confianza se decide por privilegios reales, en Linux.** La persistencia exige que el master y sus workers se ejecuten como usuarios distintos, un directorio de estado propiedad del master cuyo padre no sea escribible por otros, y bloqueos Linux open-file-description. Un master que comparte su UID con sus workers (nginx rootless, `user root` o cualquier master que no es root) nunca restaura ni publica una instantánea; no existe opt-in. Se ejecuta sin persistencia solo mientras el registro de linaje pueda revocarse, es decir, mientras el directorio padre del directorio de estado sea privado del master; en caso contrario la caché se desactiva y las peticiones pasan al origen, con la causa `same-uid` en ambos casos. El bloqueo y el directorio de estado no dan ninguna garantía de plataforma más amplia; los sistemas de ficheros de red y el estado compartido entre versiones distintas del módulo no están cubiertos.
+- `nginx -t` y `nginx -T` no tocan este estado.
+
+Los operadores deben mantener el directorio de estado, su padre y el directorio de control del módulo (`/var/lib/ngx-cache-purge`) no escribibles por atacantes durante toda la vida de la caché, y restablecer el estado tras cualquier infracción. Los requisitos de directorio y las causas de degradación están en la [referencia de directivas](DIRECTIVES.es.md#cache_purge_namespace), y la configuración y los procedimientos de restablecimiento, en [migración](MIGRATION.es.md#enabling-namespace-persistence).
 
 <a id="conditional-refresh"></a>
 
@@ -431,7 +441,7 @@ Tras purgar una clave, se eliminan automáticamente todas sus variantes gzip y V
 
 ## Migración
 
-Los cambios de estructura SHM requieren un reinicio completo. Se conservan la sintaxis método/ACL y los manejadores de protocolo. v4 usa JSON por defecto, códigos coincidentes en cabecera y cuerpo y `200 no_match` cuando falta la entrada. `cache_purge_legacy_status` solo genera una advertencia. Actualice los clientes según el [contrato HTTP](../HTTP_RESPONSES.md). La capacidad incluye tareas asignadas; la sobrecarga espera admisión. Los duplicados activos pueden programar otra pasada.
+Los cambios de estructura SHM requieren un reinicio completo. Se conservan la sintaxis método/ACL y los manejadores de protocolo. v4 usa JSON por defecto, códigos coincidentes en cabecera y cuerpo y `200 no_match` cuando falta la entrada. `cache_purge_legacy_status` solo genera una advertencia. Actualice los clientes según el [contrato HTTP](../HTTP_RESPONSES.md). La capacidad incluye tareas asignadas; la sobrecarga espera admisión. Los duplicados activos pueden programar otra pasada. La persistencia del espacio de nombres es otro opt-in que necesita Linux, usuarios master y worker distintos y un directorio de estado propiedad del master. Véanse los [detalles de migración](MIGRATION.es.md).
 
 <a id="documentation"></a>
 
