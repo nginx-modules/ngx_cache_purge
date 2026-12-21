@@ -5193,6 +5193,12 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
             data[w++] = data[r];
         }
         ns->state_path->name.len = w;
+        /*
+         * ngx_create_paths() reads a registered path as a C string, so the
+         * shorter path has to end here as well; otherwise the bytes after
+         * the collapsed separators would be appended to the directory name.
+         */
+        ns->state_path->name.data[w] = '\0';
     }
 
     while (ns->state_path->name.len > 1
