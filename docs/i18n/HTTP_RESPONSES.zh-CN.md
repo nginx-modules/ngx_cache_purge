@@ -15,7 +15,7 @@ generation 失效返回 `200 invalidated`：发布之后旧 generation 已不可
 使用 `cache_purge_key` 时，有两种情况会改变 PURGE 或 REFRESH 客户端收到的响应：
 
 - 缓存被禁用的命名空间（没有安全 epoch、第二个存活 master、父目录或控制目录不可信、操作系统没有随机数）对 PURGE 和 REFRESH 返回 `500 cache_unavailable`，普通请求直通源站。该模式在状态响应中显示为 `persistence: "disabled"` 和 `degraded_reason`，并保持到 nginx 重启。参见[降级和禁用模式](DIRECTIVES.zh-CN.md#namespace-degraded-and-disabled-modes)。
-- 关闭快照开始之后（前台 master 或单进程模式下收到 SIGTERM/SIGQUIT），命名空间处于排空状态，worker 正在退出：PURGE 和 REFRESH 失效会被拒绝，不返回响应正文——连接被关闭——错误日志中会有一条点名该拒绝的警告。正在运行的 REFRESH 页面停止分派并报告 `refresh_incomplete`。重启后重试；没有任何内容被应用。参见[关闭快照](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)。
+- 关闭快照开始之后（前台 master 或单进程模式下收到 SIGTERM/SIGQUIT），命名空间处于排空状态，worker 正在退出：PURGE 和 REFRESH 失效会被拒绝，不返回响应正文——连接被关闭——错误日志中会有一条点名该拒绝的警告。正在运行的 REFRESH 页面停止分派并报告 `refresh_incomplete`。被拒绝的请求本身不会被应用；请在重启后重试。该页面在关闭开始之前处理过的条目已经生效，并列在这份响应中，因此重试前请查看其中的结果和游标。参见[关闭快照](OPERATIONS.zh-CN.md#shutdown-early-and-final-snapshots)。
 
 ## 结果目录
 
