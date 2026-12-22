@@ -40,6 +40,12 @@ typedef struct {
     time_t             writers_checked;
 } ngx_http_cache_purge_index_sh_t;
 
+typedef struct {
+    ngx_str_t          zone;
+    size_t             size;
+    ngx_flag_t         found;
+} ngx_http_cache_purge_index_share_t;
+
 struct ngx_http_cache_purge_index_s {
     ngx_shm_zone_t         *zone;
     ngx_http_file_cache_t  *cache;
@@ -184,38 +190,6 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 }
 
 
-static ngx_int_t
-ngx_http_cache_purge_index_add(ngx_http_cache_purge_index_t *ix,
-    ngx_http_cache_purge_index_sh_t *sh, u_char *key, size_t len,
-    ngx_flag_t truncated, u_char *md5)
-{
-    ngx_http_cache_purge_index_node_t  *n;
-
-    if (ngx_http_cache_purge_index_find(sh, key, len, md5) != NULL) {
-        return NGX_DECLINED;
-    }
-
-    n = ngx_slab_alloc_locked(ngx_http_cache_purge_index_pool(ix),
-                              offsetof(ngx_http_cache_purge_index_node_t, key)
-                              + len);
-    if (n == NULL) {
-        return NGX_ERROR;
-    }
-
-    n->node.key = ngx_http_cache_purge_index_pack(key, len);
-    ngx_memcpy(n->md5, md5, NGX_HTTP_CACHE_KEY_LEN);
-    n->len = (u_short) len;
-    n->truncated = (u_char) truncated;
-    ngx_memcpy(n->key, key, len);
-
-    sh->rbtree.insert = ngx_http_cache_purge_index_insert_value;
-    ngx_rbtree_insert(&sh->rbtree, &n->node);
-    sh->entries++;
-
-    return NGX_OK;
-}
-
-
 static ngx_flag_t
 ngx_http_cache_purge_index_fail(ngx_http_cache_purge_index_sh_t *sh)
 {
@@ -246,6 +220,39 @@ ngx_http_cache_purge_index_full(ngx_http_cache_purge_index_t *ix,
 
 
 static ngx_int_t
+ngx_http_cache_purge_index_add(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh, u_char *key, size_t len,
+    ngx_flag_t truncated, u_char *md5, ngx_log_t *log)
+{
+    ngx_http_cache_purge_index_node_t  *n;
+
+    if (ngx_http_cache_purge_index_find(sh, key, len, md5) != NULL) {
+        return NGX_OK;
+    }
+
+    n = ngx_slab_alloc_locked(ngx_http_cache_purge_index_pool(ix),
+                              offsetof(ngx_http_cache_purge_index_node_t, key)
+                              + len);
+    if (n == NULL) {
+        ngx_http_cache_purge_index_full(ix, sh, log);
+        return NGX_ERROR;
+    }
+
+    n->node.key = ngx_http_cache_purge_index_pack(key, len);
+    ngx_memcpy(n->md5, md5, NGX_HTTP_CACHE_KEY_LEN);
+    n->len = (u_short) len;
+    n->truncated = (u_char) truncated;
+    ngx_memcpy(n->key, key, len);
+
+    sh->rbtree.insert = ngx_http_cache_purge_index_insert_value;
+    ngx_rbtree_insert(&sh->rbtree, &n->node);
+    sh->entries++;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
     u_char *key, size_t len, ngx_flag_t truncated, u_char *md5,
     ngx_log_t *log)
@@ -260,18 +267,11 @@ ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
         return NGX_ABORT;
     }
 
-    rc = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5);
-    if (rc == NGX_ERROR) {
-        ngx_http_cache_purge_index_full(ix, sh, log);
-        rc = NGX_ABORT;
-
-    } else {
-        rc = NGX_OK;
-    }
+    rc = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5, log);
 
     ngx_http_cache_purge_index_unlock(ix);
 
-    return rc;
+    return rc == NGX_OK ? NGX_OK : NGX_ABORT;
 }
 
 
@@ -283,10 +283,6 @@ ngx_http_cache_purge_index_of_root(ngx_http_cache_purge_main_conf_t *cmcf,
     ngx_str_t                      *name;
     ngx_uint_t                      i;
     size_t                          len;
-
-    if (cmcf == NULL) {
-        return NULL;
-    }
 
     len = ngx_http_cache_purge_path_length(root);
     ix = cmcf->indexes.elts;
@@ -320,14 +316,6 @@ ngx_http_cache_purge_index_of_cache(ngx_http_cache_purge_main_conf_t *cmcf,
     }
 
     return NULL;
-}
-
-
-static ngx_http_cache_purge_main_conf_t *
-ngx_http_cache_purge_index_conf_of_cycle(void)
-{
-    return ngx_http_cycle_get_module_main_conf(ngx_cycle,
-                                               ngx_http_cache_purge_module);
 }
 
 
@@ -373,18 +361,14 @@ ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
 
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (sh->state != NGX_CACHE_PURGE_INDEX_FAILED) {
-        if (ngx_http_cache_purge_index_add(ix, sh, key, len, truncated,
-                                           c->key) == NGX_ERROR
+    if (sh->state != NGX_CACHE_PURGE_INDEX_FAILED
+        && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, c->key,
+                                          log) == NGX_OK)
+    {
 #ifdef NGX_HTTP_CACHE_VARY_LEN
-            || (ngx_memcmp(c->main, c->key, NGX_HTTP_CACHE_KEY_LEN) != 0
-                && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated,
-                                                  c->main) == NGX_ERROR)
+        (void) ngx_http_cache_purge_index_add(ix, sh, key, len, truncated,
+                                              c->main, log);
 #endif
-           )
-        {
-            ngx_http_cache_purge_index_full(ix, sh, log);
-        }
     }
 
     ngx_http_cache_purge_index_unlock(ix);
@@ -524,14 +508,14 @@ ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_t *ix,
 
 
 ngx_int_t
-ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx)
+ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_http_cache_purge_walk_ctx_t *ctx)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t     *ix;
     ngx_int_t                         rc;
 
-    ix = ngx_http_cache_purge_index_of_root(
-             ngx_http_cache_purge_index_conf_of_cycle(), &ctx->cache_root);
+    ix = ngx_http_cache_purge_index_of_root(cmcf, &ctx->cache_root);
     if (ix == NULL) {
         return NGX_DECLINED;
     }
@@ -612,15 +596,37 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
 
 /* -- configuration ------------------------------------------------------- */
 
+static ngx_http_cache_purge_index_share_t *
+ngx_http_cache_purge_index_share(ngx_array_t *shares, ngx_str_t *zone)
+{
+    ngx_http_cache_purge_index_share_t  *share;
+    ngx_uint_t                           i;
+
+    share = shares->elts;
+
+    for (i = 0; i < shares->nelts; i++) {
+        if (share[i].zone.len == zone->len
+            && ngx_strncmp(share[i].zone.data, zone->data, zone->len) == 0)
+        {
+            return &share[i];
+        }
+    }
+
+    return NULL;
+}
+
+
 char *
 ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf)
 {
-    ngx_http_cache_purge_main_conf_t  *cmcf = conf;
-    ngx_str_t                         *value, size;
-    ngx_keyval_t                      *kv;
-    ngx_uint_t                         i, j;
-    u_char                            *eq;
+    ngx_http_cache_purge_main_conf_t    *cmcf = conf;
+    ngx_http_cache_purge_index_share_t  *share;
+    ngx_str_t                           *value, zone, size;
+    ngx_uint_t                           i;
+    size_t                               rest;
+    ssize_t                              n;
+    u_char                              *eq;
 
     if (cmcf->index_size != NGX_CONF_UNSET_SIZE) {
         return "is duplicate";
@@ -635,24 +641,27 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
         return NGX_CONF_ERROR;
     }
 
-    if (ngx_array_init(&cmcf->index_sizes, cf->pool, cf->args->nelts,
-                       sizeof(ngx_keyval_t)) != NGX_OK)
+    if (ngx_array_init(&cmcf->index_shares, cf->pool, cf->args->nelts,
+                       sizeof(ngx_http_cache_purge_index_share_t)) != NGX_OK)
     {
         return NGX_CONF_ERROR;
     }
 
+    rest = cmcf->index_size;
+
     for (i = 2; i < cf->args->nelts; i++) {
         eq = ngx_strlchr(value[i].data, value[i].data + value[i].len, '=');
-        size.len = 0;
+        n = NGX_ERROR;
 
-        if (eq != NULL) {
+        if (eq != NULL && eq != value[i].data) {
+            zone.data = value[i].data;
+            zone.len = eq - value[i].data;
             size.data = eq + 1;
             size.len = value[i].data + value[i].len - size.data;
+            n = ngx_parse_size(&size);
         }
 
-        if (eq == NULL || eq == value[i].data
-            || ngx_parse_size(&size) == NGX_ERROR)
-        {
+        if (n == NGX_ERROR) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "ngx_cache_purge: invalid \"%V\" parameter "
                                "\"%V\", expected <zone>=<size>",
@@ -660,27 +669,32 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
             return NGX_CONF_ERROR;
         }
 
-        kv = cmcf->index_sizes.elts;
-        for (j = 0; j < cmcf->index_sizes.nelts; j++) {
-            if (kv[j].key.len == (size_t) (eq - value[i].data)
-                && ngx_strncmp(kv[j].key.data, value[i].data, kv[j].key.len)
-                   == 0)
-            {
-                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                                   "ngx_cache_purge: duplicate \"%V\" "
-                                   "parameter \"%V\"", &cmd->name, &value[i]);
-                return NGX_CONF_ERROR;
-            }
-        }
-
-        kv = ngx_array_push(&cmcf->index_sizes);
-        if (kv == NULL) {
+        if (ngx_http_cache_purge_index_share(&cmcf->index_shares, &zone)
+            != NULL)
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ngx_cache_purge: duplicate \"%V\" "
+                               "parameter \"%V\"", &cmd->name, &value[i]);
             return NGX_CONF_ERROR;
         }
 
-        kv->key.data = value[i].data;
-        kv->key.len = eq - value[i].data;
-        kv->value = size;
+        if ((size_t) n > rest) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ngx_cache_purge: \"%V\" share exceeds the "
+                               "total for \"%V\"", &cmd->name, &zone);
+            return NGX_CONF_ERROR;
+        }
+
+        rest -= n;
+
+        share = ngx_array_push(&cmcf->index_shares);
+        if (share == NULL) {
+            return NGX_CONF_ERROR;
+        }
+
+        share->zone = zone;
+        share->size = n;
+        share->found = 0;
     }
 
     return NGX_CONF_OK;
@@ -689,32 +703,23 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 
 /* Runs in the master before it starts the new workers. */
 static ngx_int_t
-ngx_http_cache_purge_index_writers(ngx_shm_zone_t *zone,
-    ngx_slab_pool_t *shpool, ngx_http_cache_purge_index_sh_t *sh)
+ngx_http_cache_purge_index_writers(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh)
 {
-    ngx_http_cache_purge_index_t  *ix = zone->data;
-    ngx_pid_t                      pid, upgrade;
-    ngx_int_t                      i;
-    ngx_uint_t                     n;
+    ngx_slab_pool_t  *shpool;
+    ngx_pid_t         pid;
+    ngx_int_t         i;
 
-    upgrade = ngx_http_cache_purge_upgrade_master();
-    n = upgrade != 0;
-
-    for (i = 0; i < ngx_last_process; i++) {
-        n += ngx_http_cache_purge_process_pid(&ngx_processes[i]) != 0;
-    }
-
-    if (n == 0) {
-        return NGX_OK;
-    }
-
-    sh->writers = ngx_slab_alloc(shpool, n * sizeof(ngx_pid_t));
+    shpool = ngx_http_cache_purge_index_pool(ix);
+    sh->writers = ngx_slab_alloc(shpool,
+                                 (ngx_last_process + 1) * sizeof(ngx_pid_t));
     if (sh->writers == NULL) {
         return NGX_ERROR;
     }
 
-    if (upgrade != 0) {
-        sh->writers[sh->nwriters++] = upgrade;
+    pid = ngx_http_cache_purge_upgrade_master();
+    if (pid != 0) {
+        sh->writers[sh->nwriters++] = pid;
     }
 
     for (i = 0; i < ngx_last_process; i++) {
@@ -724,7 +729,13 @@ ngx_http_cache_purge_index_writers(ngx_shm_zone_t *zone,
         }
     }
 
-    ngx_log_error(NGX_LOG_NOTICE, zone->shm.log, 0,
+    if (sh->nwriters == 0) {
+        ngx_slab_free(shpool, sh->writers);
+        sh->writers = NULL;
+        return NGX_OK;
+    }
+
+    ngx_log_error(NGX_LOG_NOTICE, ix->zone->shm.log, 0,
                   "ngx_cache_purge: key index of cache \"%V\" is built "
                   "once the %ui processes started before it have exited",
                   &ix->cache->shm_zone->shm.name, sh->nwriters);
@@ -737,6 +748,7 @@ static ngx_int_t
 ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
 {
     ngx_http_cache_purge_index_t     *old = data;
+    ngx_http_cache_purge_index_t     *ix = zone->data;
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_slab_pool_t                  *shpool;
 
@@ -744,7 +756,7 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
         return NGX_OK;
     }
 
-    shpool = (ngx_slab_pool_t *) zone->shm.addr;
+    shpool = ngx_http_cache_purge_index_pool(ix);
     sh = ngx_slab_calloc(shpool, sizeof(ngx_http_cache_purge_index_sh_t));
     if (sh == NULL) {
         return NGX_ERROR;
@@ -755,7 +767,7 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     shpool->log_nomem = 0;
     shpool->data = sh;
 
-    return ngx_http_cache_purge_index_writers(zone, shpool, sh);
+    return ngx_http_cache_purge_index_writers(ix, sh);
 }
 
 
@@ -767,82 +779,51 @@ ngx_http_cache_purge_index_cache(ngx_path_t *path)
 }
 
 
-static ngx_int_t
-ngx_http_cache_purge_index_share(ngx_http_cache_purge_main_conf_t *cmcf,
-    ngx_http_file_cache_t *cache, size_t *size)
-{
-    ngx_keyval_t  *kv;
-    ngx_str_t     *name;
-    ngx_uint_t     i;
-
-    name = &cache->shm_zone->shm.name;
-    kv = cmcf->index_sizes.elts;
-
-    for (i = 0; i < cmcf->index_sizes.nelts; i++) {
-        if (kv[i].key.len == name->len
-            && ngx_strncmp(kv[i].key.data, name->data, name->len) == 0)
-        {
-            *size = ngx_parse_size(&kv[i].value);
-            return NGX_OK;
-        }
-    }
-
-    return NGX_DECLINED;
-}
-
-
 ngx_int_t
 ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     ngx_http_cache_purge_main_conf_t *cmcf)
 {
-    ngx_http_cache_purge_loc_conf_t   *cplcf;
-    ngx_http_cache_purge_index_t     **slot, *ix;
-    ngx_http_file_cache_t             *cache;
-    ngx_path_t                       **paths;
-    ngx_keyval_t                      *kv;
-    ngx_uint_t                         i, j, found;
-    ngx_str_t                          name;
-    size_t                             size, rest, weight, minimum;
+    ngx_http_cache_purge_loc_conf_t     *cplcf;
+    ngx_http_cache_purge_index_share_t  *share;
+    ngx_http_cache_purge_index_t       **slot, *ix;
+    ngx_http_file_cache_t               *cache;
+    ngx_path_t                         **paths;
+    ngx_uint_t                           i, j;
+    ngx_str_t                            name;
+    size_t                               size, rest, weight, minimum;
 
     if (cmcf->index_size == NGX_CONF_UNSET_SIZE) {
         return NGX_OK;
     }
 
     paths = cf->cycle->paths.elts;
-    kv = cmcf->index_sizes.elts;
     rest = cmcf->index_size;
-
-    for (i = 0; i < cmcf->index_sizes.nelts; i++) {
-        found = 0;
-        for (j = 0; j < cf->cycle->paths.nelts && !found; j++) {
-            cache = ngx_http_cache_purge_index_cache(paths[j]);
-            found = cache != NULL
-                    && cache->shm_zone->shm.name.len == kv[i].key.len
-                    && ngx_strncmp(cache->shm_zone->shm.name.data,
-                                   kv[i].key.data, kv[i].key.len) == 0;
-        }
-
-        size = ngx_parse_size(&kv[i].value);
-        if (!found || size > rest) {
-            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                               "ngx_cache_purge: \"cache_purge_index\" %s "
-                               "\"%V\"",
-                               found ? "share exceeds the total for"
-                                     : "names no cache zone",
-                               &kv[i].key);
-            return NGX_ERROR;
-        }
-        rest -= size;
-    }
-
     weight = 0;
+
     for (j = 0; j < cf->cycle->paths.nelts; j++) {
         cache = ngx_http_cache_purge_index_cache(paths[j]);
-        if (cache != NULL
-            && ngx_http_cache_purge_index_share(cmcf, cache, &size)
-               != NGX_OK)
-        {
+        if (cache == NULL) {
+            continue;
+        }
+
+        share = ngx_http_cache_purge_index_share(&cmcf->index_shares,
+                                                 &cache->shm_zone->shm.name);
+        if (share != NULL) {
+            share->found = 1;
+            rest -= share->size;
+
+        } else {
             weight += cache->shm_zone->shm.size / ngx_pagesize;
+        }
+    }
+
+    share = cmcf->index_shares.elts;
+    for (i = 0; i < cmcf->index_shares.nelts; i++) {
+        if (!share[i].found) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "ngx_cache_purge: \"cache_purge_index\" names "
+                               "no cache zone \"%V\"", &share[i].zone);
+            return NGX_ERROR;
         }
     }
 
@@ -854,14 +835,12 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
             continue;
         }
 
-        if (ngx_http_cache_purge_index_share(cmcf, cache, &size)
-            != NGX_OK)
-        {
-            size = weight == 0 ? 0
-                   : (size_t) ((uint64_t) (rest / ngx_pagesize)
-                               * (cache->shm_zone->shm.size / ngx_pagesize)
-                               / weight) * ngx_pagesize;
-        }
+        share = ngx_http_cache_purge_index_share(&cmcf->index_shares,
+                                                 &cache->shm_zone->shm.name);
+        size = share != NULL ? share->size
+               : (size_t) ((uint64_t) (rest / ngx_pagesize)
+                           * (cache->shm_zone->shm.size / ngx_pagesize)
+                           / weight) * ngx_pagesize;
 
         if (size < minimum) {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
@@ -910,7 +889,7 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     if (cplcf->thread_pool_name.data != NULL) {
         cmcf->index_pool = cplcf->thread_pool_name;
     } else {
-        ngx_str_set(&cmcf->index_pool, "default");
+        ngx_str_set(&cmcf->index_pool, NGX_CACHE_PURGE_THREAD_POOL);
     }
 #if (NGX_THREADS && !NGX_WIN32)
     if (ngx_thread_pool_add(cf, &cmcf->index_pool) == NULL) {

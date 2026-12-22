@@ -85,8 +85,8 @@ ngx_int_t ngx_http_cache_purge_generation_invalidate(
 }
 
 static ngx_int_t ngx_http_cache_purge_index_build_begin(
-    ngx_http_cache_purge_walk_ctx_t *ctx)
-{ (void) ctx; assert(!locked); return NGX_DECLINED; }
+    ngx_http_cache_purge_main_conf_t *cmcf, ngx_http_cache_purge_walk_ctx_t *ctx)
+{ (void) cmcf; (void) ctx; assert(!locked); return NGX_DECLINED; }
 static void ngx_http_cache_purge_index_build_end(
     ngx_http_cache_purge_walk_ctx_t *ctx, ngx_flag_t complete)
 { (void) ctx; (void) complete; assert(!locked); }

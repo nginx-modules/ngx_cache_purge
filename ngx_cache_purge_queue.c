@@ -949,7 +949,8 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
                 work->cursor.started = work->cursor.complete = 1;
             }
         } else if (ngx_http_cache_purge_queue_item_build(item)
-                   && ngx_http_cache_purge_index_build_begin(&work->ctx)
+                   && ngx_http_cache_purge_index_build_begin(work->conf,
+                                                             &work->ctx)
                       != NGX_OK)
         {
             work->cursor.started = work->cursor.complete = 1;

@@ -1907,7 +1907,8 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 # endif
 
     ngx_conf_merge_str_value(conf->thread_pool_name,
-                             prev->thread_pool_name, "default");
+                             prev->thread_pool_name,
+                             NGX_CACHE_PURGE_THREAD_POOL);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
 
 # if (NGX_HTTP_FASTCGI)

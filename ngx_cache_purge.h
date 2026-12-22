@@ -35,6 +35,7 @@
 #define NGX_CACHE_PURGE_STATUS_NS_TAIL       48
 #define NGX_CACHE_PURGE_SHM_VERSION          9
 #define NGX_CACHE_PURGE_TASK_BUILD           'I'
+#define NGX_CACHE_PURGE_THREAD_POOL          "default"
 #define NGX_CACHE_PURGE_REFRESH_BATCH        32
 #define NGX_CACHE_PURGE_REFRESH_BATCH_MAX    256
 #define NGX_CACHE_PURGE_REFRESH_PROBES       16
@@ -249,7 +250,7 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                        *paths;
     ngx_http_cache_purge_protection_t  *protection;
     size_t                              index_size;
-    ngx_array_t                         index_sizes;
+    ngx_array_t                         index_shares;
     ngx_array_t                         indexes;
     ngx_str_t                           index_pool;
 };
@@ -477,7 +478,8 @@ void
 ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_flag_t complete);
 ngx_int_t
-ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx);
+ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_http_cache_purge_walk_ctx_t *ctx);
 char *
 ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
