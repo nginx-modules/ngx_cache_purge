@@ -2326,6 +2326,12 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         $s = start_server($name, %server);
         is(index_built($s, 'a'), 1 + @targets + @kept + @odd,
            'the build indexes the files at their own paths');
+        my $index = status($s)->{cache}{index};
+        is_deeply([ @{$index}{qw(state entries builds resets dropped)} ],
+                  [ 'ready', 1 + @targets + @kept + @odd, 1, 0, 0 ],
+                  'status reports the built index');
+        ok($index->{size} > $index->{free} && $index->{free} > 0,
+           'status reports the index memory');
         write_file("$s->{root}/outside-leaf", 'kept');
         unlink $odd[0];
         symlink "$s->{root}/outside-leaf", $odd[0] or die $!;
@@ -2919,6 +2925,10 @@ subtest 'a full key index is emptied and rebuilt from the disk' => sub {
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink @fixtures;
     is(index_built($s, 'a'), 1, 'the rebuild indexes only the files left on disk');
+    my $index = status($s)->{cache}{index};
+    is($index->{state}, 'ready', 'status reports the rebuilt index');
+    cmp_ok($index->{resets}, '>=', 1, 'status counts the reset');
+    cmp_ok($index->{generation}, '>=', 1, 'the reset starts a new generation');
     write_file("$s->{root}/body-release", '');
     my $response = do { local $/; <$late> };
     close $late;
@@ -3358,6 +3368,9 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     $fail->('/cache/failed-later');
     sleep 2;
     is($dropped->(), 20, 'a later response whose body fails does not stay recorded');
+    my $index = status($s)->{cache}{index};
+    is_deeply([ @{$index}{qw(entries dropped)} ], [ 0, 20 ],
+              'status reports the dropped entries');
 
     # A worker paused across the reload runs one more tick before it handles the
     # quit signal. Once the interval has passed, that tick reconciles. The
@@ -3439,6 +3452,7 @@ subtest 'key index serves namespace generation sweeps' => sub {
 subtest 'path protection, concurrent walks and diagnostics' => sub {
     my $s = start_server('walks');
     is(status($s)->{cache}{pending}{total}, 0, 'empty initially');
+    ok(!exists status($s)->{cache}{index}, 'no index object without cache_purge_index');
     is(request($s, '/status-a', 'POST')->{status}, 405, 'method restriction');
     my $head = request($s, '/status-a', 'HEAD');
     ok($head->{status} == 200 && !$head->{content}
