@@ -284,7 +284,7 @@ Context: http
 
 When `on`, a successful exact-key purge walks the cache directory after deleting the primary file and removes any remaining files that carry the same `KEY:` string. This covers all `Vary` and `gzip_vary` variants of a cached response, which are stored at different filesystem paths but share one logical key. The byte immediately after the key string in each file is verified to be `\n`, preventing false matches against keys that share only a common prefix.
 
-Disabled by default because each exact purge adds a full directory walk. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
+Disabled by default because each exact purge adds a full directory walk, unless `cache_purge_index` serves it. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
 
 Generation invalidation covers every representation of the logical key without this option.
 
@@ -296,7 +296,7 @@ Default: -
 Context: http
 ```
 
-Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge looks up the matching keys and deletes those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
+Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge, the `Vary` walk of `cache_purge_vary_aware` and the cleanup after a `cache_purge_namespace` invalidation look up the matching keys and delete those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
 
 `<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 70 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
 

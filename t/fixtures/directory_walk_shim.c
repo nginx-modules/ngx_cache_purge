@@ -12,6 +12,7 @@
 typedef unsigned char u_char;
 typedef unsigned long ngx_uint_t;
 typedef long ngx_int_t;
+typedef long ngx_flag_t;
 typedef unsigned long ngx_msec_t;
 typedef long ngx_msec_int_t;
 typedef int ngx_err_t;

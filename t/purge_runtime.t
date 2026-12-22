@@ -3378,6 +3378,64 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     stop_server($s);
 };
 
+subtest 'key index serves Vary-aware exact purges' => sub {
+    my $s = start_server('index-vary', index => '1m');
+    my $prefix = warm($s);
+    stop_server($s);
+    my @distinct = map { fixture($s, $_, $prefix) } ('/cache/ITEM', '/cache/itemExtra');
+    my $stray = fixture($s, '/cache/item', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-vary', index => '1m');
+    index_built($s, 'a');
+    for my $encoding (qw(identity gzip)) {
+        await(sub {
+            (request($s, '/cache/item', 'GET', { 'Accept-Encoding' => $encoding })
+             ->{headers}{'x-cache'} || '') eq 'HIT';
+        }, "Vary fixture did not warm: $encoding");
+    }
+    is(request($s, '/cache/item', 'PURGE')->{status}, 200, 'exact Vary purge');
+    is_deeply([ grep { $_ ne $stray } keyed_files($s, '/cache/item') ], [],
+              'every representation is deleted');
+    ok(-e $stray, 'the representations are found through the index');
+    ok(!grep({ !-e $_ } @distinct), 'case and key boundaries are preserved');
+    for my $encoding (qw(identity gzip)) {
+        is(request($s, '/cache/item', 'GET', { 'Accept-Encoding' => $encoding })
+           ->{headers}{'x-cache'}, 'MISS', "Vary entry invalidated: $encoding");
+    }
+    stop_server($s);
+};
+
+subtest 'key index serves namespace generation sweeps' => sub {
+    my $s = start_server('index-namespace', strict => 1, index => '1m',
+                         logical_key => '$uri$is_args$args');
+    is(index_built($s, 'a'), 0, 'the index starts empty');
+    write_file("$s->{root}/origin/n$_", "n$_") for 1 .. 4;
+    my @keys = ((map { "/cache/n$_" } 1 .. 4), '/cache/item?' . ('x' x 600));
+    for my $uri (@keys) {
+        await(sub { (request($s, $uri)->{headers}{'x-cache'} || '') eq 'HIT' },
+              "$uri did not warm");
+    }
+    my %old = map {
+        ($_->[1] =~ /^p4:objects:\d{10}:[0-9a-f]{16}:(.*)\z/s)[0] => $_->[0]
+    } cached_entries($s);
+    is_deeply([ sort keys %old ], [ sort @keys ], 'one file per logical key');
+    my ($name) = $old{'/cache/n2'} =~ m{([0-9a-f]{32})\z};
+    make_path("$s->{cache}/stray");
+    my $stray = "$s->{cache}/stray/$name";
+    write_file($stray, read_file($old{'/cache/n2'}));
+    is(request($s, '/cache/n1', 'PURGE')->{status}, 200, 'exact invalidation');
+    drain($s);
+    ok(!-e $old{'/cache/n1'}, 'the sweep deletes the invalidated generation');
+    ok(!grep({ !-e $old{$_} } grep { $_ ne '/cache/n1' } @keys),
+       'the sweep keeps live generations');
+    is(request($s, '/all', 'PURGE')->{status}, 200, 'namespace invalidation');
+    drain($s);
+    ok(!grep({ -e $old{$_} } @keys), 'the sweep deletes every earlier generation, '
+       . 'including a key longer than the index stores');
+    ok(-e $stray, 'the sweeps are served from the index');
+    stop_server($s);
+};
+
 subtest 'path protection, concurrent walks and diagnostics' => sub {
     my $s = start_server('walks');
     is(status($s)->{cache}{pending}{total}, 0, 'empty initially');
