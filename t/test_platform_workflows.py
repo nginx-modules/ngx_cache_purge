@@ -65,6 +65,26 @@ class PlatformWorkflowTest(unittest.TestCase):
                 for method in re.findall(r'\bsync: *([^\s$},]+)', job):
                     self.assertIn(method, ('rsync', 'scp'))
 
+    def test_labeler_uses_allowed_event_and_skips_fork_writes(self):
+        workflow = code(WORKFLOWS / 'labeler.yml')
+        self.assertIn(
+            "\n  pull_request:\n    types: [opened, reopened, synchronize]\n",
+            workflow,
+        )
+        self.assertNotIn('pull_request_target', workflow)
+        self.assertIn(
+            "\n    if: github.event.pull_request.head.repo.full_name == github.repository\n",
+            workflow,
+        )
+        self.assertIn("\n  contents: read\n  issues: write\n  pull-requests: write\n",
+                      workflow)
+        self.assertRegex(
+            workflow,
+            r'(?m)^        uses: srvaroa/labeler@[0-9a-f]{40}(?:\s+#.*)?$',
+        )
+        self.assertIn('use_local_config: false', workflow)
+        self.assertNotIn('actions/checkout', workflow)
+
     def test_pvs_studio_runs_only_where_its_environment_deploys(self):
         workflow = code(WORKFLOWS / 'pvs-studio.yml')
         push = re.search(r'(?m)^  push:\n    branches: \[(.*)\]$', workflow)
