@@ -17,6 +17,11 @@ fail() {
     exit 1
 }
 
+case ${TEST_NGINX_TRAVERSALS:-both} in
+both|incremental|pooled) modes=${TEST_NGINX_TRAVERSALS:-both} ;;
+*) fail 'TEST_NGINX_TRAVERSALS must be both, incremental, or pooled' ;;
+esac
+
 # Repeat the failure lines and the end of a log as a GitHub error annotation,
 # which can be read without opening the job log.
 annotate() {
@@ -41,6 +46,7 @@ if [ "${1:-}" = --build ]; then
     "$cc" --version || fail "compiler not usable: $cc"
     result=0
     for mode in incremental pooled; do
+        [ "$modes" = both ] || [ "$modes" = "$mode" ] || continue
         echo "=== nginx $version, $mode traversal ==="
         mkdir "$base/$mode"
         gzip -dc "nginx-$version.tar.gz" | (cd "$base/$mode" && tar -xf -)
@@ -118,5 +124,5 @@ case ${TEST_NGINX_TIME_SCALE:-1} in
 esac
 
 su "$user" -c "env PATH='$path' HOME='$base/home' TMPDIR=/tmp \
-    TEST_NGINX_TIME_SCALE='$scale' \
+    TEST_NGINX_TIME_SCALE='$scale' TEST_NGINX_TRAVERSALS='$modes' \
     sh '$base/module/t/portable_test.sh' --build '$base' '$version' '$cc'"

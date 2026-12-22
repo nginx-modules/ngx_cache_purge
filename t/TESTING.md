@@ -116,9 +116,14 @@ deletion; sanitizer and Valgrind results apply to the paths exercised.
 ## Report-only platform coverage
 
 Two weekly workflows, also startable by hand, run the strict module builds and
-`native_helpers.t` and `purge_runtime.t` in incremental and thread-pool modes
-through `t/portable_test.sh`. Neither is part of the `CI` check or gates a
-release.
+`native_helpers.t` and `purge_runtime.t` through `t/portable_test.sh`.
+Incremental and thread-pool traversal are exercised where the event backend
+supports NGINX thread-pool notifications. OmniOS runs incremental traversal
+only: NGINX core's `/dev/poll` backend cannot notify thread-pool completions.
+FreeBSD 15.1 `powerpc64` is temporarily omitted because the VM image's package
+bootstrap repository returns 404; this is an image/bootstrap limitation, not
+a change to the module's architecture support contract. Neither workflow is
+part of the `CI` check or gates a release.
 
 | Workflow | Targets | Trust |
 |---|---|---|

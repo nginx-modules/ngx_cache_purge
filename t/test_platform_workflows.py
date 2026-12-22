@@ -41,6 +41,18 @@ class PlatformWorkflowTest(unittest.TestCase):
             '*vm_runner',
         })
         self.assertEqual(workflow.count('runs-on: *vm_runner'), 2)
+        self.assertRegex(
+            workflow,
+            r'(?ms)^      arm64_host:\n.*?^        default: false$',
+        )
+        self.assertIn(
+            'group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arm64_host || false }}',
+            workflow,
+        )
+        self.assertNotRegex(
+            workflow,
+            r'(?m)^[ \t]*- \{release: .*arch: powerpc64',
+        )
 
     def test_vm_step_is_pinned_restricted_and_last(self):
         jobs = re.split(r'(?m)^  (?=[\w-]+:$)',
@@ -116,6 +128,15 @@ class PlatformWorkflowTest(unittest.TestCase):
                 if name != 'freebsd':
                     self.assertIn('TEST_NGINX_TIME_SCALE: *vm_time_scale', job)
                 self.assertIn('\n          envs: TEST_NGINX_TIME_SCALE\n', job)
+
+    def test_omnios_uses_incremental_traversal_only(self):
+        workflow = code(WORKFLOWS / 'vm.yml')
+        job = workflow.split('\n  omnios:\n', 1)[1]
+        self.assertIn('\n      TEST_NGINX_TRAVERSALS: incremental\n', job)
+        self.assertIn('\n          envs: TEST_NGINX_TRAVERSALS\n', job)
+
+        runner = (ROOT / 't/portable_test.sh').read_text()
+        self.assertIn('both|incremental|pooled', runner)
 
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()

@@ -51,6 +51,17 @@ sub read_file {
     return <$fh>;
 }
 
+sub read_tail {
+    my ($path, $limit) = @_;
+    open my $fh, '<', $path or die "$path: $!";
+    binmode $fh;
+    my $size = -s $fh;
+    my $offset = $size > $limit ? $size - $limit : 0;
+    seek($fh, $offset, 0) or die "$path: $!";
+    local $/;
+    return <$fh> // '';
+}
+
 sub write_file {
     my ($path, $data) = @_;
     open my $fh, '>', $path or die "$path: $!";
@@ -82,8 +93,8 @@ sub dump_state {
     return sub {
         my $v = eval { status($s) };
         my $status_error = $@;
-        my $log = eval { read_file("$s->{root}/error.log") };
-        my $process = eval { read_file("$s->{root}/process.log") };
+        my $log = eval { read_tail("$s->{root}/error.log", 64 * 1024) };
+        my $process = eval { read_tail("$s->{root}/process.log", 64 * 1024) };
         diag('status: ' . (defined $v
                            ? JSON::PP::encode_json({
                                  queue => $v->{queue}, cache => $v->{cache} })
@@ -2720,10 +2731,12 @@ subtest 'capacity, duplicate tasks and reload ownership' => sub {
     ok(-e $normal && -e $protected, 'old generation did not finish the walk');
     kill 'CONT', @old;
     $s->{stopped} = [];
+    # The old generation retains the 60s queue throttle while draining.
+    # Allow one full interval plus a scheduling margin for graceful exit.
     await(sub {
         my $log = read_file("$s->{root}/error.log");
         !grep { $log !~ /worker process $_ exited with code 0/ } @old;
-    }, 'old workers did not exit', 30, dump_state($s));
+    }, 'old workers did not exit', 75, dump_state($s));
     $s->{throttle} = '10ms';
     reload_server($s);
     drain($s);

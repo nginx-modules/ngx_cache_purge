@@ -61,8 +61,8 @@ jobs:
           # Emulated without KVM, so slow.
           - {release: '15.1', arch: aarch64}
           - {release: '15.1', arch: riscv64}
-          # This image has no rsync sync.
-          - {release: '15.1', arch: powerpc64, sync: scp}
+          # The pkg bootstrap repository returns 404 for this image/arch.
+          # Temporarily omit it until the VM image's repository is repaired.
     steps:
       # Anonymous fetch: no step ever receives the job token. The download runs
       # before any third-party code does.
@@ -170,6 +170,9 @@ jobs:
     name: OmniOS ${{ matrix.release }} x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # /dev/poll cannot notify NGINX thread-pool completions.
+      TEST_NGINX_TRAVERSALS: incremental
     strategy:
       fail-fast: false
       matrix:
@@ -188,4 +191,5 @@ jobs:
           prepare: |
             pkg install developer/gcc14 developer/build/gnu-make developer/linker \
                 system/header runtime/perl || [ $? -eq 4 ]
+          envs: TEST_NGINX_TRAVERSALS
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' gcc
