@@ -381,8 +381,8 @@ sub classify_generation_file {
 }
 
 sub drain {
-    my ($s) = @_;
-    await(sub { my $v = status($s); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
+    my ($s, $uri) = @_;
+    await(sub { my $v = status($s, $uri); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
           'pending work did not drain', 30);
 }
 
@@ -616,11 +616,13 @@ sub stop_server {
         } @severe;
     }
     if ($s->{index_full}) {
-        @severe = grep { !/\[crit\].*ngx_cache_purge: key index of cache "a" is full/ } @severe;
+        my $full = index_full_log();
+        @severe = grep { !/\[crit\].*ngx_cache_purge: $full/ } @severe;
     }
     if ($s->{cache_b_file}) {
+        my $failure = cache_b_failure_log($s);
         @severe = grep {
-            !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/
+            !/\[crit\].*ngx_cache_purge: .* $failure/
             && !/\[crit\].*ngx_cache_purge: key index of cache "b" is not built/
         } @severe;
     }
@@ -2138,14 +2140,47 @@ sub index_built {
     return $entries;
 }
 
-sub keyed_files {
-    my ($s, $key) = @_;
-    my @found;
-    find(sub {
-        return unless -f $_ && /^[0-9a-f]{32}$/;
-        push @found, $File::Find::name if index(read_file($_), "\nKEY: $key\n") >= 0;
-    }, $s->{cache});
-    return @found;
+sub index_full_log { qr/key index of cache "a" is full/ }
+
+sub index_full {
+    my ($s) = @_;
+    return read_file("$s->{root}/error.log") =~ index_full_log();
+}
+
+sub cache_b_failure_log {
+    my ($s) = @_;
+    return qr/"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/;
+}
+
+sub cache_b_failures {
+    my ($s) = @_;
+    my $failure = cache_b_failure_log($s);
+    return scalar(() = read_file("$s->{root}/error.log") =~ /$failure/g);
+}
+
+sub build_b_queued {
+    my ($s) = @_;
+    return status($s, '/status-b')->{cache}{pending}{total} == 1;
+}
+
+# Holds a response in a worker so that it outlives a reload.
+sub hold_old_worker {
+    my ($s) = @_;
+    my %workers = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $socket = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    return { socket => $socket, workers => \%workers };
+}
+
+sub release_old_worker {
+    my ($s, $held) = @_;
+    write_file("$s->{root}/body-release", '');
+    like(finish_request($held->{socket}), qr/^HTTP\/1\.1 200 /,
+         'the old worker completes the response');
+    await(sub { !grep { $held->{workers}{$_} } live_workers($s) },
+          'the old workers did not exit', 20);
 }
 
 subtest 'the key index is built from the cache directory' => sub {
@@ -2171,8 +2206,7 @@ subtest 'a full key index stops its build' => sub {
     fixture($s, "/cache/full/$_", $prefix) for 1 .. $full_files;
     unlink "$s->{root}/error.log";
     $s = start_server('index-full', index => $small_index, index_full => 1);
-    await(sub { read_file("$s->{root}/error.log")
-                =~ /key index of cache "a" is full/ }, 'the index did not run full', 20);
+    await(sub { index_full($s) }, 'the index did not run full', 20);
     unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
            'a full index is not reported as built');
     stop_server($s);
@@ -2191,12 +2225,11 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
                              cache_settings => $settings, %options);
         is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
         make_path("$s->{root}/origin/$files/$pad");
-        my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
-        for (my $i = 0; $i < $long_entries && !$full->(); $i++) {
+        for (my $i = 0; $i < $long_entries && !index_full($s); $i++) {
             write_file("$s->{root}/origin/$files/$pad/$i", "object $i\n");
             $get->($s, "/cache/$path/$pad/$i");
         }
-        my $filled = $full->() ? 1 : 0;
+        my $filled = index_full($s) ? 1 : 0;
         stop_server($s);
         return $filled;
     };
@@ -2234,10 +2267,9 @@ sub await_build_retry {
     my ($s) = @_;
     my ($failures, $since) = (0, time);
     await(sub {
-        my $n = () = read_file("$s->{root}/error.log")
-                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g;
+        my $n = cache_b_failures($s);
         ($failures, $since) = ($n, time) if $n != $failures;
-        $failures && time - $since >= 3 && status($s, '/status-b')->{cache}{pending}{total} == 1
+        $failures && time - $since >= 3 && build_b_queued($s)
     }, 'the build of cache b did not reach its 10 second retry', 20);
 }
 
@@ -2247,26 +2279,20 @@ subtest 'a key index build takes no queue capacity from PURGE or REFRESH' => sub
     warm($s);
     write_file("$s->{root}/origin/warm", 'changed origin with a distinct entity length');
     await_build_retry($s);
-    my $build_queued = sub { status($s, '/status-b')->{cache}{pending}{total} == 1 };
     is(refresh($s, '/cache/warm')->{results}[0]{result}, 'invalidated',
        'REFRESH publishes its invalidation');
-    ok($build_queued->(), 'REFRESH is admitted while the build is queued');
-    await(sub { my $v = status($s)->{cache}; $v->{pending}{total} == 0 && $v->{active} == 0 },
-          'the namespace sweep did not finish');
+    ok(build_b_queued($s), 'REFRESH is admitted while the build is queued');
+    drain($s);
     is(request($s, '/all', 'PURGE')->{status}, 200, 'namespace PURGE succeeds');
     my $view = namespace_view($s, 'objects');
     is($view->{baseline}, $view->{serial}, 'the namespace PURGE publishes its generation');
-    ok($build_queued->(), 'PURGE is admitted while the build is queued');
+    ok(build_b_queued($s), 'PURGE is admitted while the build is queued');
     stop_server($s);
 };
 
 subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
     my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
-    my %old = map { $_ => 1 } live_workers($s);
-    write_file("$s->{root}/body-block", '');
-    my $late = pending_request($s, '/cache/late', 'GET');
-    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
-    unlink "$s->{root}/body-block" or die $!;
+    my $held = hold_old_worker($s);
     $s->{index} = '1m';
     reload_server($s);
     like(read_file("$s->{root}/error.log"),
@@ -2275,11 +2301,7 @@ subtest 'a reload that adds the key index builds it after the old workers exit' 
     sleep 2;
     unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
            'the index is not built while an old worker still writes');
-    write_file("$s->{root}/body-release", '');
-    my $response = do { local $/; <$late> };
-    close $late;
-    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
-    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    release_old_worker($s, $held);
     is(index_built($s, 'a'), 1, 'the build indexes the file the old worker stored');
     stop_server($s);
 };
@@ -2287,42 +2309,30 @@ subtest 'a reload that adds the key index builds it after the old workers exit' 
 subtest 'a build queued before a reload waits for the old workers too' => sub {
     my $s = start_server('index-reload-queued', index => '1m', cache_b_file => 1,
                          controlled_origin => 1, body_hold => 120);
-    my %old = map { $_ => 1 } live_workers($s);
-    write_file("$s->{root}/body-block", '');
-    my $late = pending_request($s, '/cache/late', 'GET');
-    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
-    unlink "$s->{root}/body-block" or die $!;
+    my $held = hold_old_worker($s);
     await_build_retry($s);
     unlink $s->{cache_b} or die $!;
     make_path($s->{cache_b});
     $s->{index} = '2m';
     reload_server($s);
-    is(status($s, '/status-b')->{cache}{pending}{total}, 1, 'the retry is still queued');
-    await(sub { my $v = status($s, '/status-b')->{cache};
-                $v->{pending}{total} == 0 && $v->{active} == 0 },
-          'the queued retry was not processed', 20);
+    ok(build_b_queued($s), 'the retry is still queued');
+    drain($s, '/status-b');
     unlike(read_file("$s->{root}/error.log"), qr/key index of cache "b" built/,
            'the queued build does not run while an old worker still writes');
-    write_file("$s->{root}/body-release", '');
-    my $response = do { local $/; <$late> };
-    close $late;
-    like($response, qr/^HTTP\/1\.1 200 /, 'the old worker completes the response');
-    await(sub { !grep { $old{$_} } live_workers($s) }, 'the old workers did not exit', 20);
+    release_old_worker($s, $held);
     is(index_built($s, 'b'), 0, 'the index of cache b is built afterwards');
     stop_server($s);
 };
 
 subtest 'an unreadable cache directory fails the index build once' => sub {
     my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
-    my $failures = sub { scalar(() = read_file("$s->{root}/error.log")
-                                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g) };
     await(sub { read_file("$s->{root}/error.log")
                 =~ /key index of cache "b" is not built, \d+ files or directories could not be read/ },
           'the failed build was not reported', 30);
-    my $walks = $failures->();
+    my $walks = cache_b_failures($s);
     cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
     sleep 3;
-    is($failures->(), $walks, 'the failed build is not retried');
+    is(cache_b_failures($s), $walks, 'the failed build is not retried');
     my $cleanup = status($s, '/status-b')->{cache}{cleanup};
     is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
               'the failed build is not counted as failed cleanup');
