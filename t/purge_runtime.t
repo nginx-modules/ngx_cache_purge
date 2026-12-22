@@ -2237,10 +2237,10 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     my $pad = join '/', ('k' x 240) x 2;
     my $long_entries = 2 * $small_index / 1024;
     my $expect = sub {
-        my ($want, $prefix) = @_;
+        my ($want, $via) = @_;
         return sub {
             my ($s, $uri) = @_;
-            $uri =~ s{^/cache/}{$prefix} if defined $prefix;
+            $uri = "$via$uri" if defined $via;
             my $status = request($s, $uri)->{status};
             die "GET $uri returned $status" if $status != $want;
         };
@@ -2286,18 +2286,23 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
        0, 'responses with X-Accel-Buffering: no are not recorded');
     my $refused = sub {
         my ($valid) = @_;
-        return 'location ~ ^/refused(/.*)$ { proxy_pass http://127.0.0.1:1; '
-               . "proxy_cache a; proxy_cache_key /cache\$1; proxy_cache_valid 502 $valid; }";
+        return 'location /refused { proxy_pass http://127.0.0.1:1; '
+               . "proxy_cache a; proxy_cache_key \$arg_key; proxy_cache_valid 502 $valid; }";
     };
-    is($fills->('index-upstream-error', '', 'stored', get => $expect->(502, '/refused/'),
+    is($fills->('index-upstream-error', '', 'stored', get => $expect->(502, '/refused?key='),
                 extra_locations => $refused->('1h')),
        0, 'cached upstream errors without a file are not recorded');
     is($fills->('index-upstream-error-renewed', '', 'stored',
-                first => $expect->(502, '/refused/'), extra_locations => $refused->('1s')),
+                first => $expect->(502, '/refused?key='), extra_locations => $refused->('1s')),
        1, 'responses stored once a cached upstream error expires are recorded');
-    is($fills->('index-upstream-502', '', 'bad', files => 'bad', get => $expect->(502),
-                cache_valid => 'proxy_cache_valid 502 1h;',
-                extra_locations => 'location /origin/bad/ { return 502 "bad\n"; }'),
+    my $bad_gateway = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/get-status", '502');
+        $expect->(502)->($s, $uri);
+    };
+    is($fills->('index-upstream-502', 'proxy_ignore_headers Cache-Control;', 'stored',
+                controlled_origin => 1,
+                cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
        1, 'stored upstream 502 responses are recorded');
     my $upgrade = sub {
         my ($s, $uri) = @_;
