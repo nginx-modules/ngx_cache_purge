@@ -83,11 +83,19 @@ sub dump_state {
         my $v = eval { status($s) };
         my $status_error = $@;
         my $log = eval { read_file("$s->{root}/error.log") };
-        diag('status: ' . (defined $v ? JSON::PP::encode_json($v->{cache})
+        my $process = eval { read_file("$s->{root}/process.log") };
+        diag('status: ' . (defined $v
+                           ? JSON::PP::encode_json({
+                                 queue => $v->{queue}, cache => $v->{cache} })
                                       : "unavailable: $status_error"));
-        my @lines = split /^/, $log // '';
-        diag('error.log tail: ' . join('', @lines[($#lines > 29 ? $#lines - 29 : 0) .. $#lines]))
-            if @lines;
+        for my $entry (['error.log', $log], ['process.log', $process]) {
+            my ($name, $content) = @$entry;
+            next unless defined $content;
+            my @lines = split /^/, $content;
+            diag("$name tail: "
+                 . join('', @lines[($#lines > 29 ? $#lines - 29 : 0) .. $#lines]))
+                if @lines;
+        }
     };
 }
 
@@ -581,7 +589,7 @@ sub start_server {
         }
         my $ready = request($s, '/status-a');
         $ready->{status} == 200;
-    }, 'nginx did not start');
+    }, 'nginx did not start', 10, dump_state($s));
     return $s;
 }
 
@@ -734,9 +742,10 @@ sub reload_server {
     write_file("$s->{root}/nginx.conf", config($s));
     kill 'HUP', $s->{pid};
     await(sub { (request($s, '/status-a')->{headers}{'x-generation'} || '-1')
-                eq $s->{generation} }, 'new generation did not serve a response');
+                eq $s->{generation} }, 'new generation did not serve a response',
+          10, dump_state($s));
     await(sub { !grep { $old{$_} } live_workers($s) },
-          'the previous generation did not exit') if $settle;
+          'the previous generation did not exit', 10, dump_state($s)) if $settle;
 }
 
 sub nginx_has_rewrite {
@@ -1909,8 +1918,14 @@ subtest 'late core revalidation cannot refresh a replacement generation' => sub 
     write_file("$s->{root}/get-block", '');
     write_file("$s->{root}/get-block-version", '1');
     my $old = pending_request($s, $uri, 'GET');
-    await(sub { -f "$s->{root}/get-started" }, 'conditional GET did not start');
-    like(read_file("$s->{root}/get-started"), qr/If-None-Match: "v1"/i, 'core supplies cached validator');
+    my $recorded_request = '';
+    await(sub {
+        return 0 unless -f "$s->{root}/get-started";
+        $recorded_request = read_file("$s->{root}/get-started");
+        $recorded_request =~ /\r\n\r\n\z/;
+    }, 'conditional GET request was not fully recorded');
+    like($recorded_request, qr/If-None-Match: "v1"/i,
+         'core supplies cached validator');
     is(request($s, $uri, 'PURGE')->{status}, 200, 'invalidate during revalidation');
     write_file("$s->{root}/version", '2');
     like(request($s, $uri)->{content}, qr/object version 2\n/, 'replacement uses current origin');
@@ -2708,7 +2723,7 @@ subtest 'capacity, duplicate tasks and reload ownership' => sub {
     await(sub {
         my $log = read_file("$s->{root}/error.log");
         !grep { $log !~ /worker process $_ exited with code 0/ } @old;
-    }, 'old workers did not exit');
+    }, 'old workers did not exit', 30, dump_state($s));
     $s->{throttle} = '10ms';
     reload_server($s);
     drain($s);
