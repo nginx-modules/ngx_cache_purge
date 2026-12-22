@@ -711,8 +711,14 @@ ngx_http_cache_purge_index_writers(ngx_http_cache_purge_index_t *ix,
     ngx_int_t         i;
 
     shpool = ngx_http_cache_purge_index_pool(ix);
-    sh->writers = ngx_slab_alloc(shpool,
-                                 (ngx_last_process + 1) * sizeof(ngx_pid_t));
+
+    if (sh->writers != NULL) {
+        ngx_slab_free_locked(shpool, sh->writers);
+    }
+
+    sh->nwriters = 0;
+    sh->writers = ngx_slab_alloc_locked(shpool, (ngx_last_process + 1)
+                                                * sizeof(ngx_pid_t));
     if (sh->writers == NULL) {
         return NGX_ERROR;
     }
@@ -730,7 +736,7 @@ ngx_http_cache_purge_index_writers(ngx_http_cache_purge_index_t *ix,
     }
 
     if (sh->nwriters == 0) {
-        ngx_slab_free(shpool, sh->writers);
+        ngx_slab_free_locked(shpool, sh->writers);
         sh->writers = NULL;
         return NGX_OK;
     }
@@ -751,23 +757,40 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     ngx_http_cache_purge_index_t     *ix = zone->data;
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_slab_pool_t                  *shpool;
+    ngx_int_t                         rc;
 
-    if (old != NULL || zone->shm.exists) {
+    if (old != NULL) {
         return NGX_OK;
     }
 
     shpool = ngx_http_cache_purge_index_pool(ix);
-    sh = ngx_slab_calloc(shpool, sizeof(ngx_http_cache_purge_index_sh_t));
-    if (sh == NULL) {
-        return NGX_ERROR;
+
+    if (!zone->shm.exists) {
+        sh = ngx_slab_calloc(shpool, sizeof(ngx_http_cache_purge_index_sh_t));
+        if (sh == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
+                        ngx_http_cache_purge_index_insert_value);
+        shpool->log_nomem = 0;
+        shpool->data = sh;
+
+    } else if (ngx_process == NGX_PROCESS_WORKER) {
+        return NGX_OK;
     }
 
-    ngx_rbtree_init(&sh->rbtree, &sh->sentinel,
-                    ngx_http_cache_purge_index_insert_value);
-    shpool->log_nomem = 0;
-    shpool->data = sh;
+    /*
+     * On Windows a master reopens a named mapping that processes of an older
+     * configuration still hold. It lacks what processes without the index
+     * stored, so it is built again like a new one.
+     */
+    sh = ngx_http_cache_purge_index_lock(ix);
+    sh->state = NGX_CACHE_PURGE_INDEX_EMPTY;
+    rc = ngx_http_cache_purge_index_writers(ix, sh);
+    ngx_http_cache_purge_index_unlock(ix);
 
-    return ngx_http_cache_purge_index_writers(ix, sh);
+    return rc;
 }
 
 
@@ -853,15 +876,16 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
 
         name.len = sizeof("cache_purge_index:") - 1
                    + cache->shm_zone->shm.name.len + 1 + cache->path->name.len
-                   + 3 * (NGX_INT_T_LEN + 1);
+                   + 4 * (NGX_INT_T_LEN + 1);
         name.data = ngx_pnalloc(cf->pool, name.len);
         if (name.data == NULL) {
             return NGX_ERROR;
         }
-        name.len = ngx_sprintf(name.data, "cache_purge_index:%V:%V:%uz:%uz:%uz",
+        name.len = ngx_sprintf(name.data,
+                               "cache_purge_index:%V:%V:%uz:%uz:%uz:%uz",
                                &cache->shm_zone->shm.name, &cache->path->name,
                                cache->path->level[0], cache->path->level[1],
-                               cache->path->level[2])
+                               cache->path->level[2], size)
                    - name.data;
 
         ix = ngx_pcalloc(cf->pool, sizeof(ngx_http_cache_purge_index_t));
