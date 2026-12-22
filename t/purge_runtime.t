@@ -2179,16 +2179,22 @@ subtest 'a full key index stops its build' => sub {
 };
 
 subtest 'only responses that are stored are recorded in the key index' => sub {
+    # Keys of about 500 bytes take 1024-byte entries, so few requests fill the
+    # index. Each request opens two connections, and macOS has 16K ports.
+    my $pad = join '/', ('k' x 240) x 2;
+    my $long_entries = 2 * $small_index / 1024;
     my $fills = sub {
-        my ($name, $settings, $path) = @_;
+        my ($name, $settings, $path, %options) = @_;
+        my $get = delete $options{get} || \&request;
+        my $files = delete $options{files} || 'stored';
         my $s = start_server($name, index => $small_index, index_full => 1,
-                             cache_settings => $settings);
+                             cache_settings => $settings, %options);
         is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
-        make_path("$s->{root}/origin/stored");
+        make_path("$s->{root}/origin/$files/$pad");
         my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
-        for (my $i = 0; $i < $full_files && !$full->(); $i++) {
-            write_file("$s->{root}/origin/stored/$i", "object $i\n");
-            request($s, "/cache/$path/$i");
+        for (my $i = 0; $i < $long_entries && !$full->(); $i++) {
+            write_file("$s->{root}/origin/$files/$pad/$i", "object $i\n");
+            $get->($s, "/cache/$path/$pad/$i");
         }
         my $filled = $full->() ? 1 : 0;
         stop_server($s);
@@ -2203,6 +2209,23 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     is($fills->('index-no-cache-header',
                 'add_header X-No-Store 1; proxy_no_cache $sent_http_x_no_store;', 'stored'), 0,
        'proxy_no_cache sees the headers that later filters add');
+    is($fills->('index-unbuffered', 'proxy_buffering off;', 'stored'), 0,
+       'responses with proxy_buffering off are not recorded');
+    is($fills->('index-accel-unbuffered', '', 'accel', files => 'accel',
+                extra_locations => 'location /origin/accel/ { add_header X-Accel-Buffering no; }'),
+       0, 'responses with X-Accel-Buffering: no are not recorded');
+    my $upgrade = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/get-status", '101');
+        finish_request(pending_request($s, $uri, 'GET', undef,
+                                       { Upgrade => 'test', Connection => 'Upgrade' }));
+    };
+    is($fills->('index-upgrade',
+                'proxy_cache_valid any 1h; proxy_ignore_headers Cache-Control; '
+                . 'proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; '
+                . 'proxy_set_header Connection upgrade;', 'stored',
+                controlled_origin => 1, get => $upgrade), 0,
+       'upgraded responses are not recorded');
 };
 
 # Waits until the build of cache b, whose directory is a file, sits in its
