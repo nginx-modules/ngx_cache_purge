@@ -22,7 +22,7 @@ fail() {
 annotate() {
     printf '::error title=%s::' "$1"
     {
-        grep -E -e 'not ok|Assertion|Bail|[Ee]rror:|command failed|Failed test' \
+        grep -E -e 'not ok|Assertion|Bail|[Ee]rror:|command failed|Failed test|exited on signal|core dumped|SIGSEGV' \
             -e '^timed out:| at [^ ]+ line [0-9]+\.|Looks like|^ *# (status|response):' "$2" | head -n 20
         echo '--- last lines ---'
         tail -n 20 "$2"
