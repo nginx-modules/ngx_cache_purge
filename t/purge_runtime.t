@@ -79,6 +79,8 @@ sub config {
     my $static_location = $s->{static_location} || '';
     my $log_level = $s->{log_level} || 'notice';
     my $cache_settings = $s->{cache_settings} || '';
+    my $cache_valid = exists $s->{cache_valid} ? $s->{cache_valid}
+        : 'proxy_cache_valid 200 1h;';
     my $count = $s->{workers} || $workers;
     my $pool = $s->{threads} ? 'thread_pool cleanup threads=2 max_queue=1;' : '';
     my $selection = $s->{threads} ? 'cache_purge_thread_pool cleanup;' : '';
@@ -245,7 +247,7 @@ http {
             $class_pre_read
             proxy_cache a;
             proxy_cache_key $key;
-            proxy_cache_valid 200 1h;
+            $cache_valid
             $cache_settings
             add_header X-Cache \$upstream_cache_status always;
         }
@@ -2217,9 +2219,18 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     # index. Each request opens two connections, and macOS has 16K ports.
     my $pad = join '/', ('k' x 240) x 2;
     my $long_entries = 2 * $small_index / 1024;
+    my $expect = sub {
+        my ($want, $prefix) = @_;
+        return sub {
+            my ($s, $uri) = @_;
+            $uri =~ s{^/cache/}{$prefix} if defined $prefix;
+            my $status = request($s, $uri)->{status};
+            die "GET $uri returned $status" if $status != $want;
+        };
+    };
     my $fills = sub {
         my ($name, $settings, $path, %options) = @_;
-        my $get = delete $options{get} || \&request;
+        my $get = delete $options{get} || $expect->(200);
         my $files = delete $options{files} || 'stored';
         my $s = start_server($name, index => $small_index, index_full => 1,
                              cache_settings => $settings, %options);
@@ -2237,7 +2248,7 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
        'stored responses fill the index');
     is($fills->('index-no-cache-on', 'proxy_no_cache 1;', 'stored'), 0,
        'responses excluded by proxy_no_cache are not recorded');
-    is($fills->('index-no-valid', '', 'missing'), 0,
+    is($fills->('index-no-valid', '', 'stored', cache_valid => ''), 0,
        'responses without a cache validity are not recorded');
     is($fills->('index-no-cache-header',
                 'add_header X-No-Store 1; proxy_no_cache $sent_http_x_no_store;', 'stored'), 0,
