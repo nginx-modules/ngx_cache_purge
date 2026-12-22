@@ -34,7 +34,6 @@ typedef struct {
     ngx_rbtree_t       rbtree;
     ngx_rbtree_node_t  sentinel;
     ngx_uint_t         state;
-    ngx_uint_t         generation;
     ngx_uint_t         entries;
     ngx_pid_t         *writers;
     ngx_uint_t         nwriters;
@@ -274,16 +273,14 @@ ngx_http_cache_purge_index_full(ngx_http_cache_purge_index_t *ix,
 static ngx_int_t
 ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
     u_char *key, size_t len, ngx_flag_t truncated, u_char *md5,
-    ngx_uint_t generation, ngx_log_t *log)
+    ngx_log_t *log)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_int_t                         rc;
 
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (sh->state != NGX_CACHE_PURGE_INDEX_BUILDING
-        || sh->generation != generation)
-    {
+    if (sh->state != NGX_CACHE_PURGE_INDEX_BUILDING) {
         ngx_http_cache_purge_index_unlock(ix);
         return NGX_ABORT;
     }
@@ -499,7 +496,7 @@ ngx_http_cache_purge_index_build_visit(void *data, ngx_str_t *path)
 
     return ngx_http_cache_purge_index_insert(ctx->index, ctx->key_buffer, len,
                                              len != ctx->entry_key_len, md5,
-                                             ctx->index_generation, ctx->log);
+                                             ctx->log);
 }
 
 
@@ -567,7 +564,6 @@ ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_walk_ctx_t *ctx)
     if (ngx_http_cache_purge_index_buildable(ix, sh)) {
         sh->state = NGX_CACHE_PURGE_INDEX_BUILDING;
         ctx->index = ix;
-        ctx->index_generation = sh->generation;
         ctx->visit = ngx_http_cache_purge_index_build_visit;
         rc = NGX_OK;
     }
@@ -592,9 +588,7 @@ ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
 
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (sh->state == NGX_CACHE_PURGE_INDEX_BUILDING
-        && sh->generation == ctx->index_generation)
-    {
+    if (sh->state == NGX_CACHE_PURGE_INDEX_BUILDING) {
         if (complete) {
             sh->state = NGX_CACHE_PURGE_INDEX_READY;
             ngx_log_error(NGX_LOG_NOTICE, ctx->log, 0,
