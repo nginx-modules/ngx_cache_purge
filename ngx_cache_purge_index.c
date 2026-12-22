@@ -160,53 +160,28 @@ ngx_http_cache_purge_index_insert_value(ngx_rbtree_node_t *temp,
 
 
 static ngx_http_cache_purge_index_node_t *
-ngx_http_cache_purge_index_bound(ngx_http_cache_purge_index_sh_t *sh,
-    u_char *key, size_t len, u_char *md5, ngx_flag_t strict)
+ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
+    u_char *key, size_t len, u_char *md5)
 {
-    ngx_rbtree_node_t  *node, *best;
+    ngx_rbtree_node_t  *node;
     ngx_rbtree_key_t    packed;
     ngx_int_t           rc;
 
     packed = ngx_http_cache_purge_index_pack(key, len);
     node = sh->rbtree.root;
-    best = NULL;
 
     while (node != sh->rbtree.sentinel) {
         rc = ngx_http_cache_purge_index_order(packed, key, len, md5,
                  (ngx_http_cache_purge_index_node_t *) node);
-
-        if (rc < 0 || (rc == 0 && !strict)) {
-            best = node;
-            node = node->left;
-
-        } else {
-            node = node->right;
+        if (rc == 0) {
+            return (ngx_http_cache_purge_index_node_t *) node;
         }
+
+        node = rc < 0 ? node->left : node->right;
     }
 
-    return (ngx_http_cache_purge_index_node_t *) best;
+    return NULL;
 }
-
-
-static ngx_http_cache_purge_index_node_t *
-ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
-    u_char *key, size_t len, u_char *md5)
-{
-    ngx_http_cache_purge_index_node_t  *n;
-
-    n = ngx_http_cache_purge_index_bound(sh, key, len, md5, 0);
-
-    if (n == NULL || n->len != len
-        || ngx_memcmp(n->md5, md5, NGX_HTTP_CACHE_KEY_LEN) != 0
-        || ngx_memcmp(n->key, key, len) != 0)
-    {
-        return NULL;
-    }
-
-    return n;
-}
-
-
 
 
 static ngx_int_t

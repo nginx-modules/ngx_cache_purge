@@ -39,21 +39,6 @@ ngx_http_cache_purge_path_min_length(const ngx_str_t *path)
 }
 
 
-#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
-
-static ngx_inline ngx_uint_t
-ngx_http_cache_purge_foreign(ngx_err_t err)
-{
-    return err == NGX_ELOOP || err == NGX_EMLINK
-#if defined(__NetBSD__)
-           || err == EFTYPE
-#endif
-           || err == NGX_ENOTDIR;
-}
-
-#endif
-
-
 /* Known entry types avoid stat calls; links are never followed. */
 static ngx_inline ngx_int_t
 ngx_http_cache_purge_de_info(ngx_str_t *path, ngx_dir_t *dir,
@@ -120,7 +105,12 @@ ngx_http_cache_purge_open_dir(ngx_str_t *path, ngx_dir_t *parent,
              * reports a symlink as EMLINK on FreeBSD and DragonFly BSD,
              * and as EFTYPE on NetBSD.
              */
-            if (ngx_http_cache_purge_foreign(ngx_errno)) {
+            if (ngx_errno == NGX_ELOOP || ngx_errno == NGX_EMLINK
+#if defined(__NetBSD__)
+                || ngx_errno == EFTYPE
+#endif
+                || ngx_errno == NGX_ENOTDIR)
+            {
                 return NGX_DECLINED;
             }
             return NGX_ERROR;
