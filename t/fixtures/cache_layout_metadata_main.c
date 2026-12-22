@@ -29,11 +29,22 @@ main(void)
     shared.rbtree.root = &node.node;
     shared.rbtree.sentinel = &sentinel;
     cache.sh = &shared;
+    cache.bsize = 512;
     cache.shpool = &pool;
     ngx_http_cache_purge_invalidate_node(&cache, &path);
     assert(!locked && !node.exists && node.fs_size == 0 && shared.size == 6);
     ngx_http_cache_purge_invalidate_node(&cache, &path);
     assert(!locked && shared.size == 6);
+
+    ngx_http_cache_purge_cache_node_restore(&cache, &node, 3 * cache.bsize);
+    assert(node.exists && node.fs_size == 3 && shared.size == 9);
+    ngx_http_cache_purge_cache_node_restore(&cache, &node, 3 * cache.bsize);
+    assert(node.fs_size == 3 && shared.size == 9);
+
+    shared.size -= node.fs_size;
+    node.deleting = 1;
+    assert(ngx_http_cache_purge_cache_node_clear(&cache, &node) == 0);
+    assert(shared.size == 6);
     puts("native cache-key representation and idempotent accounting passed");
     return 0;
 }

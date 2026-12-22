@@ -92,6 +92,7 @@ sub config {
     my $cache_valid = exists $s->{cache_valid} ? $s->{cache_valid}
         : 'proxy_cache_valid 200 1h;';
     my $count = $s->{workers} || $workers;
+    my $daemon = $s->{daemon} ? 'on' : 'off';
     my $pool = $s->{threads} ? 'thread_pool cleanup threads=2 max_queue=1;' : '';
     my $selection = $s->{threads} ? 'cache_purge_thread_pool cleanup;' : '';
     # cache_purge_traffic_class: classes => [names]; the class comes from the
@@ -215,7 +216,7 @@ GATEWAY
     } qw(html json xml text none);
     return <<EOF;
 $user
-daemon off;
+daemon $daemon;
 worker_processes $count;
 $pool
 pid $s->{root}/nginx.pid;
@@ -567,11 +568,18 @@ sub start_server {
             $ENV{LD_PRELOAD} = open_gate();
             $ENV{OPEN_GATE_NAME} = $gate;
             $ENV{OPEN_GATE_FIFO} = "$s->{root}/gate";
+            $ENV{OPEN_GATE_CALL} = $s->{gate_call} if $s->{gate_call};
             $ENV{ASAN_OPTIONS} = join ':', grep { length } $ENV{ASAN_OPTIONS} // '',
                                  'verify_asan_link_order=0';
         }
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
+    }
+    if ($s->{daemon}) {
+        waitpid($pid, 0);
+        die read_file("$s->{root}/process.log") if $?;
+        await(sub { $pid = pid_file($s) }, 'the daemon did not write its pid file');
+        $s->{group} = $pid;
     }
     $s->{pid} = $pid;
     push @servers, $s;
@@ -587,6 +595,12 @@ sub start_server {
     return $s;
 }
 
+sub pid_file {
+    my ($s, $suffix) = @_;
+    my $path = "$s->{root}/nginx.pid" . ($suffix // '');
+    return -s $path && read_file($path) =~ /^(\d+)$/m ? $1 : 0;
+}
+
 sub stop_server {
     my ($s) = @_;
     return unless my $pid = delete $s->{pid};
@@ -598,11 +612,11 @@ sub stop_server {
                     $rc = $?; return 1; }, 'graceful exit stalled', 15);
         1;
     };
-    if (!$ok) { kill 'TERM', -$pid; waitpid($pid, 0); die $@; }
+    if (!$ok) { kill 'TERM', -($s->{group} || $pid); waitpid($pid, 0); die $@; }
     stop_origin($s);
     is($rc, 0, 'master exited cleanly');
     my $log = read_file("$s->{root}/error.log");
-    unlike($log, qr/exited on signal/, 'no worker crash');
+    unlike($log, qr/exited on signal/, 'no worker crash') unless $s->{worker_killed};
     my $report = read_file("$s->{root}/process.log");
     if ($s->{empty_etag} && $ENV{TEST_NGINX_SANITIZE}) {
         # Some NGINX versions call memcpy(h->etag, NULL, 0) when an origin
@@ -640,10 +654,13 @@ sub stop_server {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
         } @severe;
     }
-    if ($s->{unlinked_files}) {
+    if ($s->{undeletable}) {
         @severe = grep {
-            !/\[crit\].*unlink\(\) "\Q$s->{cache}\E\/.*" failed \(2: No such file or directory\)/
+            !/\[crit\].*ngx_cache_purge: unlinkat\(\) ".*\/\Q$s->{gate}\E" failed \(5: /
         } @severe;
+    }
+    if ($s->{worker_killed}) {
+        @severe = grep { !/\[alert\].*worker process \d+ exited on signal 9/ } @severe;
     }
     if ($s->{index_full}) {
         my $full = index_full_log();
@@ -670,7 +687,7 @@ END {
     for my $s (@servers) {
         next unless $s->{pid};
         kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
-        kill 'TERM', -$s->{pid};
+        kill 'TERM', -($s->{group} || $s->{pid});
         waitpid($s->{pid}, 0);
         stop_origin($s);
     }
@@ -707,10 +724,16 @@ sub warm {
     return substr($bytes, 0, $offset + 6);
 }
 
+sub hashed_directory {
+    my ($s, $key) = @_;
+    my $digest = md5_hex($key);
+    return "$s->{cache}/" . substr($digest, -1) . '/' . substr($digest, -3, 2);
+}
+
 sub fixture {
     my ($s, $key, $prefix, $directory) = @_;
     my $digest = md5_hex($key);
-    $directory ||= "$s->{cache}/" . substr($digest, -1) . '/' . substr($digest, -3, 2);
+    $directory ||= hashed_directory($s, $key);
     make_path($directory);
     my $path = "$directory/$digest";
     my $native = cache_header_layout();
@@ -2177,6 +2200,16 @@ sub index_builds {
     return @entries;
 }
 
+sub keyed_files {
+    my ($s, $key) = @_;
+    my @found;
+    find(sub {
+        return unless -f $_ && /^[0-9a-f]{32}$/;
+        push @found, $File::Find::name if index(read_file($_), "\nKEY: $key\n") >= 0;
+    }, $s->{cache});
+    return @found;
+}
+
 sub index_full_log { qr/key index of cache "a" is full/ }
 
 sub index_full {
@@ -2236,32 +2269,207 @@ sub release_old_worker {
           'the old workers did not exit', 20);
 }
 
-subtest 'the key index is built from the cache directory' => sub {
-    my $s = start_server('index-build', index => '1m', background => 0);
-    my $prefix = warm($s);
-    stop_server($s);
-    my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
-    my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
-    unlink "$s->{root}/error.log";
-    $s = start_server('index-build', index => '1m', background => 0);
-    is(index_built($s, 'a'), 1 + @targets,
-       'the build indexes the files at their own paths');
-    is(request($s, '/cache/indexed/*', 'PURGE')->{status}, 200,
-       'wildcard still answered by the walk');
-    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
-    stop_server($s);
+subtest 'key index serves wildcard and purge_all purges' => sub {
+    for my $background (0, 1) {
+        my $name = "index-$background";
+        my $s = start_server($name, background => $background, index => '1m');
+        my $prefix = warm($s);
+        stop_server($s);
+        my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
+        my @kept = map { fixture($s, "/cache/other/$_", $prefix) } 1 .. 8;
+        my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
+        my %used = map { dirname($_) => 1 } @targets, @kept;
+        my ($level_key) = grep { !$used{hashed_directory($s, $_)} }
+                          map { "/cache/indexed/level-$_" } 1 .. 1000;
+        my @odd = map { fixture($s, $_, $prefix) }
+                  '/cache/indexed/leaf-link', '/cache/indexed/leaf-dir', $level_key;
+        unlink "$s->{root}/error.log";
+        $s = start_server($name, background => $background, index => '1m');
+        is(index_built($s, 'a'), 1 + @targets + @kept + @odd,
+           'the build indexes the files at their own paths');
+        write_file("$s->{root}/outside-leaf", 'kept');
+        unlink $odd[0];
+        symlink "$s->{root}/outside-leaf", $odd[0] or die $!;
+        unlink $odd[1];
+        mkdir $odd[1] or die $!;
+        rename dirname($odd[2]), "$s->{root}/outside-level" or die $!;
+        symlink "$s->{root}/outside-level", dirname($odd[2]) or die $!;
+        my $r = request($s, '/cache/indexed/*', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'wildcard accepted');
+        drain($s) if $background;
+        ok(!grep({ -e $_ } @targets), 'every indexed match is deleted');
+        ok(!grep({ !-e $_ } @kept), 'keys outside the prefix are kept');
+        ok(-e $stray, 'a file outside its hashed path is not walked to');
+        ok(!-l $odd[0] && -e "$s->{root}/outside-leaf",
+           'a symlinked file is unlinked, not its target');
+        ok(-d $odd[1], 'a directory at a file path is kept');
+        ok(-e "$s->{root}/outside-level/" . basename($odd[2]),
+           'a symlinked directory is not followed');
+        await(sub { (request($s, '/cache/item')->{headers}{'x-cache'} || '') eq 'HIT' },
+              'item did not warm');
+        my @fresh = keyed_files($s, '/cache/item');
+        is(scalar @fresh, 1, 'item stored');
+        $r = request($s, '/cache/ITE*', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'case-insensitive wildcard accepted');
+        drain($s) if $background;
+        ok(!-e $fresh[0], 'an entry recorded by a fill is purged');
+        is(request($s, '/cache/item')->{headers}{'x-cache'}, 'MISS',
+           'its cache node is invalidated');
+        $r = request($s, '/all', 'PURGE');
+        is($r->{status}, $background ? 202 : 200, 'purge_all accepted');
+        drain($s) if $background;
+        ok(!grep({ -e $_ } @kept), 'purge_all deletes every indexed file');
+        ok(-e $stray, 'purge_all does not walk either');
+        stop_server($s);
+    }
 };
 
-subtest 'a full key index stops its build' => sub {
+SKIP: {
+skip 'a worker is held inside unlinkat() on Linux', 2 unless $^O eq 'linux';
+
+# Holds the worker at the first file of a purge that matches every target.
+my $hold_purge = sub {
+    my ($name, %options) = @_;
+    my %held = (index => '1m', workers => 1, gate => md5_hex('/cache/held/-'),
+                gate_call => 'unlinkat', %options);
+    my $s = start_server($name, %held);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/held/$_", $prefix) } '-', 1 .. 200;
+    my $stray = fixture($s, '/cache/held/stray', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    $s = start_server($name, %held);
+    is(index_built($s, 'a'), 1 + @targets, 'the targets are indexed');
+    my $purge = pending_request($s, '/cache/held/*', 'PURGE');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach the gate');
+    ok(-e $targets[-1], 'the purge is held before its last file');
+    return ($s, $purge, $stray, @targets);
+};
+my $open_gate = sub {
+    my ($s) = @_;
+    open my $gate, '>', "$s->{root}/gate" or die $!;
+    close $gate or die $!;
+};
+
+subtest 'an indexed purge outlives the worker that runs it' => sub {
+    for my $signal ('KILL', 'TERM') {
+        my ($s, $purge, $stray, @targets)
+            = $hold_purge->("index-worker-$signal", worker_killed => $signal eq 'KILL');
+        like(finish_request($purge), qr/^HTTP\/1\.1 202 /, 'the purge is accepted');
+        my ($worker) = live_workers($s);
+        kill $signal, $worker or die $!;
+        $open_gate->($s) if $signal eq 'TERM';
+        await(sub { !grep { $_ == $worker } live_workers($s) },
+              "the worker did not exit after SIG$signal", 20);
+        await(sub { !grep { -e $_ } @targets },
+              "the purge did not continue after SIG$signal", 20);
+        drain($s);
+        ok(-e $stray, 'the next worker continues from the index');
+        stop_server($s);
+    }
+};
+
+subtest 'an indexed purge walks the directory once its index is emptied' => sub {
+    my ($s, $purge, $stray, @targets) = $hold_purge->('index-emptied', background => 0);
+    $s->{keys_zone} = '4m';
+    reload_server($s);
+    $open_gate->($s);
+    like(finish_request($purge), qr/^HTTP\/1\.1 200 /, 'the purge completes');
+    ok(!grep({ -e $_ } @targets), 'every match is deleted');
+    ok(!-e $stray, 'the rest of the purge is a walk');
+    stop_server($s);
+};
+}
+
+# The test adopts the daemon, whose parent exits, to wait for both masters.
+sub adopt_orphans {
+    my %prctl = (x86_64 => 157, aarch64 => 167);
+    my $number = $prctl{(POSIX::uname())[4]};
+    return $^O eq 'linux' && defined $number && syscall($number, 36, 1, 0, 0, 0) == 0;
+}
+
+# NGINX before 1.13.8 accepts SIGUSR2 only as a child of init.
+sub nginx_upgrades_below_any_parent {
+    my ($major, $minor, $patch) = `$nginx -v 2>&1` =~ m{/(\d+)\.(\d+)\.(\d+)}
+        or die "cannot read the version of $nginx";
+    return $major * 1_000_000 + $minor * 1000 + $patch >= 1_013_008;
+}
+
+SKIP: {
+skip 'a binary upgrade is tested on Linux with NGINX 1.13.8 or later', 1
+    unless nginx_upgrades_below_any_parent() && adopt_orphans();
+subtest 'an index is not used while two binaries fill the cache' => sub {
+    my $s = start_server('index-binary-upgrade', daemon => 1, workers => 1,
+                         index => '1m', background => 0);
+    my $prefix = warm($s);
+    my $stray = fixture($s, '/cache/stray', $prefix, "$s->{cache}/stray");
+    index_built($s, 'a');
+    my $store = sub {
+        my ($name) = @_;
+        write_file("$s->{root}/origin/$name", 'stored');
+        is(request($s, "/cache/$name")->{status}, 200, "$name is requested");
+        my @files;
+        await(sub { @files = keyed_files($s, "/cache/$name") }, "$name was not stored");
+        return @files;
+    };
+    my $upgrade = sub {
+        my $old = $s->{pid};
+        kill 'USR2', $old or die $!;
+        await(sub { pid_file($s, '.oldbin') == $old && pid_file($s)
+                    && pid_file($s) != $old }, 'the new binary did not start', 20);
+        return ($old, pid_file($s));
+    };
+
+    my ($old, $new) = $upgrade->();
+    for my $n (1 .. 8) {
+        my @files = $store->("shared-$n");
+        is(request($s, "/cache/shared-$n*", 'PURGE')->{status}, 200, 'purged');
+        ok(!grep({ -e $_ } @files), 'a purge finds the files of both binaries');
+    }
+    my ($old_worker) = live_workers($s);
+    kill 'WINCH', $old or die $!;
+    await(sub { !grep { $_ == $old_worker } live_workers($s) },
+          'the old worker did not exit', 20);
+    my @files = $store->('rollback');
+    is(scalar(index_builds($s)), 1, 'the new binary does not build its index yet');
+    kill 'QUIT', $new or die $!;
+    await(sub { pid_file($s) == $old }, 'the old binary did not take over', 20);
+    await(sub { index_builds($s) == 2 }, 'the old binary kept its index', 20);
+    write_file($stray, '');
+    $stray = fixture($s, '/cache/rollback-stray', $prefix, "$s->{cache}/stray");
+    is(request($s, '/cache/rollback*', 'PURGE')->{status}, 200, 'purged');
+    ok(!grep({ -e $_ } @files), 'the file of the new binary is purged after a rollback');
+    ok(-e $stray, 'the purge is served from the rebuilt index');
+
+    ($old, $new) = $upgrade->();
+    $s->{pid} = $new;
+    $s->{keys_zone} = '4m';
+    reload_server($s);
+    sleep 3;
+    is(scalar(index_builds($s)), 2, 'a reload does not forget the old binary');
+    @files = $store->('finished');
+    kill 'QUIT', $old or die $!;
+    await(sub { waitpid($old, WNOHANG) == $old }, 'the old binary did not exit', 20);
+    await(sub { index_builds($s) == 3 }, 'the new binary did not build its index', 20);
+    is(request($s, '/cache/finished*', 'PURGE')->{status}, 200, 'purged');
+    ok(!grep({ -e $_ } @files), 'a file stored during the upgrade is purged');
+    stop_server($s);
+};
+}
+
+subtest 'a full key index falls back to the directory walk' => sub {
     my $s = start_server('index-full', index => $small_index, index_full => 1);
     my $prefix = warm($s);
     stop_server($s);
-    fixture($s, "/cache/full/$_", $prefix) for 1 .. $full_files;
+    my @targets = map { fixture($s, "/cache/full/$_", $prefix) } 1 .. $full_files;
+    my $stray = fixture($s, '/cache/full/stray', $prefix, "$s->{cache}/stray");
     unlink "$s->{root}/error.log";
     $s = start_server('index-full', index => $small_index, index_full => 1);
     await(sub { index_full($s) }, 'the index did not run full', 20);
-    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
-           'a full index is not reported as built');
+    is(request($s, '/cache/full/*', 'PURGE')->{status}, 202, 'wildcard accepted');
+    drain($s);
+    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
     stop_server($s);
 };
 
@@ -2539,6 +2747,7 @@ subtest 'a full key index is emptied and rebuilt from the disk' => sub {
     my $prefix = warm($s);
     stop_server($s);
     my @fixtures = map { fixture($s, "/cache/fill/$_", $prefix) } 1 .. $full_files;
+    my $stray = fixture($s, '/cache/late-stray', $prefix, "$s->{cache}/stray");
     unlink "$s->{root}/error.log";
     $s = start_server('index-rebuild', %options);
     await(sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ },
@@ -2552,6 +2761,12 @@ subtest 'a full key index is emptied and rebuilt from the disk' => sub {
     my $response = do { local $/; <$late> };
     close $late;
     like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    my @stored;
+    await(sub { @stored = keyed_files($s, '/cache/late'); @stored == 1 },
+          'the late response was not stored');
+    is(request($s, '/cache/late*', 'PURGE')->{status}, 200, 'wildcard purged');
+    ok(!-e $stored[0], 'a response stored while the index was full is recorded');
+    ok(-e $stray, 'the purge is served from the rebuilt index');
     stop_server($s);
 };
 
@@ -2560,9 +2775,8 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
     # socket buffers.
     my $body_size = 32 * 1024 * 1024;
     my %options = (index => $small_index, index_full => 1, reconcile => '1s',
-                   inactive => '30s', controlled_origin => 1, background => 0,
-                   body_hold => 120, body_size => $body_size,
-                   unlinked_files => 1);
+                   controlled_origin => 1, background => 0,
+                   body_hold => 120, body_size => $body_size);
     my $s = start_server('index-reset-late', %options);
     is(index_built($s, 'a'), 0, 'the empty cache is indexed');
     write_file("$s->{root}/body-block", '');
@@ -2583,9 +2797,11 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
     ok(!-e "$s->{root}/body-finished", 'the late response is held across the rebuild');
     is((index_builds($s))[-1], 0, 'the rebuilt index is empty');
     write_file("$s->{root}/body-release", '');
-    await(sub { read_file("$s->{root}/error.log")
-                =~ /key index of cache "a" dropped 1 entries of evicted files/ },
-          'the stored file was not recorded before the client read the response', 120);
+    my @stored;
+    await(sub { @stored = keyed_files($s, '/cache/late'); @stored == 1 },
+          'the late response was not stored');
+    is(request($s, '/cache/late*', 'PURGE')->{status}, 200, 'wildcard purged');
+    ok(!-e $stored[0], 'the response is recorded before the client reads it');
     my $response = finish_request($late);
     like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
     my ($headers, $body) = split /\r\n\r\n/, $response, 2;
@@ -2594,7 +2810,48 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
     stop_server($s);
 };
 
+# An EIO from unlinkat() while "gate.fail" exists.
+sub start_undeletable {
+    my %options = (index => '1m a=512k', reconcile => '1s', workers => 1, undeletable => 1,
+                   gate => md5_hex('/cache/undeletable'), gate_call => 'unlinkat');
+    my $s = start_server('index-undeletable', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my $gone = fixture($s, '/cache/gone', $prefix);
+    unlink "$s->{root}/error.log";
+    write_file("$s->{root}/gate.$_", '') for qw(reached fail);
+    $s = start_server('index-undeletable', %options);
+    is(index_built($s, 'a'), 2, 'the key index is built');
+    unlink $gone or die $!;
+    return $s;
+}
+
+sub check_undeletable {
+    my ($s) = @_;
+    my $drops = sub {
+        return scalar(() = read_file("$s->{root}/error.log")
+                           =~ /key index of cache "a" dropped \d+ entries/g);
+    };
+    await(sub { $drops->() }, 'the cache loader did not finish', 120);
+    write_file("$s->{root}/origin/undeletable", 'stored');
+    await(sub { (request($s, '/cache/undeletable')->{headers}{'x-cache'} || '') eq 'HIT' },
+          'the response was not stored');
+    my ($file) = keyed_files($s, '/cache/undeletable');
+    is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, 'purge accepted');
+    await(sub { (() = read_file("$s->{root}/error.log") =~ /unlinkat\(\) .* failed \(5: /g) == 3 },
+          'the purge did not retry', 20);
+    sleep 2.5;
+    is($drops->(), 1, 'reconciliation keeps the entry of a file that could not be deleted');
+    is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'HIT',
+       'the cache still accounts for the file');
+    unlink "$s->{root}/gate.fail" or die $!;
+    await(sub { !-e $file }, 'the last retry did not delete the file', 20);
+    drain($s);
+    stop_server($s);
+}
+
 subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
+    my $undeletable = $^O eq 'linux' ? start_undeletable() : undef;
     my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
                    controlled_origin => 1, workers => 1,
                    cache_settings => 'proxy_cache_bypass $http_x_bypass;');
@@ -2634,6 +2891,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     };
     await(sub { $dropped->() >= 20 }, 'evicted entries were not dropped', 120);
     is($dropped->(), 20, 'evicted and unwritten files are dropped once the cache is loaded');
+    check_undeletable($undeletable) if $undeletable;
     $fail->('/cache/failed-later');
     sleep 2;
     is($dropped->(), 20, 'a later response whose body fails does not stay recorded');

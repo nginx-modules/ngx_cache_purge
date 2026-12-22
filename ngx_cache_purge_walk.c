@@ -224,6 +224,10 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
     if (!cursor->started) {
         cursor->started = 1;
         ctx->scan_errors = 0;
+        ngx_http_cache_purge_index_sweep_begin(cursor);
+        if (cursor->index.ix != NULL) {
+            return ngx_http_cache_purge_index_step(cursor, limit);
+        }
         if (ngx_http_cache_purge_walk_name(cursor, ctx->cache_root.data,
                                            ctx->cache_root.len) != NGX_OK)
         {
@@ -234,6 +238,9 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
         if (rc != NGX_OK) {
             return rc;
         }
+
+    } else if (cursor->index.ix != NULL) {
+        return ngx_http_cache_purge_index_step(cursor, limit);
     }
 
     while (cursor->top != NULL) {
@@ -696,21 +703,45 @@ ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5)
 
 
 /* Clear the accounting of a node whose file goes. */
-void
+off_t
 ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
     ngx_http_file_cache_node_t *fcn)
 {
-    if (!fcn->exists) {
+    off_t  blocks;
+
+    /* The cache manager has subtracted the size of a file it deletes. */
+    if (!fcn->exists || fcn->deleting) {
+        return 0;
+    }
+#if (nginx_version >= 1000001)
+    blocks       = fcn->fs_size;
+    fcn->fs_size = 0;
+#else
+    blocks      = (fcn->length + cache->bsize - 1) / cache->bsize;
+    fcn->length = 0;
+#endif
+    cache->sh->size -= blocks;
+    fcn->exists = 0;
+
+    return blocks * cache->bsize;
+}
+
+
+/* Undo the clearing of a node whose file could not be deleted. */
+void
+ngx_http_cache_purge_cache_node_restore(ngx_http_file_cache_t *cache,
+    ngx_http_file_cache_node_t *fcn, off_t size)
+{
+    if (fcn->exists) {
         return;
     }
 #if (nginx_version >= 1000001)
-    cache->sh->size -= fcn->fs_size;
-    fcn->fs_size     = 0;
+    fcn->fs_size = size / cache->bsize;
 #else
-    cache->sh->size -= (fcn->length + cache->bsize - 1) / cache->bsize;
-    fcn->length       = 0;
+    fcn->length = size;
 #endif
-    fcn->exists = 0;
+    cache->sh->size += size / cache->bsize;
+    fcn->exists = 1;
 }
 
 

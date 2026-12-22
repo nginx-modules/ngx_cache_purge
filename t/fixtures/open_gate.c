@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -9,18 +10,25 @@
 #include <unistd.h>
 
 static char gate_name[NAME_MAX + 1], gate_fifo[PATH_MAX], gate_reached[PATH_MAX];
+static char gate_fail[PATH_MAX];
+static char gate_call[sizeof("unlinkat")];
 static int gate_used;
 
 __attribute__((constructor)) static void
 gate_load(void)
 {
     const char *name = getenv("OPEN_GATE_NAME"), *fifo = getenv("OPEN_GATE_FIFO");
+    const char *call = getenv("OPEN_GATE_CALL");
 
     if (name == NULL || fifo == NULL
+        || snprintf(gate_call, sizeof(gate_call), "%s", call != NULL ? call : "openat")
+           >= (int) sizeof(gate_call)
         || snprintf(gate_name, sizeof(gate_name), "%s", name) >= (int) sizeof(gate_name)
         || snprintf(gate_fifo, sizeof(gate_fifo), "%s", fifo) >= (int) sizeof(gate_fifo)
         || snprintf(gate_reached, sizeof(gate_reached), "%s.reached", fifo)
-           >= (int) sizeof(gate_reached))
+           >= (int) sizeof(gate_reached)
+        || snprintf(gate_fail, sizeof(gate_fail), "%s.fail", fifo)
+           >= (int) sizeof(gate_fail))
     {
         fprintf(stderr, "open_gate: OPEN_GATE_NAME and OPEN_GATE_FIFO are required\n");
         abort();
@@ -28,21 +36,28 @@ gate_load(void)
 }
 
 static void
-gate_wait(const char *path)
+gate_wait(const char *call, const char *path)
 {
     const char *base = strrchr(path, '/');
     char        c;
     int         fd;
 
     base = base != NULL ? base + 1 : path;
-    if (strcmp(base, gate_name) != 0 || __atomic_exchange_n(&gate_used, 1, __ATOMIC_SEQ_CST)) {
+    if (strcmp(call, gate_call) != 0 || strcmp(base, gate_name) != 0
+        || __atomic_exchange_n(&gate_used, 1, __ATOMIC_SEQ_CST)) {
         return;
     }
-    fd = open(gate_reached, O_WRONLY | O_CREAT, 0644);
+    /* A respawned worker passes the gate that its predecessor reached. */
+    fd = open(gate_reached, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd == -1 && errno == EEXIST) {
+        return;
+    }
     if (fd == -1 || close(fd) == -1) {
         abort();
     }
-    fd = open(gate_fifo, O_RDONLY);
+    do {
+        fd = open(gate_fifo, O_RDONLY);
+    } while (fd == -1 && errno == EINTR);
     if (fd == -1 || read(fd, &c, 1) == -1 || close(fd) == -1) {
         abort();
     }
@@ -61,9 +76,25 @@ gate_wait(const char *path)
         if (real == NULL) {                                                   \
             real = (int (*)(int, const char *, int, ...)) dlsym(RTLD_NEXT, #name); \
         }                                                                     \
-        gate_wait(path);                                                      \
+        gate_wait("openat", path);                                            \
         return real(dirfd, path, flags, mode);                                \
     }
 
 GATE_OPENAT(openat)
 GATE_OPENAT(openat64)
+
+int
+unlinkat(int dirfd, const char *path, int flags)
+{
+    static int (*real)(int, const char *, int);
+
+    if (real == NULL) {
+        real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
+    }
+    if (strcmp(path, gate_name) == 0 && access(gate_fail, F_OK) == 0) {
+        errno = EIO;
+        return -1;
+    }
+    gate_wait("unlinkat", path);
+    return real(dirfd, path, flags);
+}

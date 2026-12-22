@@ -35,6 +35,12 @@ typedef struct {
     ngx_int_t (*visit)(void *ctx, ngx_str_t *path);
 } ngx_http_cache_purge_walk_ctx_t;
 
+typedef struct ngx_http_cache_purge_index_s ngx_http_cache_purge_index_t;
+
+#define NGX_HTTP_CACHE_KEY_LEN 16
+#define NGX_CACHE_PURGE_INDEX_KEY_MAX 511
+#define ngx_http_cache_purge_index_sweep_begin(cursor) ((cursor)->index.ix = NULL)
+#define ngx_http_cache_purge_index_step(cursor, limit) NGX_ERROR
 #define NGX_OK 0
 #define ngx_inline inline
 #define NGX_ERROR -1

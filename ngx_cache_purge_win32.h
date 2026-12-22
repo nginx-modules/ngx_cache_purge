@@ -47,6 +47,13 @@ ngx_http_cache_purge_path_min_length(const ngx_str_t *path)
 }
 
 
+static ngx_inline ngx_uint_t
+ngx_http_cache_purge_plain(ngx_file_info_t *info)
+{
+    return !(info->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+
 /* Directory entries carry metadata; reparse points are skipped. */
 static ngx_inline ngx_int_t
 ngx_http_cache_purge_de_info(ngx_str_t *path, ngx_dir_t *dir,
@@ -128,6 +135,15 @@ static ngx_inline ngx_pid_t
 ngx_http_cache_purge_upgrade_master(void)
 {
     return 0;
+}
+
+
+static ngx_inline ngx_int_t
+ngx_http_cache_purge_upgrading(ngx_cycle_t *cycle)
+{
+    (void) cycle;
+
+    return NGX_DECLINED;
 }
 
 #endif

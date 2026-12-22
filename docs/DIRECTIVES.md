@@ -202,7 +202,7 @@ location = /cache_purge_queue_status {
 | `requests.waiting` | Integer / requests | Current admission waiters for this cache |
 | `files.deleted` | Integer / files | Successful background unlinks reported at pass completion |
 | `files.errors` | Integer / errors | Background unlink failures other than an already missing file |
-| `files.bytes` | Integer / bytes | Estimated logical sizes of successfully unlinked files |
+| `files.bytes` | Integer / bytes | Estimated logical sizes of successfully unlinked files; for a purge served by `cache_purge_index`, the size the cache zone accounted for, 0 for a file it had not loaded |
 | `responses.hit`, `responses.miss` | Integer / main requests | Core HIT and MISS decisions observed in log phase |
 | `responses.hit_ratio` | Number / 0..1 | HIT / (HIT + MISS), or zero without either observation |
 | `responses.by_class.<name>.hit`, `.miss` | Integer / main requests | HIT and MISS decisions of requests classified as `<name>` by `cache_purge_traffic_class`; a subset of `responses.hit` and `responses.miss` |
@@ -296,17 +296,20 @@ Default: -
 Context: http
 ```
 
-Keeps the key of every cached file in shared memory, one index per cache zone. Purges do not use it yet: they walk the cache directory as without it.
+Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge looks up the matching keys and deletes those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
 
 `<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 60 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
 
 - A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use. If the body then fails and leaves no cache file, the key is removed when the request ends, or by reconciliation if the index or the cache was still loading.
-- After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index unless it changes its size, the size of the `keys_zone`, or the [temporary directories](OPERATIONS.md#temporary-directories) that walks skip. A reload that adds the index or changes any of these builds it once the processes from before the reload have exited; purges walk the directory until then.
-- Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX.
-- An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message and stops its build. After `cache_purge_index_reconcile` it is emptied and built again from the disk.
+- After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index unless it changes its size, the size of the `keys_zone`, or the [temporary directories](OPERATIONS.md#temporary-directories) that walks skip; a reload that adds the index or changes any of these builds it once the processes from before the reload have exited. Until it is built, purges walk the directory as they do without it.
+- Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX and are not purged through the index.
+- While it runs, such a purge keeps the cache directory and each first-level directory it has visited open: at most 17 descriptors with `levels=1:2`, 257 with `levels=2`. It gives them up when the worker runs out of descriptors.
+- During a [binary upgrade](https://nginx.org/en/docs/control.html#upgrade) both masters store files in the cache. Purges walk the directory until one of them has exited, and the index is then built again. Workers detect this by the `.oldbin` file next to the [`pid`](https://nginx.org/en/docs/ngx_core_module.html#pid) file. If they may not read it, they log an error and purges keep walking.
+- Files that anything else adds to the cache directory are not indexed until the next build. Stop NGINX completely before starting another instance on the same directory.
+- An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message, and purges of that cache walk the directory. After `cache_purge_index_reconcile` it is emptied and built again from the disk.
 - Entries of files that NGINX has evicted or purged are dropped by reconciliation, see `cache_purge_index_reconcile`.
 
-The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH, nor the invalidation a namespace PURGE or REFRESH publishes on admission. A worker runs one queue task at a time, though: with one worker, cleanup admitted during a build runs after it, and the files of a wildcard PURGE outside a namespace are served until then.
+Wildcards match case-insensitively, as in the walk. The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH, nor the invalidation a namespace PURGE or REFRESH publishes on admission. A worker runs one queue task at a time, though: with one worker, cleanup admitted during a build runs after it, and the files of a wildcard PURGE outside a namespace are served until then.
 
 ## `cache_purge_index_reconcile`
 

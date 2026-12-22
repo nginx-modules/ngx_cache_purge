@@ -8,6 +8,7 @@ The build still produces one NGINX module. Its implementation is separated by re
 | `ngx_cache_purge_handler.c` | HTTP dispatch, access checks, protocol/cache lookup and exact purge |
 | `ngx_cache_purge_queue.c` | SHM admission and deduplication, scheduling, worker lifecycle and status metrics |
 | `ngx_cache_purge_walk.c` | Bounded directory traversal, native cache-header validation, unlink and Vary cleanup |
+| `ngx_cache_purge_index.c` | Shared key index per cache zone: recording, build, reconciliation and indexed purges |
 | `ngx_cache_purge_invalidation.c` | Namespace state, generation rules, cache-key binding and invalidation |
 | `ngx_cache_purge_refresh.c` | Bounded scans, conditional HEAD subrequests and continuation |
 | `ngx_cache_purge_response.c` | HTTP result catalog, headers, escaping and response bodies |
@@ -28,7 +29,7 @@ NGINX 1.7.11 introduced thread pools, but its `epoll` notification writes the wa
 
 ## Native cache loader
 
-The current design has no filesystem tag index to rebuild at cold start. Generation rules and namespace epochs do not require discovering every cache file before serving requests. Reusing the native cache loader therefore does not replace an existing bootstrap pass in this implementation.
+The optional key index (`cache_purge_index`) is built by a separate task, because the native loader does not read keys. There is no filesystem tag index. Generation rules and namespace epochs do not require discovering every cache file before serving requests. Reusing the native cache loader therefore does not replace an existing bootstrap pass in this implementation.
 
 For a future persistent file-to-tag index, populating it during the native loader walk could avoid a second directory walk. That needs a defined metadata format and a core integration point: `ngx_http_file_cache_loader` is an internal callback, not a public per-file module hook. Merely wrapping the path's loader callback does not expose every visited file. Any integration must preserve the native manager/loader data and lifecycle, including the manager callback unit change at 1.11.5. The fixture for that boundary is a prototype, not a production loader backend.
 
@@ -45,7 +46,7 @@ With generation keys, one physical sweep per cache path and namespace coalesces 
 | Request and configuration | File traversal | HTTP completion |
 |---|---|---|
 | Legacy exact key, with or without Vary matching | Request worker; Vary adds a directory walk | After the operation |
-| Wildcard or `purge_all`, background queue off | Request worker, synchronous walk | After the walk |
+| Wildcard or `purge_all`, background queue off | Request worker, synchronous walk, or key lookup once `cache_purge_index` is built | After the walk or lookup |
 | Background task, selected pool | One pool task per worker at a time | `202` after admission |
 | Background task, no usable thread pool | Worker event loop, incremental slices | `202` after enqueueing |
 | Queue capacity/allocation exhausted | Request waits for admission; no request-bound walk | `202` once admitted |
@@ -78,7 +79,7 @@ PID/slot epochs identify assigned tasks. Workers check at most 64 active records
 
 Internal queue layouts are not an upgrade ABI. Deploy this build with a full restart when replacing a build with a different layout, draining accepted work first if it must complete. Ordinary reloads of the same build reuse the zone.
 
-Deletion is best effort. A `202` confirms acceptance, not completed deletion; a completed walk is not an atomic cache snapshot. Concurrent requests may create cache entries during or after the walk, and file errors are logged. Wildcard and full-cache walks unlink files without synchronously updating every native cache node. Exact and Vary operations invalidate matched nodes.
+Deletion is best effort. A `202` confirms acceptance, not completed deletion; a completed walk is not an atomic cache snapshot. Concurrent requests may create cache entries during or after the walk, and file errors are logged. Wildcard and full-cache walks unlink files without synchronously updating every native cache node. Exact and Vary operations, and purges served by the key index, invalidate matched nodes; an indexed purge restores a node whose file could not be deleted.
 
 An upstream error that NGINX caches without a file (an intercepted status with `error_page`, or a cached 502/504) exists only as a state of its keys-zone node. An exact PURGE clears that state and answers `purged`; `deleted` counts only files actually unlinked, so it is `0` unless an older file was left under the node, which is removed as well. Wildcard and `purge_all` walks find entries by file, so they do not reach such nodes: the error stays cached until its `*_cache_valid` time ends or an exact PURGE clears it.
 

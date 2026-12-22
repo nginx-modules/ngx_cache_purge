@@ -425,6 +425,11 @@ ngx_http_cache_purge_exit_worker(ngx_cycle_t *cycle)
         ngx_del_timer(&work->event);
     }
 
+    /* An upgrade may end before this master starts workers again. */
+    if (work->conf != NULL) {
+        (void) ngx_http_cache_purge_index_check_upgrade(work->conf);
+    }
+
 #if (NGX_THREADS && !NGX_WIN32)
     /* A failed core thread exit may leave file I/O in flight. */
     if (work->task != NULL && work->task->event.active && !work->finished) {
@@ -996,6 +1001,9 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     if (final) {
         while (work->cursor.top != NULL) {
             ngx_http_cache_purge_walk_close(&work->cursor);
+        }
+        if (work->cursor.index.ix != NULL) {
+            ngx_http_cache_purge_index_sweep_close(&work->cursor.index);
         }
         ngx_shmtx_lock(&queue->shpool->mutex);
     } else if (!ngx_shmtx_trylock(&queue->shpool->mutex)) {
