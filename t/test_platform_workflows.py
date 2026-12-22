@@ -73,10 +73,14 @@ class PlatformWorkflowTest(unittest.TestCase):
                          ['main', 'releases/**'])
         gate = re.search(r'(?m)^    if: >-\n((?:      .*\n)+)', workflow)
         self.assertIsNotNone(gate)
-        for part in ("github.ref_type == 'branch'",
-                     "github.ref_name == 'main'",
-                     "startsWith(github.ref_name, 'releases/')"):
-            self.assertIn(part, gate.group(1))
+        normalized_gate = re.sub(r'\s+', ' ', gate.group(1)).strip()
+        self.assertEqual(
+            normalized_gate,
+            "github.ref_type == 'branch' && "
+            "(github.ref_name == 'main' || "
+            "startsWith(github.ref_name, 'releases/')) && "
+            "github.actor != 'dependabot[bot]'",
+        )
         self.assertIn('\n    environment: PVS-Studio\n', workflow)
 
     def test_emulated_guests_stretch_the_runtime_waits(self):
