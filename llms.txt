@@ -1,16 +1,17 @@
 # ngx_cache_purge
 
-> NGINX module that removes entries from FastCGI, proxy, SCGI and uWSGI caches: exact-key PURGE, prefix purge with a trailing `*`, `purge_all`, an optional background cleanup queue and, in 4.x, generation-based invalidation and conditional REFRESH. BSD 2-clause license. Latest release: 4.0.2 (2026-11-29).
+> NGINX module that removes entries from FastCGI, proxy, SCGI and uWSGI caches: exact-key PURGE, prefix purge with a trailing `*`, `purge_all`, an optional background cleanup queue and, in 4.x, generation-based invalidation and conditional REFRESH. BSD 2-clause license. Latest release: 4.0.4 (2026-12-15).
 
-This file describes the project site at https://nginx-modules.github.io/ngx_cache_purge/. It was generated from the repository documentation at commit 1f967df (8 Dec 2026). When it disagrees with the repository, the repository is right.
+This file describes the project site at https://nginx-modules.github.io/ngx_cache_purge/. It was generated from the repository documentation at commit 6d55980 (21 Dec 2026). When it disagrees with the repository, the repository is right.
 
 Facts that are easy to get wrong:
 
 - Version lines differ. 3.x adds the background queue. 4.x returns JSON by default and answers a missing entry with `200 no_match`; its generation keys and REFRESH are explicit opt-ins. Since 2.5 a miss was `412`, not `404`, until 4.x replaced that with `200 no_match`.
 - `202 accepted` means a background cleanup was admitted, not that it finished. Files can still be served until the queue reaches them, and the queue is not durable.
 - `200 invalidated` means old entries are unreachable at once. Deleting their files is deferred.
+- Since 4.0.4 an empty namespace selector is rejected with `400 empty_selector`. Only an explicit `*` or `purge_all` invalidates the whole namespace.
 - REFRESH checks existing proxy-cache entries and may invalidate them. It does not fetch replacement bodies or extend expiry.
-- Distribution packages lag the releases: at the docs commit above, the newest module source in the Debian, Ubuntu and Alpine package lists is 3.0.4 and none ships 4.x. Check the module source version, not the package version.
+- Distribution packages lag the releases: at the docs commit above, the newest module source in the Debian, Ubuntu and Alpine tables is 4.0.2 (Debian forky, Debian sid). That is a 4.x release, so it has generation keys and REFRESH, but it predates the security fix in 4.0.4. Check the module source version, not the package version.
 - Security fixes cover 4.x, 3.x and 2.5.x. Versions below 2.5 are unsupported.
 
 ## Documentation

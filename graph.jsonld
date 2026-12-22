@@ -31,7 +31,7 @@
       "primaryImageOfPage": {
         "@id": "https://nginx-modules.github.io/ngx_cache_purge/#og-image"
       },
-      "dateModified": "2026-12-08T06:03:31+02:00"
+      "dateModified": "2026-12-21T14:18:53+02:00"
     },
     {
       "@type": "ImageObject",
@@ -56,7 +56,7 @@
       "programmingLanguage": "C",
       "runtimePlatform": "NGINX",
       "license": "https://opensource.org/licenses/BSD-2-Clause",
-      "version": "4.0.2",
+      "version": "4.0.4",
       "keywords": "NGINX, cache purge, cache invalidation, FastCGI cache, proxy cache, SCGI, uWSGI, REFRESH, generation keys",
       "image": "https://nginx-modules.github.io/ngx_cache_purge/assets/og.jpg",
       "about": {
@@ -481,6 +481,31 @@
       }
     },
     {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.3",
+      "name": "ngx_cache_purge 4.0.3",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.3",
+      "version": "4.0.3",
+      "datePublished": "2026-12-13",
+      "description": "An exact PURGE of a cached upstream error that has no file (an intercepted status or a cached 502 or 504) now clears the entry and answers purged with deleted 0, instead of 500 (#95). Also adds the Gentoo ebuild repository, an NGINX cache configuration guide and a FastCGI separate-location example. The tag's notes say the module source did not change, but the tagged commit changes the PURGE handler.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.4",
+      "name": "ngx_cache_purge 4.0.4",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/releases/tag/4.0.4",
+      "version": "4.0.4",
+      "datePublished": "2026-12-15",
+      "description": "Rejects an empty selector in a generation-key PURGE with 400 empty_selector. Before, an empty cache_purge_key expression could invalidate the whole namespace (GHSA-rgwx-3r9w-p54r). An explicit * or purge_all behaves as before. No shared-memory or configuration migration.",
+      "isPartOf": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#software"
+      },
+      "keywords": "security fix"
+    },
+    {
       "@type": "DefinedTermSet",
       "@id": "https://nginx-modules.github.io/ngx_cache_purge/#directives",
       "name": "ngx_cache_purge directives",
@@ -579,6 +604,9 @@
         },
         {
           "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_selector"
+        },
+        {
+          "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-empty_selector"
         },
         {
           "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-invalid_cursor"
@@ -831,7 +859,7 @@
       "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-purged",
       "name": "purged",
       "termCode": "purged",
-      "description": "HTTP 200. Matching files were deleted synchronously",
+      "description": "HTTP 200. Matching files were deleted synchronously, or a cached upstream error (an entry with no file) was invalidated; deleted counts only unlinked files, so it is 0 in the second case",
       "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
       "inDefinedTermSet": {
         "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
@@ -909,6 +937,17 @@
       "name": "invalid_selector",
       "termCode": "invalid_selector",
       "description": "HTTP 400. Selector exceeds the supported key length",
+      "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
+      "inDefinedTermSet": {
+        "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
+      }
+    },
+    {
+      "@type": "DefinedTerm",
+      "@id": "https://nginx-modules.github.io/ngx_cache_purge/#result-empty_selector",
+      "name": "empty_selector",
+      "termCode": "empty_selector",
+      "description": "HTTP 400. A namespace PURGE selector expanded to an empty string; use * or purge_all to invalidate the whole namespace",
       "url": "https://github.com/nginx-modules/ngx_cache_purge/blob/main/docs/HTTP_RESPONSES.md#result-catalog",
       "inDefinedTermSet": {
         "@id": "https://nginx-modules.github.io/ngx_cache_purge/#cache-purge-codes"
