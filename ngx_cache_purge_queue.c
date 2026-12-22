@@ -1025,7 +1025,7 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_DELETED,
                                 work->ctx.files_deleted);
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_DELETE_ERRORS,
-                                work->ctx.delete_errors);
+                                cleanup ? work->ctx.delete_errors : 0);
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_SCAN_ERRORS,
                                 cleanup ? work->ctx.scan_errors : 0);
     ngx_http_cache_purge_stat_add(item->path, NGX_PURGE_DELETED_BYTES,
