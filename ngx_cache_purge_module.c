@@ -770,8 +770,9 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
      * Queue capacity counts pending and assigned allocations together.
      * Reserve two item/key allowances per credit for slab rounding and
      * variable inline keys/pool names.  Each cache path also reserves its
-     * record/name plus a cache-line-aligned stats slot per process, doubled
-     * for reload metadata.  Round the total to native pages below and keep
+     * record/name, the task of its key index build, which takes no credit,
+     * and a cache-line-aligned stats slot per process, doubled for reload
+     * metadata.  Round the total to native pages below and keep
      * at least NGX_CACHE_PURGE_SHM_MIN_PAGES for slab metadata.
      *
      * This is a conservative native-layout estimate, not a portable bytes-
@@ -804,7 +805,8 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
         bytes = ngx_align(sizeof(ngx_http_cache_purge_stats_t),
                           ngx_max(ngx_cacheline_size, 64)) * NGX_MAX_PROCESSES
                 + ngx_max(ngx_cacheline_size, 64)
-                + sizeof(ngx_http_cache_purge_path_t) + paths[i]->name.len + 1;
+                + sizeof(ngx_http_cache_purge_path_t) + paths[i]->name.len + 1
+                + stride;
         if (bytes > ((size_t) -1 - metadata) / 2) {
             return NGX_CONF_ERROR;
         }

@@ -2205,6 +2205,38 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
        'proxy_no_cache sees the headers that later filters add');
 };
 
+# Waits until the build of cache b, whose directory is a file, sits in its
+# 10 second retry. Its task stays queued until then.
+sub await_build_retry {
+    my ($s) = @_;
+    my ($failures, $since) = (0, time);
+    await(sub {
+        my $n = () = read_file("$s->{root}/error.log")
+                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g;
+        ($failures, $since) = ($n, time) if $n != $failures;
+        $failures && time - $since >= 3 && status($s, '/status-b')->{cache}{pending}{total} == 1
+    }, 'the build of cache b did not reach its 10 second retry', 20);
+}
+
+subtest 'a key index build takes no queue capacity from PURGE or REFRESH' => sub {
+    my $s = start_server('index-admission', strict => 1, index => '1m', cache_b_file => 1,
+                         capacity => 1, workers => 1);
+    warm($s);
+    write_file("$s->{root}/origin/warm", 'changed origin with a distinct entity length');
+    await_build_retry($s);
+    my $build_queued = sub { status($s, '/status-b')->{cache}{pending}{total} == 1 };
+    is(refresh($s, '/cache/warm')->{results}[0]{result}, 'invalidated',
+       'REFRESH publishes its invalidation');
+    ok($build_queued->(), 'REFRESH is admitted while the build is queued');
+    await(sub { my $v = status($s)->{cache}; $v->{pending}{total} == 0 && $v->{active} == 0 },
+          'the namespace sweep did not finish');
+    is(request($s, '/all', 'PURGE')->{status}, 200, 'namespace PURGE succeeds');
+    my $view = namespace_view($s, 'objects');
+    is($view->{baseline}, $view->{serial}, 'the namespace PURGE publishes its generation');
+    ok($build_queued->(), 'PURGE is admitted while the build is queued');
+    stop_server($s);
+};
+
 subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
     my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
     my %old = map { $_ => 1 } live_workers($s);
@@ -2237,13 +2269,7 @@ subtest 'a build queued before a reload waits for the old workers too' => sub {
     my $late = pending_request($s, '/cache/late', 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
-    my ($failures, $since) = (0, time);
-    await(sub {
-        my $n = () = read_file("$s->{root}/error.log")
-                     =~ /"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/g;
-        ($failures, $since) = ($n, time) if $n != $failures;
-        $failures && time - $since >= 3 && status($s, '/status-b')->{cache}{pending}{total} == 1
-    }, 'the build of cache b did not reach its 10 second retry', 20);
+    await_build_retry($s);
     unlink $s->{cache_b} or die $!;
     make_path($s->{cache_b});
     $s->{index} = '2m';

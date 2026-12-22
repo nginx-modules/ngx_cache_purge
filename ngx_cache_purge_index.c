@@ -620,7 +620,6 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t    **ix;
     ngx_uint_t                        i, buildable;
-    ngx_str_t                         build = ngx_string("I");
 
     ix = cmcf->indexes.elts;
 
@@ -630,9 +629,9 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
         ngx_http_cache_purge_index_unlock(ix[i]);
 
         if (buildable) {
-            (void) ngx_http_cache_purge_queue_task(cmcf,
-                                                   &ix[i]->cache->path->name,
-                                                   &build, &cmcf->index_pool);
+            (void) ngx_http_cache_purge_queue_build(cmcf,
+                                                    &ix[i]->cache->path->name,
+                                                    &cmcf->index_pool);
         }
     }
 }

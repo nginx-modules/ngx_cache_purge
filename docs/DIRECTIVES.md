@@ -89,7 +89,7 @@ Minimum: 1
 Context: http
 ```
 
-Maximum number of outstanding tasks across all cache paths. Both pending and assigned tasks consume capacity. Duplicates reuse one allocation; a replay keeps that allocation and credit. Distinct tasks wait for a free credit.
+Maximum number of outstanding tasks across all cache paths. Both pending and assigned tasks consume capacity. Key index builds do not. Duplicates reuse one allocation; a replay keeps that allocation and credit. Distinct tasks wait for a free credit.
 
 The shared zone is created when background processing or a status endpoint is configured. Capacity changes require a restart, even when they round to the same zone size. Reload rejects resizing to retain accepted work. Adding cache roots can also require more zone memory and a restart. Drain pending and active work first when it must complete.
 
@@ -188,7 +188,7 @@ location = /cache_purge_queue_status {
 | `running` | Integer / tasks | Assigned tasks, including those waiting for a pool |
 | `max_size` | Integer / tasks | Capacity for pending plus assigned tasks |
 | `wait_time` | Integer / milliseconds | Oldest pending age; zero when empty |
-| `full` | Boolean | Sampled pending plus assigned count has reached capacity |
+| `full` | Boolean | Sampled pending plus assigned count, without key index builds, has reached capacity |
 
 `cache` describes the cache root selected by this location:
 
@@ -305,7 +305,7 @@ Keeps the key of every cached file in shared memory, one index per cache zone. P
 - Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX.
 - An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message and stops its build.
 
-The directive creates the purge queue zone, so `cache_purge_queue_size` applies to the build task.
+The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH.
 
 ## `cache_purge_namespace`
 

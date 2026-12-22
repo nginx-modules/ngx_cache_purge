@@ -556,17 +556,36 @@ ngx_http_cache_purge_thread_done(ngx_event_t *ev)
 
 /* -- queue operations --------------------------------------------------- */
 
+static ngx_flag_t
+ngx_http_cache_purge_queue_item_build(ngx_http_cache_purge_queue_item_t *item)
+{
+    return item->node.str.data[0] == NGX_CACHE_PURGE_TASK_BUILD;
+}
+
+
+ngx_flag_t
+ngx_http_cache_purge_queue_full(ngx_http_cache_purge_queue_t *queue)
+{
+    return queue->size + queue->running >= queue->max_size + queue->builds;
+}
+
+
 ngx_int_t
-ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
-    ngx_str_t *name, ngx_str_t *lookup, ngx_str_t *pool_name)
+ngx_http_cache_purge_queue_build(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *name, ngx_str_t *pool_name)
 {
     ngx_http_cache_purge_queue_t       *queue;
     ngx_http_cache_purge_queue_item_t  *item;
     ngx_http_cache_purge_path_t        *path;
+    ngx_str_t                          lookup;
+    u_char                             kind;
     uint32_t                           hash;
 
     queue = cmcf->queue;
-    hash = ngx_crc32_short(lookup->data, lookup->len);
+    kind = NGX_CACHE_PURGE_TASK_BUILD;
+    lookup.data = &kind;
+    lookup.len = 1;
+    hash = ngx_crc32_short(lookup.data, lookup.len);
 
     if (!ngx_shmtx_trylock(&queue->shpool->mutex)) {
         return NGX_AGAIN;
@@ -578,19 +597,20 @@ ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
         return NGX_ERROR;
     }
 
-    if (ngx_str_rbtree_lookup(&path->rbtree, lookup, hash) != NULL) {
+    if (ngx_str_rbtree_lookup(&path->rbtree, &lookup, hash) != NULL) {
         ngx_shmtx_unlock(&queue->shpool->mutex);
         return NGX_OK;
     }
 
-    item = ngx_http_cache_purge_queue_item_alloc(queue, path, lookup, hash, 0,
+    item = ngx_http_cache_purge_queue_item_alloc(queue, path, &lookup, hash, 0,
                                                  pool_name, cmcf->protection);
     if (item == NULL) {
         ngx_shmtx_unlock(&queue->shpool->mutex);
-        return NGX_AGAIN;
+        return NGX_ERROR;
     }
 
     ngx_http_cache_purge_queue_item_link(queue, item);
+    queue->builds++;
     ngx_shmtx_unlock(&queue->shpool->mutex);
 
     return NGX_OK;
@@ -628,10 +648,6 @@ ngx_http_cache_purge_queue_item_alloc(ngx_http_cache_purge_queue_t *queue,
 {
     ngx_http_cache_purge_queue_item_t  *item;
     u_char                            *p;
-
-    if (queue->size + queue->running >= queue->max_size) {
-        return NULL;
-    }
 
     item = ngx_slab_calloc_locked(queue->shpool, sizeof(*item) + lookup->len
                                                  + 1 + pool_name->len);
@@ -758,6 +774,10 @@ ngx_http_cache_purge_enqueue(ngx_http_request_t *r,
         return NGX_OK;
     }
 
+    if (ngx_http_cache_purge_queue_full(queue)) {
+        ngx_shmtx_unlock(&queue->shpool->mutex);
+        return NGX_AGAIN;
+    }
     item = ngx_http_cache_purge_queue_item_alloc(queue, path, &lookup_key,
                                                  hash, purge_all,
                                                  &cplcf->thread_pool_name,
@@ -928,7 +948,7 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
                  * core inactive expiry owns their remaining physical cleanup. */
                 work->cursor.started = work->cursor.complete = 1;
             }
-        } else if (item->node.str.data[0] == 'I'
+        } else if (ngx_http_cache_purge_queue_item_build(item)
                    && ngx_http_cache_purge_index_build_begin(&work->ctx)
                       != NGX_OK)
         {
@@ -1030,6 +1050,9 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
                                     item->purge_all);
         queue->size++;
     } else {
+        if (ngx_http_cache_purge_queue_item_build(item)) {
+            queue->builds--;
+        }
         ngx_rbtree_delete(&item->path->rbtree, &item->node.node);
         ngx_slab_free_locked(queue->shpool, item);
     }
@@ -1281,8 +1304,7 @@ ngx_http_cache_purge_queue_status_snapshot(ngx_http_cache_purge_queue_t *queue,
     snap->queue.size = *(volatile ngx_uint_t *) &queue->size;
     snap->queue.running = *(volatile ngx_uint_t *) &queue->running;
     snap->queue.max_size = queue->max_size;
-    snap->queue.full = snap->queue.size + snap->queue.running
-                      >= snap->queue.max_size;
+    snap->queue.full = ngx_http_cache_purge_queue_full(queue);
     oldest = *(volatile ngx_msec_t *) &queue->oldest;
     snap->queue.wait_time = snap->queue.size ? ngx_http_cache_purge_age(oldest) : 0;
     if (path == NULL) {

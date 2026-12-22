@@ -33,7 +33,8 @@
  * last entry; the list stops early and says so instead of failing the reply. */
 #define NGX_CACHE_PURGE_STATUS_NS_MAX        160
 #define NGX_CACHE_PURGE_STATUS_NS_TAIL       48
-#define NGX_CACHE_PURGE_SHM_VERSION          8
+#define NGX_CACHE_PURGE_SHM_VERSION          9
+#define NGX_CACHE_PURGE_TASK_BUILD           'I'
 #define NGX_CACHE_PURGE_REFRESH_BATCH        32
 #define NGX_CACHE_PURGE_REFRESH_BATCH_MAX    256
 #define NGX_CACHE_PURGE_REFRESH_PROBES       16
@@ -197,6 +198,7 @@ struct ngx_http_cache_purge_queue_s {
      */
     ngx_uint_t                          size;
     ngx_uint_t                          running;
+    ngx_uint_t                          builds;
     ngx_msec_t                          oldest;
     ngx_pid_t                           owners[NGX_MAX_PROCESSES];
     uint64_t                            epochs[NGX_MAX_PROCESSES];
@@ -506,8 +508,8 @@ ngx_http_cache_purge_probe_credit(ngx_http_cache_purge_queue_t *queue,
  * Caller must hold queue->shpool->mutex continuously from the duplicate
  * lookup in path->rbtree through ngx_http_cache_purge_queue_item_link().
  * This keeps the lookup, capacity check, allocation, and publication in one
- * critical section: allocation checks queue->size + queue->running against
- * queue->max_size, but does not reserve capacity.
+ * critical section. Allocation does not check capacity: callers admitting a
+ * PURGE check ngx_http_cache_purge_queue_full() first.
  *
  * The caller must check path->rbtree before allocating; allocation does not
  * deduplicate. lookup is 'L' + key (key length <=
@@ -527,13 +529,17 @@ ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_queue_item_t *item);
 ngx_int_t
 ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r);
+ngx_flag_t
+ngx_http_cache_purge_queue_full(ngx_http_cache_purge_queue_t *queue);
 /*
- * Takes queue->shpool->mutex itself. NGX_OK: queued or already queued.
- * NGX_AGAIN: busy or full. NGX_ERROR: unknown cache path.
+ * Takes queue->shpool->mutex itself. A build takes no queue capacity: a path
+ * has at most one, and the zone reserves its memory. NGX_OK: queued or
+ * already queued. NGX_AGAIN: busy. NGX_ERROR: unknown cache path or no
+ * memory.
  */
 ngx_int_t
-ngx_http_cache_purge_queue_task(ngx_http_cache_purge_main_conf_t *cmcf,
-    ngx_str_t *name, ngx_str_t *lookup, ngx_str_t *pool_name);
+ngx_http_cache_purge_queue_build(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *name, ngx_str_t *pool_name);
 ssize_t
 ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path, size_t len);
