@@ -43,7 +43,9 @@ sub cache_header_layout {
 
 sub read_file {
     my ($path) = @_;
-    open my $fh, '<', $path or die "$path: $!";
+    my ($caller_package, $caller_file, $caller_line) = caller;
+    open my $fh, '<', $path
+        or die "$path: $! (called from $caller_file line $caller_line)";
     binmode $fh;
     local $/;
     return <$fh>;
