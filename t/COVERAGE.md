@@ -57,9 +57,11 @@ missing HTTP error cases, protocol-specific Vary/reload failures, REFRESH budget
 and scan-cancellation stress, and dynamic-module loading. For persistence they
 are the real-process trust matrix (root/different-UID, rootless same-UID, daemon
 on/off, single-process, binary upgrade, SIGKILL timing) and the large
-warm-cache restart: native cache-loader recovery time, HIT/MISS behavior and
-origin request amplification during and after a restart are not measured, so
-no statement about origin load at production scale follows from this suite.
+warm-cache restart: the suite does not measure native cache-loader recovery
+time, HIT/MISS behavior or origin request amplification during and after a
+restart, so no statement about origin load at production scale follows from
+it. One manual measurement of a warm restart is quoted in the
+[operations guide](../docs/OPERATIONS.md#origin-load).
 Storage-specific soak and failure testing belongs to the target deployment as
 well.
 
