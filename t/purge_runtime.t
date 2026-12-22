@@ -7,7 +7,7 @@ use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Find qw(find);
 use File::Path qw(make_path);
-use File::Temp qw(tempdir);
+use File::Temp qw(tempdir tempfile);
 use HTTP::Tiny;
 use IO::Socket::INET;
 use JSON::PP qw(decode_json);
@@ -68,6 +68,36 @@ sub write_file {
     binmode $fh;
     print {$fh} $data or die "$path: $!";
     close $fh or die "$path: $!";
+}
+
+sub write_file_atomic {
+    my ($path, $data) = @_;
+    my ($fh, $temporary) = tempfile('.cache-fixture-XXXXXXXX',
+                                    DIR => dirname($path), UNLINK => 0);
+    my $mask = umask;
+
+    binmode $fh;
+    print {$fh} $data or do {
+        my $error = "$!";
+        close $fh;
+        unlink $temporary;
+        die "$temporary: $error";
+    };
+    close $fh or do {
+        my $error = "$!";
+        unlink $temporary;
+        die "$temporary: $error";
+    };
+    chmod(0666 & ~$mask, $temporary) or do {
+        my $error = "$!";
+        unlink $temporary;
+        die "$temporary: $error";
+    };
+    rename $temporary, $path or do {
+        my $error = "$!";
+        unlink $temporary;
+        die "$temporary -> $path: $error";
+    };
 }
 
 # Emulated guests run the same walks many times slower. Their jobs set
@@ -429,7 +459,11 @@ sub classify_generation_file {
 
 sub drain {
     my ($s) = @_;
-    await(sub { my $v = status($s); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
+    await(sub {
+        my $v = status($s);
+        !$v->{cache}{pending}{total} && !$v->{cache}{active}
+            && !$v->{queue}{size} && !$v->{queue}{running};
+    },
           'pending work did not drain', 30, dump_state($s));
 }
 
@@ -728,7 +762,7 @@ sub fixture {
             or die "unsupported native field width: $size";
         substr($prefix, $offset, $size) = pack($template, $value{$field});
     }
-    write_file($path, "$prefix$key\nbody\n");
+    write_file_atomic($path, "$prefix$key\nbody\n");
     return $path;
 }
 
@@ -747,7 +781,7 @@ sub live_workers {
 # quit signal (accept_mutex is off), so a request sent right after the first
 # new-generation reply can still be answered by the old configuration.
 sub reload_server {
-    my ($s, $settle) = @_;
+    my ($s, $settle, $settle_timeout) = @_;
     my %old = map { $_ => 1 } ($settle ? live_workers($s) : ());
     $s->{generation}++;
     write_file("$s->{root}/nginx.conf", config($s));
@@ -756,7 +790,7 @@ sub reload_server {
                 eq $s->{generation} }, 'new generation did not serve a response',
           10, dump_state($s));
     await(sub { !grep { $old{$_} } live_workers($s) },
-          'the previous generation did not exit', 10, dump_state($s)) if $settle;
+          'the previous generation did not exit', $settle_timeout || 10, dump_state($s)) if $settle;
 }
 
 sub nginx_has_rewrite {
@@ -2333,7 +2367,9 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
           'single worker did not expose an active walk between events', 4);
     is(request($s, '/health')->{status}, 200, 'same worker serves HTTP during walk');
     my ($old) = read_file("$s->{root}/error.log") =~ /start worker process (\d+)/;
-    reload_server($s);
+    reload_server($s, 1, 30);
+    await(sub { my $v = status($s); $v->{cache}{files}{deleted} == $files },
+          'active walk was not replayed after reload', 30, dump_state($s));
     drain($s);
     ok(!grep({ -e $_ } @targets), 'active walk completed across reload')
         or dump_state($s)->();
