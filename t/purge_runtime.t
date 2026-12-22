@@ -2206,6 +2206,38 @@ subtest 'path protection, concurrent walks and diagnostics' => sub {
     stop_server($s);
 };
 
+subtest 'exact PURGE preserves a native cache key with an embedded newline' => sub {
+    my $s = start_server('embedded-newline-key', workers => 1,
+                         extra_locations => q{
+        location = /cache/newline-key {
+            proxy_pass http://127.0.0.1:@ORIGIN@/origin/newline-key;
+            proxy_cache a;
+            proxy_cache_key "/cache/item\nsuffix";
+            proxy_cache_valid 200 1h;
+            add_header X-Cache $upstream_cache_status always;
+        }
+        location = /purge-short-key {
+            proxy_cache a;
+            proxy_cache_key /cache/item;
+            proxy_cache_purge PURGE from 127.0.0.1;
+        }
+    });
+
+    # start_server seeds only origin/warm and origin/item.
+    write_file("$s->{root}/origin/newline-key", 'cache fixture newline-key');
+
+    is(request($s, '/cache/newline-key')->{headers}{'x-cache'}, 'MISS',
+       'newline-key response is initially stored');
+    is(request($s, '/cache/newline-key')->{headers}{'x-cache'}, 'HIT',
+       'native entry with embedded newline is reachable');
+    is(request($s, '/purge-short-key', 'PURGE')->{status}, 200,
+       'short exact PURGE completes');
+    is(request($s, '/cache/newline-key')->{headers}{'x-cache'}, 'HIT',
+       'purging the shorter key preserves the longer native cache entry');
+
+    stop_server($s);
+};
+
 for my $pool ($ENV{TEST_NGINX_THREADS} ? (1) : (0)) {
 subtest "batch limit survives traversal continuations, thread pool=$pool" => sub {
     my $s = start_server("batch-$pool", workers => 1, threads => $pool,
