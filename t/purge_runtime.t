@@ -2301,7 +2301,7 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
         $expect->(502)->($s, $uri);
     };
     is($fills->('index-upstream-502', 'proxy_ignore_headers Cache-Control;', 'stored',
-                controlled_origin => 1,
+                controlled_origin => 1, empty_etag => 1,
                 cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
        1, 'stored upstream 502 responses are recorded');
     my $upgrade = sub {
@@ -2355,6 +2355,9 @@ subtest 'a held key index build delays queued cleanup, not admission or publicat
     my $s = start_server('index-held-build', %held);
     my $prefix = warm($s);
     stop_server($s);
+    SKIP: {
+    skip 'this NGINX runs queue tasks in the event loop', 1
+        if read_file("$s->{root}/error.log") =~ /using incremental execution/;
     my $gate = fixture($s, '/cache/gate', $prefix);
     unlink "$s->{root}/error.log";
     POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
@@ -2378,6 +2381,7 @@ subtest 'a held key index build delays queued cleanup, not admission or publicat
     drain($s);
     cmp_ok(status($s)->{cache}{files}{deleted}, '>', 0, 'the cleanup runs after the build');
     stop_server($s);
+    }
 };
 }
 
