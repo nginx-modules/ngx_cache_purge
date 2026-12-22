@@ -129,9 +129,10 @@ The contract is:
   never come back.
 - **Clean shutdowns persist; a forced kill promises nothing.** In a
   foreground master (`daemon off`) and in single-process mode, SIGTERM or
-  SIGQUIT starts a bounded, best-effort early snapshot (about five seconds
-  at most) while workers are still exiting; the final shutdown commits
-  again. With the default `daemon on`, only the final shutdown snapshot
+  SIGQUIT starts a bounded, best-effort early snapshot (at most 50 attempts
+  whose pauses add up to about five seconds) while workers are still
+  exiting; the final shutdown commits again. With the default `daemon on`,
+  only the final shutdown snapshot
   runs. An interrupted or failed snapshot leaves a dirty marker and the
   next start is cold. Recovery from an arbitrary SIGKILL is not promised.
 - **Persistence never stops nginx.** An unavailable or untrusted state
