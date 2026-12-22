@@ -173,7 +173,8 @@ subtest 'bounded traversal and allocation-error cleanup' => sub {
                . "#endif\n"
                . platform_function('open_dir')
                . join("\n", map { function($_) }
-                      qw(walk_name walk_open walk_close walk_step walk))
+                      qw(bucket walk_name walk_open walk_close walk_step
+                         cursor_free walk))
                . fixture('directory_walk_main')
                . ($ENV{TEST_NGINX_NO_LEAK_CHECK} ? fixture('no_leak_check') : ''));
     for my $relative (0, 1) {
@@ -255,8 +256,10 @@ subtest 'pending/running deduplication, admission, metrics and recovery' => sub 
     $code .= join("\n", map { function($_) }
                   qw(path_equal path_length path_find path_get age stats stat_add
                      queue_item_build queue_full queue_item_alloc queue_item_link
-                     recover enqueue
-                     process_queue queue_status_snapshot probe_credit));
+                     recover enqueue));
+    $code .= "#if (NGX_THREADS)\n" . function('shards_post') . "#endif\n";
+    $code .= join("\n", map { function($_) }
+                  qw(process_queue queue_status_snapshot probe_credit));
     $code .= fixture('queue_state_main');
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
     write_file("$tmp/queue.c", $code);

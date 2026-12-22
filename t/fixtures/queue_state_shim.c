@@ -9,7 +9,7 @@ static ngx_pid_t dead_pid;
 ngx_uint_t ngx_cacheline_size = 64;
 ngx_pid_t ngx_pid = 100;
 #if (NGX_THREADS)
-static unsigned posts, reject_post;
+static unsigned posts, reject_post, post_limit;
 #endif
 
 static void test_log(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
@@ -115,6 +115,7 @@ static ngx_int_t test_post(ngx_thread_pool_t *pool, ngx_thread_task_t *task)
 {
     assert(!locked && pool != NULL && !task->event.active);
     posts++;
+    if (post_limit && posts > post_limit) { return NGX_ERROR; }
     if (reject_post) { task->event.active = reject_post == 2; return NGX_ERROR; }
     task->event.active = 1;
     return NGX_OK;

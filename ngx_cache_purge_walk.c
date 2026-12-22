@@ -98,6 +98,17 @@ ngx_http_cache_purge_walk_init(ngx_http_cache_purge_walk_ctx_t *ctx,
     ctx->log = log;
 }
 
+ngx_uint_t
+ngx_http_cache_purge_bucket(u_char *name, size_t len)
+{
+    ngx_int_t  digit;
+
+    digit = ngx_hextoi(name + len - 1, 1);
+
+    return digit == NGX_ERROR ? 1 : (ngx_uint_t) digit + 1;
+}
+
+
 /* Ancestor prefixes stay in one buffer while the walk descends. */
 static ngx_int_t
 ngx_http_cache_purge_walk_name(ngx_http_cache_purge_cursor_t *cursor,
@@ -275,6 +286,12 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
             continue;
         }
 
+        if (ctx->bucket != 0 && frame->parent == NULL
+            && ngx_http_cache_purge_bucket(name, len) != ctx->bucket)
+        {
+            continue;
+        }
+
         if (ngx_http_cache_purge_walk_name(cursor, name, len) != NGX_OK) {
             ctx->scan_errors++;
             goto failed;
@@ -349,11 +366,20 @@ ngx_http_cache_purge_walk(ngx_http_cache_purge_walk_ctx_t *ctx)
     ngx_memzero(&cursor, sizeof(ngx_http_cache_purge_cursor_t));
     cursor.ctx = ctx;
     rc = ngx_http_cache_purge_walk_step(&cursor, 0);
-    if (cursor.path.data != NULL) {
-        ngx_free(cursor.path.data);
-    }
+    ngx_http_cache_purge_cursor_free(&cursor);
 
     return rc;
+}
+
+
+void
+ngx_http_cache_purge_cursor_free(ngx_http_cache_purge_cursor_t *cursor)
+{
+    if (cursor->path.data != NULL) {
+        ngx_free(cursor->path.data);
+        ngx_str_null(&cursor->path);
+        cursor->allocated = 0;
+    }
 }
 
 

@@ -19,6 +19,10 @@ int main(void)
     unsigned i;
 #if (NGX_THREADS)
     ngx_thread_task_t task;
+#if (NGX_THREADS)
+    ngx_http_cache_purge_shard_t shards[NGX_CACHE_PURGE_BUCKETS];
+    ngx_thread_task_t shard_tasks[NGX_CACHE_PURGE_BUCKETS];
+#endif
 #endif
 
     memset(&queue, 0, sizeof(queue));
@@ -127,8 +131,48 @@ int main(void)
     assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_BUSY);
     assert(posts == 2 && !work->cursor.started && !task.event.active);
     reject_post = 0;
+    memset(shards, 0, sizeof(shards));
+    memset(shard_tasks, 0, sizeof(shard_tasks));
+    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        shards[i].task = &shard_tasks[i];
+        shards[i].scan_errors = 7;
+    }
+    work->shards = shards;
+    work->ctx.index = (ngx_http_cache_purge_index_t *) &queue;
+    reject_post = 1;
+    assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_BUSY);
+    assert(posts == 3 && !work->cursor.started && work->shards_running == 0);
+    assert(work->shards_active == 0 && !shard_tasks[0].event.active);
+    reject_post = 0;
+    post_limit = posts + 4;
     assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
-    assert(posts == 3 && task.event.active);
+    assert(posts == 8 && work->cursor.started);
+    assert(work->shards_running == 4 && work->shards_active == 4);
+    assert(shard_tasks[3].event.active && !shard_tasks[4].event.active);
+    for (i = 0; i < 4; i++) {
+        assert(shards[i].cursor.ctx == &shards[i].ctx);
+        assert(shards[i].ctx.index == work->ctx.index && shards[i].scan_errors == 0);
+        shard_tasks[i].event.active = 0;
+    }
+    for (i = 4; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        assert(shards[i].scan_errors == 0);
+    }
+    post_limit = 0;
+    work->cursor.started = 0;
+    work->shards_active = 0;
+    assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
+    assert(work->shards_running == NGX_CACHE_PURGE_BUCKETS && work->bucket == 0);
+    assert(posts == 8 + NGX_CACHE_PURGE_BUCKETS);
+    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        assert(shard_tasks[i].event.active);
+        shard_tasks[i].event.active = 0;
+    }
+    work->cursor.started = 0;
+    work->shards_active = 0;
+    work->shards_running = 0;
+    work->ctx.index = NULL;
+    assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
+    assert(posts == 9 + NGX_CACHE_PURGE_BUCKETS && task.event.active);
     task.event.active = 0;
     work->cursor.started = work->cursor.complete = 1;
     work->pool = NULL;

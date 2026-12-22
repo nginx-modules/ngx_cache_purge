@@ -42,6 +42,12 @@ ngx_http_cache_purge_thread(void *data, ngx_log_t *log);
 #if (NGX_THREADS && !NGX_WIN32)
 static void
 ngx_http_cache_purge_thread_done(ngx_event_t *ev);
+static ngx_int_t
+ngx_http_cache_purge_shards_post(ngx_http_cache_purge_work_t *work);
+static void
+ngx_http_cache_purge_shard_thread(void *data, ngx_log_t *log);
+static void
+ngx_http_cache_purge_shard_done(ngx_event_t *ev);
 #endif
 static ngx_msec_t
 ngx_http_cache_purge_age(ngx_msec_t since);
@@ -314,6 +320,8 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle)
 #if (NGX_THREADS && !NGX_WIN32)
     ngx_core_conf_t                  *ccf;
     ngx_flag_t                       use_threads;
+    ngx_thread_task_t                *task;
+    ngx_uint_t                        i;
 #endif
 
     if (ngx_process != NGX_PROCESS_WORKER
@@ -407,6 +415,25 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle)
         work->task->event.data = cycle;
         work->task->event.log = cycle->log;
     }
+    if (use_threads && work->shards == NULL && cmcf->indexes.nelts != 0) {
+        work->shards = ngx_pcalloc(cycle->pool, NGX_CACHE_PURGE_BUCKETS
+                                   * sizeof(ngx_http_cache_purge_shard_t));
+        if (work->shards == NULL) {
+            return NGX_ERROR;
+        }
+        for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+            task = ngx_thread_task_alloc(cycle->pool, 0);
+            if (task == NULL) {
+                return NGX_ERROR;
+            }
+            task->ctx = &work->shards[i];
+            task->handler = ngx_http_cache_purge_shard_thread;
+            task->event.handler = ngx_http_cache_purge_shard_done;
+            task->event.data = cycle;
+            task->event.log = cycle->log;
+            work->shards[i].task = task;
+        }
+    }
 #endif
 
     ngx_add_timer(&work->event, cmcf->throttle_ms);
@@ -419,6 +446,9 @@ void
 ngx_http_cache_purge_exit_worker(ngx_cycle_t *cycle)
 {
     ngx_http_cache_purge_work_t  *work;
+#if (NGX_THREADS && !NGX_WIN32)
+    ngx_uint_t                    i;
+#endif
 
     work = &ngx_cache_purge_work;
     if (work->event.timer_set) {
@@ -432,7 +462,9 @@ ngx_http_cache_purge_exit_worker(ngx_cycle_t *cycle)
 
 #if (NGX_THREADS && !NGX_WIN32)
     /* A failed core thread exit may leave file I/O in flight. */
-    if (work->task != NULL && work->task->event.active && !work->finished) {
+    if ((work->task != NULL && work->task->event.active && !work->finished)
+        || work->shards_active != 0)
+    {
         return;
     }
     ngx_memory_barrier();
@@ -448,11 +480,12 @@ ngx_http_cache_purge_exit_worker(ngx_cycle_t *cycle)
         work->conf->queue->probes[ngx_cache_purge_slot] = 0;
         ngx_shmtx_unlock(&work->conf->queue->shpool->mutex);
     }
-    if (work->cursor.path.data != NULL) {
-        ngx_free(work->cursor.path.data);
-        ngx_str_null(&work->cursor.path);
-        work->cursor.allocated = 0;
+    ngx_http_cache_purge_cursor_free(&work->cursor);
+#if (NGX_THREADS && !NGX_WIN32)
+    for (i = 0; work->shards != NULL && i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        ngx_http_cache_purge_cursor_free(&work->shards[i].cursor);
     }
+#endif
 }
 
 
@@ -553,6 +586,105 @@ ngx_http_cache_purge_thread_done(ngx_event_t *ev)
         ngx_del_timer(ev);
     }
 
+    ngx_http_cache_purge_background_handler(&work->event);
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_shards_post(ngx_http_cache_purge_work_t *work)
+{
+    ngx_http_cache_purge_shard_t  *shard;
+    ngx_uint_t                     i;
+
+    work->bucket = 0;
+    work->shards_running = 0;
+
+    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        work->shards[i].scan_errors = 0;
+    }
+
+    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        shard = &work->shards[i];
+        shard->ctx = work->ctx;
+        shard->cursor.ctx = &shard->ctx;
+        shard->task->event.complete = 0;
+        (void) ngx_atomic_fetch_add(&work->shards_active, 1);
+
+        if (ngx_thread_task_post(work->pool, shard->task) != NGX_OK) {
+            shard->task->event.active = 0;
+            (void) ngx_atomic_fetch_add(&work->shards_active, -1);
+            break;
+        }
+
+        ngx_add_timer(&shard->task->event, NGX_CACHE_PURGE_QUEUE_TIMEOUT);
+        work->shards_running++;
+    }
+
+    if (work->shards_running == 0) {
+        return NGX_BUSY;
+    }
+
+    work->cursor.started = 1;
+    return NGX_DONE;
+}
+
+
+static void
+ngx_http_cache_purge_shard_thread(void *data, ngx_log_t *log)
+{
+    ngx_http_cache_purge_shard_t  *shard = data;
+    ngx_http_cache_purge_work_t   *work = &ngx_cache_purge_work;
+    ngx_atomic_uint_t              bucket;
+    ngx_int_t                      rc;
+
+    (void) log;
+
+    for ( ;; ) {
+        bucket = ngx_atomic_fetch_add(&work->bucket, 1) + 1;
+        if (bucket > NGX_CACHE_PURGE_BUCKETS) {
+            break;
+        }
+
+        shard->ctx.bucket = bucket;
+        shard->cursor.started = 0;
+        rc = ngx_http_cache_purge_walk_step(&shard->cursor, 0);
+        shard->scan_errors += shard->ctx.scan_errors;
+        if (rc == NGX_ABORT) {
+            break;
+        }
+    }
+
+    ngx_memory_barrier();
+    (void) ngx_atomic_fetch_add(&work->shards_active, -1);
+}
+
+
+static void
+ngx_http_cache_purge_shard_done(ngx_event_t *ev)
+{
+    ngx_http_cache_purge_work_t  *work;
+    ngx_uint_t                    i;
+
+    work = &ngx_cache_purge_work;
+    if (ev->timedout) {
+        ev->timedout = 0;
+        ngx_add_timer(ev, NGX_CACHE_PURGE_QUEUE_TIMEOUT);
+        return;
+    }
+
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+
+    if (--work->shards_running != 0) {
+        return;
+    }
+
+    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        work->ctx.scan_errors += work->shards[i].scan_errors;
+    }
+
+    work->cursor.complete = 1;
     ngx_http_cache_purge_background_handler(&work->event);
 }
 
@@ -974,6 +1106,11 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
     }
 
 #if (NGX_THREADS && !NGX_WIN32)
+    if (!final && work->pool != NULL && !work->cursor.started
+        && work->ctx.index != NULL)
+    {
+        return ngx_http_cache_purge_shards_post(work);
+    }
     if (!final && work->pool != NULL && !work->cursor.started) {
         work->finished = 0;
         work->task->event.complete = 0;
