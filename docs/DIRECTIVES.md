@@ -305,7 +305,7 @@ Keeps the key of every cached file in shared memory, one index per cache zone. P
 - Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX.
 - An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message and stops its build.
 
-The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH.
+The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH, nor the invalidation a namespace PURGE or REFRESH publishes on admission. A worker runs one queue task at a time, though: with one worker, cleanup admitted during a build runs after it, and the files of a wildcard PURGE outside a namespace are served until then.
 
 ## `cache_purge_namespace`
 

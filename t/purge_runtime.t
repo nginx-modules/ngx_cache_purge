@@ -4,7 +4,7 @@ use Test::More;
 use Digest::MD5 qw(md5_hex);
 use Compress::Raw::Zlib qw(crc32);
 use Cwd qw(abs_path);
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use File::Find qw(find);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
@@ -39,6 +39,16 @@ sub cache_header_layout {
     $layout = decode_json(<$pipe>);
     close $pipe or die 'cannot read native cache header layout';
     return $layout;
+}
+
+sub open_gate {
+    my $library = "$base/open-gate.so";
+    return $library if -e $library;
+    my $fixture = dirname(abs_path(__FILE__)) . '/fixtures/open_gate.c';
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', '-O0', '-U_FORTIFY_SOURCE',
+           $fixture, '-o', $library, '-ldl') == 0
+        or die 'cannot compile the open gate';
+    return $library;
 }
 
 sub read_file {
@@ -547,6 +557,13 @@ sub start_server {
         setsid() >= 0 or die "setsid: $!";
         open STDOUT, '>', "$s->{root}/process.log" or die $!;
         open STDERR, '>&', \*STDOUT or die $!;
+        if (my $gate = $s->{gate}) {
+            $ENV{LD_PRELOAD} = open_gate();
+            $ENV{OPEN_GATE_NAME} = $gate;
+            $ENV{OPEN_GATE_FIFO} = "$s->{root}/gate";
+            $ENV{ASAN_OPTIONS} = join ':', grep { length } $ENV{ASAN_OPTIONS} // '',
+                                 'verify_asan_link_order=0';
+        }
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
     }
@@ -2324,6 +2341,40 @@ subtest 'a key index build takes no queue capacity from PURGE or REFRESH' => sub
     ok(build_b_queued($s), 'PURGE is admitted while the build is queued');
     stop_server($s);
 };
+
+SKIP: {
+skip 'the build is held in a thread pool task on Linux', 1
+    unless $^O eq 'linux' && $ENV{TEST_NGINX_THREADS};
+subtest 'a held key index build delays queued cleanup, not admission or publication' => sub {
+    my %held = (strict => 1, index => '1m', capacity => 1, workers => 1, threads => 1);
+    my $s = start_server('index-held-build', %held);
+    my $prefix = warm($s);
+    stop_server($s);
+    my $gate = fixture($s, '/cache/gate', $prefix);
+    unlink "$s->{root}/error.log";
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    $s = start_server('index-held-build', %held, gate => basename($gate));
+    await(sub { -e "$s->{root}/gate.reached" }, 'the build did not reach the gate');
+    is(status($s)->{cache}{active}, 1, 'the build is the active task of the worker');
+    warm($s);
+    write_file("$s->{root}/origin/warm", 'changed origin with a distinct entity length');
+    is(refresh($s, '/cache/warm')->{results}[0]{result}, 'invalidated',
+       'REFRESH publishes its invalidation during the build');
+    is(request($s, '/all', 'PURGE')->{status}, 200,
+       'a namespace PURGE is admitted during the build');
+    my $view = namespace_view($s, 'objects');
+    is($view->{baseline}, $view->{serial}, 'the namespace PURGE publishes its generation');
+    my $v = status($s);
+    cmp_ok($v->{cache}{pending}{total}, '>', 0, 'their cleanup waits behind the build');
+    is($v->{cache}{files}{deleted}, 0, 'no cleanup runs during the build');
+    open my $release, '>', "$s->{root}/gate" or die $!;
+    close $release or die $!;
+    cmp_ok(index_built($s, 'a'), '>=', 2, 'the build completes once released');
+    drain($s);
+    cmp_ok(status($s)->{cache}{files}{deleted}, '>', 0, 'the cleanup runs after the build');
+    stop_server($s);
+};
+}
 
 subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
     my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
