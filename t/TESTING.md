@@ -410,7 +410,7 @@ Build, runtime and release jobs live in `.github/workflows/build-test-release.ym
 | `build-compatibility` | Docker, Ubuntu 24.04 | GCC/Clang, strict debug/release compilation, native and runtime suites, selected thread builds |
 | `sanitizer` | Docker, NGINX 1.31.11 | ASan/UBSan, pooled and incremental modes, 16 workers/16384 files |
 | `memory-leak-test` | Docker, NGINX 1.31.11 | Valgrind-instrumented memory suite, code PRs and extended runs |
-| `native-macos` | macOS 15, NGINX 1.31.11 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
+| `native-macos` | macOS 26, NGINX 1.31.11 | Clang build, native helpers without the GNU ld `--wrap` and Linux lock fixtures, runtime suite without the namespace subtests |
 | `native-windows` | Windows 2022, MSVC x64/x86, NGINX 1.31.11 | Native build and `windows_runtime.ps1` HTTP/filesystem checks, graceful reload, second shutdown and forced-stop restart |
 | `static-analysis` | Docker | Cppcheck |
 | `semgrep-analysis` | Container | C/security/secrets rules |
