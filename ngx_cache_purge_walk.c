@@ -731,7 +731,8 @@ ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
     if (len != 0) {
         if (ctx->cache != NULL) {
             /* Exact keys retain case and end at the next newline. */
-            if (ctx->key_buffer[ctx->key_len] != '\n'
+            if (ctx->entry_key_len != ctx->key_len
+                || ctx->key_buffer[ctx->key_len] != '\n'
                 || ngx_memcmp(ctx->key_buffer, ctx->key_partial,
                               ctx->key_len) != 0)
             {
