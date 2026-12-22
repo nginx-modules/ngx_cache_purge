@@ -176,6 +176,11 @@ pre code { font-size: inherit; color: inherit; background: none; border: 0; padd
 .tbl tbody tr:last-child > * { border-bottom: 1px solid var(--rule); }
 /* Directive names must never break inside an identifier: wrap at spaces only. */
 .tbl-dir code { display: block; width: fit-content; max-width: 100%; margin: 2px 0; white-space: normal; overflow-wrap: normal; word-break: normal; }
+code.nb { white-space: nowrap; overflow-wrap: normal; }
+.tbl-dir code.nb { white-space: normal; }
+/* Result codes are identifiers: never break them inside a word. The first two columns shrink to their content and the meaning column takes the rest. */
+.tbl-codes tbody th, .tbl-codes td[data-label="code"] { width: 1%; white-space: nowrap; }
+.tbl-codes td[data-label="code"] code { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
 .tbl-dir tbody th { min-width: 19rem; font-weight: 600; }
 .tbl-dir tbody th .dim { display: block; margin-top: 6px; font-weight: 400; }
 .tbl-dir tbody th .dim code { display: inline; font-size: .95em; }
