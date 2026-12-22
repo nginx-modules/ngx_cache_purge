@@ -382,7 +382,7 @@ ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
 
     u = r->upstream;
     if (r->cache == NULL || u == NULL || !u->cacheable || r->cached
-        || u->upgrade || !u->buffering
+        || r->cache->error || u->upgrade || !u->buffering
         || r->cache->file_cache == NULL || r->cache->keys.nelts == 0)
     {
         return 0;

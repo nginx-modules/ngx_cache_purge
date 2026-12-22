@@ -2231,14 +2231,23 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     my $fills = sub {
         my ($name, $settings, $path, %options) = @_;
         my $get = delete $options{get} || $expect->(200);
+        my $first = delete $options{first};
         my $files = delete $options{files} || 'stored';
         my $s = start_server($name, index => $small_index, index_full => 1,
                              cache_settings => $settings, %options);
         is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
         make_path("$s->{root}/origin/$files/$pad");
-        for (my $i = 0; $i < $long_entries && !index_full($s); $i++) {
-            write_file("$s->{root}/origin/$files/$pad/$i", "object $i\n");
-            $get->($s, "/cache/$path/$pad/$i");
+        my @uris = map {
+            write_file("$s->{root}/origin/$files/$pad/$_", "object $_\n");
+            "/cache/$path/$pad/$_"
+        } 0 .. $long_entries - 1;
+        if ($first) {
+            $first->($s, $_) for @uris;
+            ok(!index_full($s), "$name: the first responses are not recorded");
+            sleep 2;
+        }
+        for (my $i = 0; $i < @uris && !index_full($s); $i++) {
+            $get->($s, $uris[$i]);
         }
         my $filled = index_full($s) ? 1 : 0;
         stop_server($s);
@@ -2258,6 +2267,21 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     is($fills->('index-accel-unbuffered', '', 'accel', files => 'accel',
                 extra_locations => 'location /origin/accel/ { add_header X-Accel-Buffering no; }'),
        0, 'responses with X-Accel-Buffering: no are not recorded');
+    my $refused = sub {
+        my ($valid) = @_;
+        return 'location ~ ^/refused(/.*)$ { proxy_pass http://127.0.0.1:1; '
+               . "proxy_cache a; proxy_cache_key /cache\$1; proxy_cache_valid 502 $valid; }";
+    };
+    is($fills->('index-upstream-error', '', 'stored', get => $expect->(502, '/refused/'),
+                extra_locations => $refused->('1h')),
+       0, 'cached upstream errors without a file are not recorded');
+    is($fills->('index-upstream-error-renewed', '', 'stored',
+                first => $expect->(502, '/refused/'), extra_locations => $refused->('1s')),
+       1, 'responses stored once a cached upstream error expires are recorded');
+    is($fills->('index-upstream-502', '', 'bad', files => 'bad', get => $expect->(502),
+                cache_valid => 'proxy_cache_valid 502 1h;',
+                extra_locations => 'location /origin/bad/ { return 502 "bad\n"; }'),
+       1, 'stored upstream 502 responses are recorded');
     my $upgrade = sub {
         my ($s, $uri) = @_;
         write_file("$s->{root}/get-status", '101');
