@@ -500,7 +500,10 @@ ngx_http_cache_purge_index_build_visit(void *data, ngx_str_t *path)
 }
 
 
-/* Processes older than the zone store files without recording them. */
+/*
+ * Processes older than the zone store files without recording them. A PID
+ * reused before a check keeps the build waiting until that process exits.
+ */
 static ngx_uint_t
 ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh)
@@ -518,7 +521,7 @@ ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
     sh->writers_checked = ngx_time();
 
     for (i = 0, n = 0; i < sh->nwriters; i++) {
-        if (ngx_http_cache_purge_process_running(sh->writers[i])) {
+        if (ngx_http_cache_purge_process_alive(sh->writers[i])) {
             sh->writers[n++] = sh->writers[i];
         }
     }

@@ -130,22 +130,4 @@ ngx_http_cache_purge_upgrade_master(void)
     return 0;
 }
 
-
-static ngx_inline ngx_uint_t
-ngx_http_cache_purge_process_running(ngx_pid_t pid)
-{
-    HANDLE      process;
-    ngx_uint_t  running;
-
-    process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (process == NULL) {
-        return GetLastError() == ERROR_ACCESS_DENIED;
-    }
-
-    running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-    CloseHandle(process);
-
-    return running;
-}
-
 #endif
