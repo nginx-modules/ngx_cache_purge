@@ -4,7 +4,7 @@ use Test::More;
 use Digest::MD5 qw(md5_hex);
 use Compress::Raw::Zlib qw(crc32);
 use Cwd qw(abs_path);
-use File::Basename qw(dirname);
+use File::Basename qw(basename dirname);
 use File::Find qw(find);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
@@ -39,6 +39,16 @@ sub cache_header_layout {
     $layout = decode_json(<$pipe>);
     close $pipe or die 'cannot read native cache header layout';
     return $layout;
+}
+
+sub open_gate {
+    my $library = "$base/open-gate.so";
+    return $library if -e $library;
+    my $fixture = dirname(abs_path(__FILE__)) . '/fixtures/open_gate.c';
+    system(shellwords($ENV{CC} || 'cc'), '-shared', '-fPIC', '-O0', '-U_FORTIFY_SOURCE',
+           $fixture, '-o', $library, '-ldl') == 0
+        or die 'cannot compile the open gate';
+    return $library;
 }
 
 sub read_file {
@@ -79,6 +89,8 @@ sub config {
     my $static_location = $s->{static_location} || '';
     my $log_level = $s->{log_level} || 'notice';
     my $cache_settings = $s->{cache_settings} || '';
+    my $cache_valid = exists $s->{cache_valid} ? $s->{cache_valid}
+        : 'proxy_cache_valid 200 1h;';
     my $count = $s->{workers} || $workers;
     my $pool = $s->{threads} ? 'thread_pool cleanup threads=2 max_queue=1;' : '';
     my $selection = $s->{threads} ? 'cache_purge_thread_pool cleanup;' : '';
@@ -117,6 +129,7 @@ sub config {
         sprintf "\ncache_purge_namespace %s%02d 128k %s/purge-state;", 'n' x 30, $_, $s->{root}
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
+    my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -220,6 +233,7 @@ http {
     cache_purge_batch_size $s->{batch};
     cache_purge_throttle_ms $s->{throttle};
     cache_purge_vary_aware on;
+    $index
     $response
     $legacy
     server {
@@ -243,7 +257,7 @@ http {
             $class_pre_read
             proxy_cache a;
             proxy_cache_key $key;
-            proxy_cache_valid 200 1h;
+            $cache_valid
             $cache_settings
             add_header X-Cache \$upstream_cache_status always;
         }
@@ -379,8 +393,8 @@ sub classify_generation_file {
 }
 
 sub drain {
-    my ($s) = @_;
-    await(sub { my $v = status($s); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
+    my ($s, $uri) = @_;
+    await(sub { my $v = status($s, $uri); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
           'pending work did not drain', 30);
 }
 
@@ -463,7 +477,7 @@ sub start_origin {
                 if ($body_block) {
                     print {$client} substr($body, 0, 65536);
                     write_file("$s->{root}/body-started", $request);
-                    my $until = time + 15;
+                    my $until = time + ($s->{body_hold} || 15);
                     sleep 0.005 until -f "$s->{root}/body-release" || time >= $until;
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
@@ -521,7 +535,12 @@ sub start_server {
         make_path(dirname($s->{cache}), "$s->{cache}.real");
         symlink "$s->{cache}.real", $s->{cache} or die $!;
     }
-    make_path($s->{cache}, $s->{cache_b}, "$s->{root}/origin", "$s->{root}/logs");
+    make_path($s->{cache}, "$s->{root}/origin", "$s->{root}/logs");
+    if ($s->{cache_b_file}) {
+        write_file($s->{cache_b}, 'not a cache directory');
+    } else {
+        make_path($s->{cache_b});
+    }
     write_file("$s->{root}/health", 'ready');
     write_file("$s->{root}/origin/$_", "cache fixture $_") for qw(warm item);
     start_origin($s) if $s->{controlled_origin};
@@ -538,6 +557,13 @@ sub start_server {
         setsid() >= 0 or die "setsid: $!";
         open STDOUT, '>', "$s->{root}/process.log" or die $!;
         open STDERR, '>&', \*STDOUT or die $!;
+        if (my $gate = $s->{gate}) {
+            $ENV{LD_PRELOAD} = open_gate();
+            $ENV{OPEN_GATE_NAME} = $gate;
+            $ENV{OPEN_GATE_FIFO} = "$s->{root}/gate";
+            $ENV{ASAN_OPTIONS} = join ':', grep { length } $ENV{ASAN_OPTIONS} // '',
+                                 'verify_asan_link_order=0';
+        }
         exec $nginx, '-g', '', '-p', "$s->{root}/",
              '-c', "$s->{root}/nginx.conf" or POSIX::_exit(127);
     }
@@ -606,6 +632,17 @@ sub stop_server {
     if ($s->{scan_root_fault}) {
         @severe = grep {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
+        } @severe;
+    }
+    if ($s->{index_full}) {
+        my $full = index_full_log();
+        @severe = grep { !/\[crit\].*ngx_cache_purge: $full/ } @severe;
+    }
+    if ($s->{cache_b_file}) {
+        my $failure = cache_b_failure_log($s);
+        @severe = grep {
+            !/\[crit\].*ngx_cache_purge: .* $failure/
+            && !/\[crit\].*ngx_cache_purge: key index of cache "b" is not built/
         } @severe;
     }
     if ($s->{class_rejected}) {
@@ -2103,6 +2140,301 @@ subtest 'PR72: every walk skips descendant links and accepts a linked root' => s
         }
         stop_server($s);
     }
+};
+
+# Eight pages for each of the two cache zones, the smallest index allowed,
+# and a file count that fills it at any page size and pointer width.
+my $page_size = POSIX::sysconf(POSIX::_SC_PAGESIZE);
+my $small_index = 16 * $page_size;
+my $full_files = 1024 * $page_size / 4096;
+
+sub index_built {
+    my ($s, $zone) = @_;
+    my $entries;
+    await(sub {
+        ($entries) = read_file("$s->{root}/error.log")
+                     =~ /key index of cache "\Q$zone\E" built with (\d+) entries/;
+        defined $entries;
+    }, "key index of cache $zone was not built", 20);
+    return $entries;
+}
+
+sub index_full_log { qr/key index of cache "a" is full/ }
+
+sub index_full {
+    my ($s) = @_;
+    return read_file("$s->{root}/error.log") =~ index_full_log();
+}
+
+sub cache_b_failure_log {
+    my ($s) = @_;
+    return qr/"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/;
+}
+
+sub cache_b_failures {
+    my ($s) = @_;
+    my $failure = cache_b_failure_log($s);
+    return scalar(() = read_file("$s->{root}/error.log") =~ /$failure/g);
+}
+
+sub build_b_queued {
+    my ($s) = @_;
+    return status($s, '/status-b')->{cache}{pending}{total} == 1;
+}
+
+# Holds a response in a worker so that it outlives a reload.
+sub hold_old_worker {
+    my ($s) = @_;
+    my %workers = map { $_ => 1 } live_workers($s);
+    write_file("$s->{root}/body-block", '');
+    my $socket = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    return { socket => $socket, workers => \%workers };
+}
+
+sub release_old_worker {
+    my ($s, $held) = @_;
+    write_file("$s->{root}/body-release", '');
+    like(finish_request($held->{socket}), qr/^HTTP\/1\.1 200 /,
+         'the old worker completes the response');
+    await(sub { !grep { $held->{workers}{$_} } live_workers($s) },
+          'the old workers did not exit', 20);
+}
+
+subtest 'the key index is built from the cache directory' => sub {
+    my $s = start_server('index-build', index => '1m', background => 0);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
+    my $stray = fixture($s, '/cache/indexed/stray', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-build', index => '1m', background => 0);
+    is(index_built($s, 'a'), 1 + @targets,
+       'the build indexes the files at their own paths');
+    is(request($s, '/cache/indexed/*', 'PURGE')->{status}, 200,
+       'wildcard still answered by the walk');
+    ok(!grep({ -e $_ } @targets, $stray), 'the walk deletes every match');
+    stop_server($s);
+};
+
+subtest 'a full key index stops its build' => sub {
+    my $s = start_server('index-full', index => $small_index, index_full => 1);
+    my $prefix = warm($s);
+    stop_server($s);
+    fixture($s, "/cache/full/$_", $prefix) for 1 .. $full_files;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-full', index => $small_index, index_full => 1);
+    await(sub { index_full($s) }, 'the index did not run full', 20);
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
+           'a full index is not reported as built');
+    stop_server($s);
+};
+
+subtest 'only responses that are stored are recorded in the key index' => sub {
+    # Keys of about 500 bytes take 1024-byte entries, so few requests fill the
+    # index. Each request opens two connections, and macOS has 16K ports.
+    my $pad = join '/', ('k' x 240) x 2;
+    my $long_entries = 2 * $small_index / 1024;
+    my $expect = sub {
+        my ($want, $via) = @_;
+        return sub {
+            my ($s, $uri) = @_;
+            $uri = "$via$uri" if defined $via;
+            my $status = request($s, $uri)->{status};
+            die "GET $uri returned $status" if $status != $want;
+        };
+    };
+    my $fills = sub {
+        my ($name, $settings, $path, %options) = @_;
+        my $get = delete $options{get} || $expect->(200);
+        my $first = delete $options{first};
+        my $files = delete $options{files} || 'stored';
+        my $s = start_server($name, index => $small_index, index_full => 1,
+                             cache_settings => $settings, %options);
+        is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
+        make_path("$s->{root}/origin/$files/$pad");
+        my @uris = map {
+            write_file("$s->{root}/origin/$files/$pad/$_", "object $_\n");
+            "/cache/$path/$pad/$_"
+        } 0 .. $long_entries - 1;
+        if ($first) {
+            $first->($s, $_) for @uris;
+            ok(!index_full($s), "$name: the first responses are not recorded");
+            sleep 2;
+        }
+        for (my $i = 0; $i < @uris && !index_full($s); $i++) {
+            $get->($s, $uris[$i]);
+        }
+        my $filled = index_full($s) ? 1 : 0;
+        stop_server($s);
+        return $filled;
+    };
+    is($fills->('index-no-cache-off', 'proxy_no_cache 0;', 'stored'), 1,
+       'stored responses fill the index');
+    is($fills->('index-no-cache-on', 'proxy_no_cache 1;', 'stored'), 0,
+       'responses excluded by proxy_no_cache are not recorded');
+    is($fills->('index-no-valid', '', 'stored', cache_valid => ''), 0,
+       'responses without a cache validity are not recorded');
+    is($fills->('index-no-cache-header',
+                'add_header X-No-Store 1; proxy_no_cache $sent_http_x_no_store;', 'stored'), 0,
+       'proxy_no_cache sees the headers that later filters add');
+    is($fills->('index-unbuffered', 'proxy_buffering off;', 'stored'), 0,
+       'responses with proxy_buffering off are not recorded');
+    is($fills->('index-accel-unbuffered', '', 'accel', files => 'accel',
+                extra_locations => 'location /origin/accel/ { add_header X-Accel-Buffering no; }'),
+       0, 'responses with X-Accel-Buffering: no are not recorded');
+    my $refused = sub {
+        my ($valid) = @_;
+        return 'location /refused { proxy_pass http://127.0.0.1:1; '
+               . "proxy_cache a; proxy_cache_key \$arg_key; proxy_cache_valid 502 $valid; }";
+    };
+    is($fills->('index-upstream-error', '', 'stored', get => $expect->(502, '/refused?key='),
+                extra_locations => $refused->('1h')),
+       0, 'cached upstream errors without a file are not recorded');
+    is($fills->('index-upstream-error-renewed', '', 'stored',
+                first => $expect->(502, '/refused?key='), extra_locations => $refused->('1s')),
+       1, 'responses stored once a cached upstream error expires are recorded');
+    my $bad_gateway = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/get-status", '502');
+        $expect->(502)->($s, $uri);
+    };
+    is($fills->('index-upstream-502', 'proxy_ignore_headers Cache-Control;', 'stored',
+                controlled_origin => 1, empty_etag => 1,
+                cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
+       1, 'stored upstream 502 responses are recorded');
+    my $upgrade = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/get-status", '101');
+        finish_request(pending_request($s, $uri, 'GET', undef,
+                                       { Upgrade => 'test', Connection => 'Upgrade' }));
+    };
+    is($fills->('index-upgrade',
+                'proxy_cache_valid any 1h; proxy_ignore_headers Cache-Control; '
+                . 'proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; '
+                . 'proxy_set_header Connection upgrade;', 'stored',
+                controlled_origin => 1, get => $upgrade), 0,
+       'upgraded responses are not recorded');
+};
+
+# Waits until the build of cache b, whose directory is a file, sits in its
+# 10 second retry. Its task stays queued until then.
+sub await_build_retry {
+    my ($s) = @_;
+    my ($failures, $since) = (0, time);
+    await(sub {
+        my $n = cache_b_failures($s);
+        ($failures, $since) = ($n, time) if $n != $failures;
+        $failures && time - $since >= 3 && build_b_queued($s)
+    }, 'the build of cache b did not reach its 10 second retry', 20);
+}
+
+subtest 'a key index build takes no queue capacity from PURGE or REFRESH' => sub {
+    my $s = start_server('index-admission', strict => 1, index => '1m', cache_b_file => 1,
+                         capacity => 1, workers => 1);
+    warm($s);
+    write_file("$s->{root}/origin/warm", 'changed origin with a distinct entity length');
+    await_build_retry($s);
+    is(refresh($s, '/cache/warm')->{results}[0]{result}, 'invalidated',
+       'REFRESH publishes its invalidation');
+    ok(build_b_queued($s), 'REFRESH is admitted while the build is queued');
+    drain($s);
+    is(request($s, '/all', 'PURGE')->{status}, 200, 'namespace PURGE succeeds');
+    my $view = namespace_view($s, 'objects');
+    is($view->{baseline}, $view->{serial}, 'the namespace PURGE publishes its generation');
+    ok(build_b_queued($s), 'PURGE is admitted while the build is queued');
+    stop_server($s);
+};
+
+SKIP: {
+skip 'the build is held in a thread pool task on Linux', 1
+    unless $^O eq 'linux' && $ENV{TEST_NGINX_THREADS};
+subtest 'a held key index build delays queued cleanup, not admission or publication' => sub {
+    my %held = (strict => 1, index => '1m', capacity => 1, workers => 1, threads => 1);
+    my $s = start_server('index-held-build', %held);
+    my $prefix = warm($s);
+    stop_server($s);
+    SKIP: {
+    skip 'this NGINX runs queue tasks in the event loop', 1
+        if read_file("$s->{root}/error.log") =~ /using incremental execution/;
+    my $gate = fixture($s, '/cache/gate', $prefix);
+    unlink "$s->{root}/error.log";
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    $s = start_server('index-held-build', %held, gate => basename($gate));
+    await(sub { -e "$s->{root}/gate.reached" }, 'the build did not reach the gate');
+    is(status($s)->{cache}{active}, 1, 'the build is the active task of the worker');
+    warm($s);
+    write_file("$s->{root}/origin/warm", 'changed origin with a distinct entity length');
+    is(refresh($s, '/cache/warm')->{results}[0]{result}, 'invalidated',
+       'REFRESH publishes its invalidation during the build');
+    is(request($s, '/all', 'PURGE')->{status}, 200,
+       'a namespace PURGE is admitted during the build');
+    my $view = namespace_view($s, 'objects');
+    is($view->{baseline}, $view->{serial}, 'the namespace PURGE publishes its generation');
+    my $v = status($s);
+    cmp_ok($v->{cache}{pending}{total}, '>', 0, 'their cleanup waits behind the build');
+    is($v->{cache}{files}{deleted}, 0, 'no cleanup runs during the build');
+    open my $release, '>', "$s->{root}/gate" or die $!;
+    close $release or die $!;
+    cmp_ok(index_built($s, 'a'), '>=', 2, 'the build completes once released');
+    drain($s);
+    cmp_ok(status($s)->{cache}{files}{deleted}, '>', 0, 'the cleanup runs after the build');
+    stop_server($s);
+    }
+};
+}
+
+subtest 'a reload that adds the key index builds it after the old workers exit' => sub {
+    my $s = start_server('index-reload-late', controlled_origin => 1, body_hold => 120);
+    my $held = hold_old_worker($s);
+    $s->{index} = '1m';
+    reload_server($s);
+    like(read_file("$s->{root}/error.log"),
+         qr/key index of cache "a" is built once the \d+ processes started before it have exited/,
+         'the reload reports the processes it waits for');
+    sleep 2;
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "a" built/,
+           'the index is not built while an old worker still writes');
+    release_old_worker($s, $held);
+    is(index_built($s, 'a'), 1, 'the build indexes the file the old worker stored');
+    stop_server($s);
+};
+
+subtest 'a build queued before a reload waits for the old workers too' => sub {
+    my $s = start_server('index-reload-queued', index => '1m', cache_b_file => 1,
+                         controlled_origin => 1, body_hold => 120);
+    my $held = hold_old_worker($s);
+    await_build_retry($s);
+    unlink $s->{cache_b} or die $!;
+    make_path($s->{cache_b});
+    $s->{index} = '2m';
+    reload_server($s);
+    ok(build_b_queued($s), 'the retry is still queued');
+    drain($s, '/status-b');
+    unlike(read_file("$s->{root}/error.log"), qr/key index of cache "b" built/,
+           'the queued build does not run while an old worker still writes');
+    release_old_worker($s, $held);
+    is(index_built($s, 'b'), 0, 'the index of cache b is built afterwards');
+    stop_server($s);
+};
+
+subtest 'an unreadable cache directory fails the index build once' => sub {
+    my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "b" is not built, \d+ files or directories could not be read/ },
+          'the failed build was not reported', 30);
+    my $walks = cache_b_failures($s);
+    cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
+    sleep 3;
+    is(cache_b_failures($s), $walks, 'the failed build is not retried');
+    my $cleanup = status($s, '/status-b')->{cache}{cleanup};
+    is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
+              'the failed build is not counted as failed cleanup');
+    unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
+           'the failed build does not ask for another PURGE');
+    is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
+    stop_server($s);
 };
 
 subtest 'path protection, concurrent walks and diagnostics' => sub {

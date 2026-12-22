@@ -84,6 +84,12 @@ ngx_int_t ngx_http_cache_purge_generation_invalidate(
     return NGX_OK;
 }
 
+static ngx_int_t ngx_http_cache_purge_index_build_begin(
+    ngx_http_cache_purge_main_conf_t *cmcf, ngx_http_cache_purge_walk_ctx_t *ctx)
+{ (void) cmcf; (void) ctx; assert(!locked); return NGX_DECLINED; }
+static void ngx_http_cache_purge_index_build_end(
+    ngx_http_cache_purge_walk_ctx_t *ctx, ngx_flag_t complete)
+{ (void) ctx; (void) complete; assert(!locked); }
 static void ngx_http_cache_purge_walk_init(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *root,
     ngx_http_cache_purge_protection_t *protection, ngx_array_t *paths,

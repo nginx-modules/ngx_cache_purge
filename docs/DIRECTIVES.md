@@ -89,7 +89,7 @@ Minimum: 1
 Context: http
 ```
 
-Maximum number of outstanding tasks across all cache paths. Both pending and assigned tasks consume capacity. Duplicates reuse one allocation; a replay keeps that allocation and credit. Distinct tasks wait for a free credit.
+Maximum number of outstanding tasks across all cache paths. Both pending and assigned tasks consume capacity. Key index builds do not. Duplicates reuse one allocation; a replay keeps that allocation and credit. Distinct tasks wait for a free credit.
 
 The shared zone is created when background processing or a status endpoint is configured. Capacity changes require a restart, even when they round to the same zone size. Reload rejects resizing to retain accepted work. Adding cache roots can also require more zone memory and a restart. Drain pending and active work first when it must complete.
 
@@ -188,7 +188,7 @@ location = /cache_purge_queue_status {
 | `running` | Integer / tasks | Assigned tasks, including those waiting for a pool |
 | `max_size` | Integer / tasks | Capacity for pending plus assigned tasks |
 | `wait_time` | Integer / milliseconds | Oldest pending age; zero when empty |
-| `full` | Boolean | Sampled pending plus assigned count has reached capacity |
+| `full` | Boolean | Sampled pending plus assigned count, without key index builds, has reached capacity |
 
 `cache` describes the cache root selected by this location:
 
@@ -287,6 +287,25 @@ When `on`, a successful exact-key purge walks the cache directory after deleting
 Disabled by default because each exact purge adds a full directory walk. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
 
 Generation invalidation covers every representation of the logical key without this option.
+
+## `cache_purge_index`
+
+```
+Syntax:  cache_purge_index <size> [<zone>=<size> ...];
+Default: -
+Context: http
+```
+
+Keeps the key of every cached file in shared memory, one index per cache zone. Purges do not use it yet: they walk the cache directory as without it.
+
+`<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 60 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
+
+- A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use.
+- After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index unless it changes its size. A reload that adds or resizes it builds it once the processes from before the reload have exited; purges walk the directory until then.
+- Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX.
+- An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message and stops its build.
+
+The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH, nor the invalidation a namespace PURGE or REFRESH publishes on admission. A worker runs one queue task at a time, though: with one worker, cleanup admitted during a build runs after it, and the files of a wildcard PURGE outside a namespace are served until then.
 
 ## `cache_purge_namespace`
 

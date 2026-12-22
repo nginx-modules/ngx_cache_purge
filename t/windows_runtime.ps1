@@ -12,6 +12,7 @@ $root = (New-Item -ItemType Directory (Join-Path $OutputDirectory ([guid]::NewGu
 $prefix = $root.Replace('\', '/') + '/'
 $cache = $prefix + 'cache'
 $process = $null
+$stall = $null
 $failure = $null
 $timer = [Diagnostics.Stopwatch]::StartNew()
 Start-Transcript -Path (Join-Path $OutputDirectory 'runtime.log') | Out-Null
@@ -49,6 +50,53 @@ function Nginx-Signal([string] $Signal) {
     if ($LASTEXITCODE -ne 0) { throw "nginx -s $Signal failed: $LASTEXITCODE" }
 }
 
+function Configure([string] $Generation, [string] $Index = '') {
+    [IO.File]::WriteAllText($configPath,
+        $configuration.Replace('__GENERATION__', $Generation).Replace('__INDEX__', $Index))
+}
+
+function Reload([string] $Generation, [string] $Index = '') {
+    Configure $Generation $Index
+    Nginx-Signal 'reload'
+    Wait-Until { (Request '/status').Headers['X-Generation'] -eq $Generation } `
+        "Reload $Generation did not activate the new configuration"
+}
+
+# nginx keeps the log open for writing.
+function Read-Log {
+    $stream = [IO.File]::Open((Join-Path $root 'logs/error.log'), 'Open', 'Read', 'ReadWrite, Delete')
+    try { [IO.StreamReader]::new($stream).ReadToEnd() } finally { $stream.Dispose() }
+}
+
+function Index-Builds {
+    [regex]::Matches((Read-Log), 'key index of cache "a" built with (\d+) entries') |
+        ForEach-Object { [int] $_.Groups[1].Value }
+}
+
+# A response held by the stalled upstream keeps its worker alive across a reload.
+function Hold-Worker {
+    $client = [Net.Sockets.TcpClient]::new('127.0.0.1', $port)
+    $bytes = [Text.Encoding]::ASCII.GetBytes("GET /stall HTTP/1.0`r`nHost: localhost`r`n`r`n")
+    $client.GetStream().Write($bytes, 0, $bytes.Length)
+    $accept = $stall.AcceptTcpClientAsync()
+    if (-not $accept.Wait(5000)) { throw 'The held request did not reach the stalled upstream' }
+    @{ Client = $client; Upstream = $accept.Result }
+}
+
+function Release-Worker($Held) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.0 200 OK`r`nContent-Length: 2`r`n`r`nok")
+    $Held.Upstream.GetStream().Write($bytes, 0, $bytes.Length)
+    $Held.Upstream.Close()
+    $response = [IO.StreamReader]::new($Held.Client.GetStream()).ReadToEnd()
+    $Held.Client.Close()
+    Assert-True ($response -match '^HTTP/1\.1 200 ') 'The old worker completes the held response'
+}
+
+function Cache-Files {
+    @(Get-ChildItem (Join-Path $root 'cache-real') -File -Recurse |
+        Where-Object { $_.Name -match '^[0-9a-f]{32}$' -and $_.DirectoryName -notlike '*spool*' }).Count
+}
+
 try {
     foreach ($directory in @('conf', 'logs', 'origin', 'cache-real', 'cache-real/spool', 'outside')) {
         New-Item -ItemType Directory -Force (Join-Path $root $directory) | Out-Null
@@ -69,6 +117,8 @@ try {
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
     $listener.Stop()
+    $stall = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $stall.Start()
     # Status resolution must normalize case, separators and trailing slashes.
     $statusPath = $cache.ToUpperInvariant().Replace('/', '\').Replace('\', '\\') + '///'
     $configuration = @'
@@ -88,6 +138,7 @@ http {
     cache_purge_batch_size 2;
     cache_purge_throttle_ms 10ms;
     cache_purge_response_type json;
+    __INDEX__
     server {
         listen 127.0.0.1:__PORT__;
         root "__ROOT__";
@@ -139,6 +190,10 @@ http {
             proxy_cache_key $uri;
             proxy_cache_purge PURGE from 192.0.2.1;
         }
+        location = /stall {
+            proxy_pass http://127.0.0.1:__STALL_PORT__;
+            proxy_read_timeout 60s;
+        }
         location /status {
             cache_purge_queue_status "__STATUS_PATH__";
             add_header X-Generation __GENERATION__ always;
@@ -157,9 +212,9 @@ http {
     }
 }
 '@
-    $configuration = $configuration.Replace('__ROOT__', $prefix).Replace('__PORT__', "$port").Replace('__STATUS_PATH__', $statusPath)
+    $configuration = $configuration.Replace('__ROOT__', $prefix).Replace('__PORT__', "$port").Replace('__STATUS_PATH__', $statusPath).Replace('__STALL_PORT__', "$($stall.LocalEndpoint.Port)")
     $configPath = Join-Path $root 'conf/nginx.conf'
-    [IO.File]::WriteAllText($configPath, $configuration.Replace('__GENERATION__', '1'))
+    Configure '1'
     & $Nginx -p $prefix -c conf/nginx.conf -t
     if ($LASTEXITCODE -ne 0) { throw 'nginx configuration check failed' }
     $process = Start-Process -FilePath $Nginx -WorkingDirectory $root `
@@ -227,15 +282,31 @@ http {
     $deleted = $state.cache.files.deleted
     Assert-True ($state.cache.logical.invalidations -eq 1) 'Logical invalidations have a separate counter'
 
-    [IO.File]::WriteAllText($configPath, $configuration.Replace('__GENERATION__', '2'))
-    Nginx-Signal 'reload'
-    Wait-Until { (Request '/status').Headers['X-Generation'] -eq '2' } 'Reload did not activate the new configuration'
+    Reload '2'
     $state = (Request '/status').Content | ConvertFrom-Json
     Assert-True ($state.cache.files.deleted -eq $deleted) 'Counters survive reload'
     Assert-True ((Request '/strict/item').Headers['X-Cache'] -eq 'HIT') 'Reload preserves generation state'
     Request '/cache/item' | Out-Null
     Assert-True ((Request '/cache/*' 'PURGE').StatusCode -eq 202) 'Queue accepts work after reload'
     Drain-Queue
+
+    Request '/cache/item' | Out-Null
+    Reload '3' 'cache_purge_index 1m;'
+    Wait-Until { @(Index-Builds).Count -eq 1 } 'The key index was not built'
+    # Windows reopens the named mapping while a worker that had the index holds it.
+    $held = Hold-Worker
+    Reload '4'
+    Request '/cache/other' | Out-Null
+    Assert-True ((Request '/cache/other').Headers['X-Cache'] -eq 'HIT') 'A worker without the index stores a response'
+    Reload '5' 'cache_purge_index 1m;'
+    Release-Worker $held
+    Wait-Until { @(Index-Builds).Count -eq 2 } 'A key index reopened from an older mapping was not built again'
+    Assert-True ((Index-Builds)[1] -eq (Cache-Files)) 'The rebuilt key index holds every cache file'
+    $held = Hold-Worker
+    Reload '6' 'cache_purge_index 2m;'
+    Release-Worker $held
+    Wait-Until { @(Index-Builds).Count -eq 3 } 'A resized key index was not built while an older mapping was held'
+    Assert-True ((Index-Builds)[2] -eq (Cache-Files)) 'The resized key index holds every cache file'
     Nginx-Signal 'quit'
     Assert-True ($process.WaitForExit(15000)) 'Graceful shutdown completes'
     $log = [IO.File]::ReadAllText((Join-Path $root 'logs/error.log'))
@@ -244,6 +315,7 @@ http {
     $failure = $_
     Write-Host ($_ | Out-String)
 } finally {
+    if ($stall) { $stall.Stop() }
     if ($process -and -not $process.HasExited) {
         try { Nginx-Signal 'stop' } catch { Write-Warning $_ }
         if (-not $process.WaitForExit(5000)) {

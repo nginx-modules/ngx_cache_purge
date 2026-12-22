@@ -40,6 +40,7 @@ if [ "$HTTP_UWSGI" = "YES" ]; then
 fi
 
 CACHE_PURGE_SRCS="$ngx_addon_dir/ngx_cache_purge_handler.c \
+                  $ngx_addon_dir/ngx_cache_purge_index.c \
                   $ngx_addon_dir/ngx_cache_purge_invalidation.c \
                   $ngx_addon_dir/ngx_cache_purge_module.c \
                   $ngx_addon_dir/ngx_cache_purge_queue.c \
@@ -54,14 +55,14 @@ CACHE_PURGE_DEPS="$ngx_addon_dir/ngx_cache_purge.h \
 
 # auto/module supports static and dynamic registration since NGINX 1.9.11.
 if [ -n "$ngx_module_link" ]; then
-    ngx_module_type=HTTP
+    ngx_module_type=HTTP_FILTER
     ngx_module_name="$ngx_addon_name"
     ngx_module_srcs="$CACHE_PURGE_SRCS"
     ngx_module_deps="$CACHE_PURGE_DEPS"
     ngx_module_libs=""
     . auto/module
 else
-    HTTP_MODULES="$HTTP_MODULES $ngx_addon_name"
+    HTTP_FILTER_MODULES="$HTTP_FILTER_MODULES $ngx_addon_name"
     NGX_ADDON_SRCS="$NGX_ADDON_SRCS $CACHE_PURGE_SRCS"
     NGX_ADDON_DEPS="$NGX_ADDON_DEPS $CACHE_PURGE_DEPS"
 fi

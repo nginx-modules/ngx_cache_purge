@@ -21,6 +21,7 @@
  */
 #define NGX_CACHE_PURGE_THROTTLE_MS_DEFAULT  10  /* milliseconds */
 #define NGX_CACHE_PURGE_KEY_MAX_LEN          512
+#define NGX_CACHE_PURGE_INDEX_KEY_MAX        (NGX_CACHE_PURGE_KEY_MAX_LEN - 1)
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX        8192
 #define NGX_CACHE_PURGE_STATUS_BODY_MAX      8192
 
@@ -32,7 +33,9 @@
  * last entry; the list stops early and says so instead of failing the reply. */
 #define NGX_CACHE_PURGE_STATUS_NS_MAX        160
 #define NGX_CACHE_PURGE_STATUS_NS_TAIL       48
-#define NGX_CACHE_PURGE_SHM_VERSION          8
+#define NGX_CACHE_PURGE_SHM_VERSION          9
+#define NGX_CACHE_PURGE_TASK_BUILD           'I'
+#define NGX_CACHE_PURGE_THREAD_POOL          "default"
 #define NGX_CACHE_PURGE_REFRESH_BATCH        32
 #define NGX_CACHE_PURGE_REFRESH_BATCH_MAX    256
 #define NGX_CACHE_PURGE_REFRESH_PROBES       16
@@ -78,6 +81,7 @@ typedef struct ngx_http_cache_purge_main_conf_s
 typedef struct ngx_http_cache_purge_path_s       ngx_http_cache_purge_path_t;
 typedef struct ngx_http_cache_purge_protection_s
     ngx_http_cache_purge_protection_t;
+typedef struct ngx_http_cache_purge_index_s      ngx_http_cache_purge_index_t;
 
 
 /* One wire contract for every module-owned administrative response. */
@@ -195,6 +199,7 @@ struct ngx_http_cache_purge_queue_s {
      */
     ngx_uint_t                          size;
     ngx_uint_t                          running;
+    ngx_uint_t                          builds;
     ngx_msec_t                          oldest;
     ngx_pid_t                           owners[NGX_MAX_PROCESSES];
     uint64_t                            epochs[NGX_MAX_PROCESSES];
@@ -244,6 +249,10 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                         namespaces;
     ngx_array_t                        *paths;
     ngx_http_cache_purge_protection_t  *protection;
+    size_t                              index_size;
+    ngx_array_t                         index_shares;
+    ngx_array_t                         indexes;
+    ngx_str_t                           index_pool;
 };
 
 typedef struct {
@@ -315,7 +324,10 @@ typedef struct {
     ngx_log_t                          *log;
     ngx_dir_t                          *parent_dir;
     ngx_http_cache_purge_namespace_t   *namespace;
-    void                            (*visit)(void *ctx, ngx_str_t *path);
+    ngx_http_cache_purge_index_t       *index;
+    /* Replaces deletion. NGX_ABORT stops the walk; parent_dir is valid
+     * only during the call. */
+    ngx_int_t                       (*visit)(void *ctx, ngx_str_t *path);
     /* Exact Vary matching also invalidates native cache nodes. */
     ngx_http_file_cache_t  *cache;
 } ngx_http_cache_purge_walk_ctx_t;
@@ -456,6 +468,26 @@ ngx_http_cache_purge_traffic_class_commit(ngx_http_cache_purge_main_conf_t *cmcf
     ngx_log_t *log);
 ngx_int_t
 ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle);
+/*
+ * build_begin() runs on an initialized walk context: NGX_OK sets ctx->index
+ * and ctx->visit, NGX_DECLINED means skip the walk. build_end() runs once,
+ * when the task will not replay. These and tick() take the index mutex; never
+ * call them with queue->shpool->mutex held.
+ */
+void
+ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
+    ngx_flag_t complete);
+ngx_int_t
+ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_http_cache_purge_walk_ctx_t *ctx);
+char *
+ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+ngx_int_t
+ngx_http_cache_purge_index_init(ngx_conf_t *cf,
+    ngx_http_cache_purge_main_conf_t *cmcf);
+void
+ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t
@@ -477,13 +509,13 @@ ngx_http_cache_purge_probe_credit(ngx_http_cache_purge_queue_t *queue,
  * Caller must hold queue->shpool->mutex continuously from the duplicate
  * lookup in path->rbtree through ngx_http_cache_purge_queue_item_link().
  * This keeps the lookup, capacity check, allocation, and publication in one
- * critical section: allocation checks queue->size + queue->running against
- * queue->max_size, but does not reserve capacity.
+ * critical section. Allocation does not check capacity: callers admitting a
+ * PURGE check ngx_http_cache_purge_queue_full() first.
  *
  * The caller must check path->rbtree before allocating; allocation does not
  * deduplicate. lookup is 'L' + key (key length <=
- * NGX_CACHE_PURGE_KEY_MAX_LEN) or 'G' + namespace name. hash is
- * ngx_crc32_short(lookup->data, lookup->len).
+ * NGX_CACHE_PURGE_KEY_MAX_LEN), 'G' + namespace name, or 'I' for a key
+ * index build. hash is ngx_crc32_short(lookup->data, lookup->len).
  *
  * If allocation succeeds but linking is skipped, free the item with
  * ngx_slab_free_locked() before releasing the zone mutex.
@@ -498,6 +530,17 @@ ngx_http_cache_purge_queue_item_link(ngx_http_cache_purge_queue_t *queue,
     ngx_http_cache_purge_queue_item_t *item);
 ngx_int_t
 ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r);
+ngx_flag_t
+ngx_http_cache_purge_queue_full(ngx_http_cache_purge_queue_t *queue);
+/*
+ * Takes queue->shpool->mutex itself. A build takes no queue capacity: a path
+ * has at most one, and the zone reserves its memory. NGX_OK: queued or
+ * already queued. NGX_AGAIN: busy. NGX_ERROR: unknown cache path or no
+ * memory.
+ */
+ngx_int_t
+ngx_http_cache_purge_queue_build(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *name, ngx_str_t *pool_name);
 ssize_t
 ngx_http_cache_purge_read_key(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path, size_t len);
