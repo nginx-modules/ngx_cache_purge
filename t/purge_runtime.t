@@ -2223,6 +2223,9 @@ subtest 'exact PURGE preserves a native cache key with an embedded newline' => s
         }
     });
 
+    # start_server seeds only origin/warm and origin/item.
+    write_file("$s->{root}/origin/newline-key", 'cache fixture newline-key');
+
     is(request($s, '/cache/newline-key')->{headers}{'x-cache'}, 'MISS',
        'newline-key response is initially stored');
     is(request($s, '/cache/newline-key')->{headers}{'x-cache'}, 'HIT',
