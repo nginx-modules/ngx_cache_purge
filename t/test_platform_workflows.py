@@ -30,8 +30,29 @@ class PlatformWorkflowTest(unittest.TestCase):
                           'pull_request_target', 'workflow_run',
                           'workflow_call', 'self-hosted'):
             self.assertNotIn(forbidden, workflow)
-        self.assertEqual(set(re.findall(r'runs-on: (.*)', workflow)),
-                         {'ubuntu-24.04'})
+        # Fixed GitHub-hosted labels only: the dispatch flag selects between
+        # them and never reaches runs-on as text.
+        hosts = set(re.findall(r'runs-on: (.*)', workflow))
+        self.assertIn('ubuntu-24.04', hosts)
+        self.assertLessEqual(hosts, {
+            'ubuntu-24.04',
+            "&vm_runner ${{ inputs.arm64_host && matrix.arch == 'aarch64' && "
+            "'ubuntu-24.04-arm' || 'ubuntu-24.04' }}",
+            '*vm_runner',
+        })
+        self.assertEqual(workflow.count('runs-on: *vm_runner'), 2)
+        self.assertRegex(
+            workflow,
+            r'(?ms)^      arm64_host:\n.*?^        default: false$',
+        )
+        self.assertIn(
+            'group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arm64_host || false }}',
+            workflow,
+        )
+        self.assertNotRegex(
+            workflow,
+            r'(?m)^[ \t]*- \{release: .*arch: powerpc64',
+        )
 
     def test_vm_step_is_pinned_restricted_and_last(self):
         jobs = re.split(r'(?m)^  (?=[\w-]+:$)',
@@ -55,6 +76,67 @@ class PlatformWorkflowTest(unittest.TestCase):
                           r"\$\{\{ matrix\.sync \|\| 'rsync' \}\})$")
                 for method in re.findall(r'\bsync: *([^\s$},]+)', job):
                     self.assertIn(method, ('rsync', 'scp'))
+
+    def test_labeler_uses_allowed_event_and_skips_fork_writes(self):
+        workflow = code(WORKFLOWS / 'labeler.yml')
+        self.assertIn(
+            "\n  pull_request:\n    types: [opened, reopened, synchronize]\n",
+            workflow,
+        )
+        self.assertNotIn('pull_request_target', workflow)
+        self.assertIn(
+            "\n    if: github.event.pull_request.head.repo.full_name == github.repository\n",
+            workflow,
+        )
+        self.assertIn("\n  contents: read\n  issues: write\n  pull-requests: write\n",
+                      workflow)
+        self.assertRegex(
+            workflow,
+            r'(?m)^        uses: srvaroa/labeler@[0-9a-f]{40}(?:\s+#.*)?$',
+        )
+        self.assertIn('use_local_config: false', workflow)
+        self.assertNotIn('actions/checkout', workflow)
+
+    def test_pvs_studio_runs_only_where_its_environment_deploys(self):
+        workflow = code(WORKFLOWS / 'pvs-studio.yml')
+        push = re.search(r'(?m)^  push:\n    branches: \[(.*)\]$', workflow)
+        self.assertIsNotNone(push)
+        self.assertEqual([b.strip(" '") for b in push.group(1).split(',')],
+                         ['main', 'releases/**'])
+        gate = re.search(r'(?m)^    if: >-\n((?:      .*\n)+)', workflow)
+        self.assertIsNotNone(gate)
+        normalized_gate = re.sub(r'\s+', ' ', gate.group(1)).strip()
+        self.assertEqual(
+            normalized_gate,
+            "github.ref_type == 'branch' && "
+            "(github.ref_name == 'main' || "
+            "startsWith(github.ref_name, 'releases/')) && "
+            "github.actor != 'dependabot[bot]'",
+        )
+        self.assertIn('\n    environment: PVS-Studio\n', workflow)
+
+    def test_emulated_guests_stretch_the_runtime_waits(self):
+        workflow = code(WORKFLOWS / 'vm.yml')
+        scale = ("${{ matrix.arch == 'x86_64' && '1' "
+                 "|| matrix.arch == 'sparc64' && '8' || '4' }}")
+        self.assertIn('TEST_NGINX_TIME_SCALE: &vm_time_scale ' + scale,
+                      workflow)
+        for name in ('freebsd', 'openbsd', 'netbsd'):
+            job = re.split(r'(?m)^  (?=[\w-]+:$)',
+                           workflow.split(f'\n  {name}:\n')[1])[0]
+            with self.subTest(job=name):
+                if name != 'freebsd':
+                    self.assertIn('TEST_NGINX_TIME_SCALE: *vm_time_scale', job)
+                self.assertIn('\n          envs: TEST_NGINX_TIME_SCALE\n', job)
+
+    def test_omnios_uses_incremental_traversal_only(self):
+        workflow = code(WORKFLOWS / 'vm.yml')
+        job = workflow.split('\n  omnios:\n', 1)[1]
+        self.assertIn('\n      TEST_NGINX_TRAVERSALS: incremental\n', job)
+        self.assertIn('\n          envs: TEST_NGINX_TRAVERSALS\n', job)
+
+        runner = (ROOT / 't/portable_test.sh').read_text()
+        self.assertIn('both|incremental|pooled', runner)
 
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()
