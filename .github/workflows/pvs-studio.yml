@@ -27,10 +27,7 @@ env:
 jobs:
   analyze:
     name: PVS-Studio / NGINX 1.31.11
-    # The PVS-Studio environment holds the license secrets and deploys only
-    # from main and releases/**. Skip other refs, manual runs included,
-    # instead of failing on the environment's branch policy. Dependabot
-    # lacks secrets.
+    # The secrets environment deploys only from these refs; Dependabot has none.
     if: >-
       github.ref_type == 'branch' &&
       (github.ref_name == 'main' || startsWith(github.ref_name, 'releases/')) &&

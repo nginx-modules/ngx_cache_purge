@@ -17,11 +17,6 @@ fail() {
     exit 1
 }
 
-case ${TEST_NGINX_TRAVERSALS:-both} in
-both|incremental|pooled) modes=${TEST_NGINX_TRAVERSALS:-both} ;;
-*) fail 'TEST_NGINX_TRAVERSALS must be both, incremental, or pooled' ;;
-esac
-
 # Repeat the failure lines and the end of a log as a GitHub error annotation,
 # which can be read without opening the job log.
 annotate() {
@@ -46,7 +41,6 @@ if [ "${1:-}" = --build ]; then
     "$cc" --version || fail "compiler not usable: $cc"
     result=0
     for mode in incremental pooled; do
-        [ "$modes" = both ] || [ "$modes" = "$mode" ] || continue
         echo "=== nginx $version, $mode traversal ==="
         mkdir "$base/$mode"
         gzip -dc "nginx-$version.tar.gz" | (cd "$base/$mode" && tar -xf -)
@@ -116,13 +110,9 @@ cp -R . "$base/module"
 chown -R "$user" "$base/module"
 chown "$user" "$base"
 
-# Emulated guests stretch the runtime test's waits; anything but a small
-# positive integer means no stretching.
-case ${TEST_NGINX_TIME_SCALE:-1} in
-[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) scale=${TEST_NGINX_TIME_SCALE:-1} ;;
-*) scale=1 ;;
-esac
+# Quoted into the su command below, so pass digits only.
+scale=$(printf %s "${TEST_NGINX_TIME_SCALE:-}" | tr -cd 0-9)
 
 su "$user" -c "env PATH='$path' HOME='$base/home' TMPDIR=/tmp \
-    TEST_NGINX_TIME_SCALE='$scale' TEST_NGINX_TRAVERSALS='$modes' \
+    TEST_NGINX_TIME_SCALE='$scale' \
     sh '$base/module/t/portable_test.sh' --build '$base' '$version' '$cc'"

@@ -18,9 +18,7 @@ on:
     - cron: '23 5 * * 1'
   workflow_dispatch:
     inputs:
-      # AnyVM runs only aarch64 guests on a Linux ARM64 host, and those
-      # runners have no KVM. Off by default; run both ways to compare
-      # durations.
+      # AnyVM supports only aarch64 guests on ARM64 hosts, without KVM.
       arm64_host:
         description: Run the aarch64 guests on ubuntu-24.04-arm
         type: boolean
@@ -49,8 +47,7 @@ jobs:
     runs-on: &vm_runner ${{ inputs.arm64_host && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     env:
-      # Emulated guests are many times slower than KVM ones; the runtime
-      # test stretches its waits by this factor.
+      # Stretches the runtime test's waits on emulated guests.
       TEST_NGINX_TIME_SCALE: &vm_time_scale ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
@@ -61,8 +58,7 @@ jobs:
           # Emulated without KVM, so slow.
           - {release: '15.1', arch: aarch64}
           - {release: '15.1', arch: riscv64}
-          # The pkg bootstrap repository returns 404 for this image/arch.
-          # Temporarily omit it until the VM image's repository is repaired.
+          # powerpc64 is omitted: its pkg bootstrap repository returns 404.
     steps:
       # Anonymous fetch: no step ever receives the job token. The download runs
       # before any third-party code does.
@@ -91,8 +87,6 @@ jobs:
     runs-on: *vm_runner
     timeout-minutes: 240
     env:
-      # Emulated guests are many times slower than KVM ones; the runtime
-      # test stretches its waits by this factor.
       TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
@@ -119,8 +113,6 @@ jobs:
     runs-on: *vm_runner
     timeout-minutes: 240
     env:
-      # Emulated guests are many times slower than KVM ones; the runtime
-      # test stretches its waits by this factor.
       TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
@@ -170,9 +162,6 @@ jobs:
     name: OmniOS ${{ matrix.release }} x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      # /dev/poll cannot notify NGINX thread-pool completions.
-      TEST_NGINX_TRAVERSALS: incremental
     strategy:
       fail-fast: false
       matrix:
@@ -191,5 +180,4 @@ jobs:
           prepare: |
             pkg install developer/gcc14 developer/build/gnu-make developer/linker \
                 system/header runtime/perl || [ $? -eq 4 ]
-          envs: TEST_NGINX_TRAVERSALS
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' gcc
