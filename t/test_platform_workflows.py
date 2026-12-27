@@ -64,13 +64,22 @@ class PlatformWorkflowTest(unittest.TestCase):
         workflow = code(WORKFLOWS / 'labeler.yml')
         self.assertNotIn('pull_request_target', workflow)
         self.assertNotIn('actions/checkout', workflow)
-        self.assertIn('head.repo.full_name == github.repository', workflow)
+        # Whole lines: an appended "|| ..." must not pass.
+        self.assertIn('\n    if: github.event.pull_request.head.repo.full_name'
+                      ' == github.repository\n', workflow)
+        self.assertIn('\n  contents: read\n  issues: write\n'
+                      '  pull-requests: write\n', workflow)
+        self.assertRegex(workflow, r'uses: srvaroa/labeler@[0-9a-f]{40}\s')
 
     def test_pvs_studio_secrets_stay_on_release_branches(self):
         workflow = code(WORKFLOWS / 'pvs-studio.yml')
         self.assertIn("\n    branches: [ main, 'releases/**' ]\n", workflow)
-        self.assertIn("(github.ref_name == 'main' || "
-                      "startsWith(github.ref_name, 'releases/'))", workflow)
+        self.assertIn("\n    if: >-\n"
+                      "      github.ref_type == 'branch' &&\n"
+                      "      (github.ref_name == 'main' || "
+                      "startsWith(github.ref_name, 'releases/')) &&\n"
+                      "      github.actor != 'dependabot[bot]'\n"
+                      "    runs-on:", workflow)
 
     def test_nginx_version_matches_ci_mainline(self):
         matrix = (ROOT / 't/ci_matrix.pl').read_text()

@@ -111,7 +111,8 @@ chown -R "$user" "$base/module"
 chown "$user" "$base"
 
 # Quoted into the su command below, so pass digits only.
-scale=$(printf %s "${TEST_NGINX_TIME_SCALE:-}" | tr -cd 0-9)
+scale=${TEST_NGINX_TIME_SCALE:-1}
+case $scale in *[!0-9]*) scale=1 ;; esac
 
 su "$user" -c "env PATH='$path' HOME='$base/home' TMPDIR=/tmp \
     TEST_NGINX_TIME_SCALE='$scale' \

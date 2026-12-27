@@ -2189,7 +2189,9 @@ subtest 'path protection, concurrent walks and diagnostics' => sub {
        'long prefix rejected');
     my $prefix = warm($s);
     my @protected = (fixture($s, '/cache/batch0/protected', $prefix, "$s->{temp}/nested"));
-    for my $name ('0000000123', ('a' x 32) . '.0000000123') {
+    # The cache loader deletes a bare temp name unless it is under "temp".
+    make_path("$s->{cache}/temp");
+    for my $name ('temp/0000000123', ('a' x 32) . '.0000000123') {
         my $path = "$s->{cache}/$name";
         write_file($path, 'in-flight response');
         push @protected, $path;
