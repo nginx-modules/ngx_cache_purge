@@ -110,6 +110,7 @@ sub config {
     # X-Class header, class_map from the User-Agent, or an upstream response
     # header in the class_upstream regression case.
     my $class_conf = '';
+    my $http_extra = $s->{http_extra} || '';
     my $class_pre_read = $s->{class_upstream}
         ? 'proxy_set_header X-Traffic-Class-Probe $upstream_http_x_traffic_class;' : '';
     my $origin_class_header = $s->{class_upstream}
@@ -239,6 +240,7 @@ http {
     access_log off;
     $selection
     $class_conf
+    $http_extra
     $namespace
     $gateway_http
     client_body_temp_path $s->{root}/client-temp;
@@ -696,6 +698,63 @@ sub warm {
     return substr($bytes, 0, $offset + 6);
 }
 
+# A servable cache entry (a 200 response) under an arbitrary binary key, the way
+# a version without the quarantine filter would have stored it.  $prefix is a
+# native header prefix taken from a real entry (see warm()), so valid_sec is
+# in the future and the entry is fresh.
+sub stored_response {
+    my ($s, $key, $prefix, $body) = @_;
+    my $digest = md5_hex($key);
+    my $directory = "$s->{cache}/" . substr($digest, -1) . '/' . substr($digest, -3, 2);
+    make_path($directory);
+    my $headers = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                . 'Content-Length: ' . length($body) . "\r\n\r\n";
+    my $native = cache_header_layout();
+    my $start = length($prefix) + length($key) + 1;
+    my %value = (crc32 => crc32($key), header_start => $start,
+                 body_start => $start + length($headers), etag_len => 0, vary_len => 0);
+    for my $field (keys %value) {
+        my ($offset, $size) = @{$native->{fields}{$field}};
+        my $template = {1 => 'C', 2 => 'S', 4 => 'L', 8 => 'Q'}->{$size}
+            or die "unsupported native field width: $size";
+        substr($prefix, $offset, $size) = pack($template, $value{$field});
+    }
+    write_file("$directory/$digest", "$prefix$key\n$headers$body");
+    return "$directory/$digest";
+}
+
+# A request whose cache key is the raw body, as a location with
+# "proxy_cache_key $request_body" builds it.
+sub body_key_location {
+    return <<'LOC';
+        location = /body/ {
+            proxy_pass http://127.0.0.1:@ORIGIN@/origin/warm;
+            proxy_method GET;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_methods POST;
+            proxy_cache_key $request_body;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache $upstream_cache_status always;
+        }
+LOC
+}
+
+sub post_body {
+    my ($s, $body) = @_;
+    return $http->request('POST', "http://127.0.0.1:$s->{port}/body/",
+                          { content => $body,
+                            headers => { 'Content-Type' => 'application/octet-stream' } });
+}
+
+# Keys of 8 KB do not fit the default buffers; build with
+# -DNGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1 the quarantine key falls
+# back to the per-worker buffer, the double-fault case.
+my $big_keys = 'proxy_buffer_size 16k; proxy_buffers 8 16k; proxy_busy_buffers_size 32k;';
+my $fault_build = qx{"$nginx" -V 2>&1} =~ /NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1/ ? 1 : 0;
+
 sub fixture {
     my ($s, $key, $prefix, $directory) = @_;
     my $digest = md5_hex($key);
@@ -963,6 +1022,402 @@ subtest 'strict empty selector never widens to the namespace' => sub {
     is($view->{baseline}, $view->{serial}, 'the literal * raises the baseline to the serial');
     is(request($s, '/cache/warm')->{headers}{'x-cache'}, 'MISS', 'the literal * invalidates cached entries');
     is(request($s, '/all', 'PURGE')->{status}, 200, 'purge_all still selects the whole namespace');
+    stop_server($s);
+};
+
+subtest 'an unusable cache key is served uncached and never shares an entry' => sub {
+    # A failed $cache_purge_key must not expand to an empty native key: every
+    # such request would share one cache entry that no PURGE can reach.
+    my $s = start_server('oversize-key', strict => 1, workers => 1, background => 0,
+                         logical_key => '$request_uri', cache_settings => $big_keys,
+                         extra_locations => 'large_client_header_buffers 4 16k;');
+    my $uri = sub { my ($n) = @_; return '/cache/warm?p=' . ('x' x ($n - length('/cache/warm?p='))) };
+    my $log = sub { return read_file("$s->{root}/error.log") };
+    my $max = 8096;
+    # The logical key is the request URI: exactly the limit is cached.
+    my $edge = $uri->($max);
+    await(sub { (request($s, $edge)->{headers}{'x-cache'} || '') eq 'HIT' },
+          'a key of exactly the maximum length is cached');
+    my @before = cached_entries($s);
+    is(scalar @before, 1, 'one entry at the limit');
+    like($before[0][1], qr/^p4:objects:\d{10}:[0-9a-f]{16}:/, 'the entry carries the generation envelope');
+    # One byte more: served, never stored, never shared.
+    my $over_a = $uri->($max + 1);
+    my $over_b = $over_a;
+    substr($over_b, -1) = 'y';
+    for my $round (1 .. 2) {
+        for my $over ($over_a, $over_b) {
+            my $r = request($s, $over);
+            is($r->{status}, 200, 'oversized logical key is still served');
+            is($r->{content}, 'cache fixture warm', 'served from the origin, not from another entry');
+            isnt($r->{headers}{'x-cache'}, 'HIT', 'oversized logical key is never a cache hit');
+        }
+    }
+    is(scalar(cached_entries($s)), scalar(@before), 'oversized responses are not stored');
+    is(scalar(grep { $_->[1] !~ /^p4:objects:/ } cached_entries($s)), 0,
+       'every stored native key is a generation key');
+    is(scalar(() = $log->() =~ /logical key for namespace "objects" exceeds 8096 bytes/g), 1,
+       'the failure is logged, once per minute');
+    # PURGE keeps rejecting the unusable selector as before.
+    my $purge = request($s, $over_a, 'PURGE');
+    is($purge->{status}, 400, 'oversized PURGE selector is a client error');
+    is($purge->{headers}{'cache-purge-code'}, 'invalid_selector', 'oversized PURGE selector code');
+    is(request($s, $edge)->{headers}{'x-cache'}, 'HIT', 'a rejected selector invalidates nothing');
+    stop_server($s);
+
+    # The same sink guard covers a location that uses the variable without a
+    # binding (a legacy server with no namespace at all, as in issue #99).
+    my $u = start_server('unbound-key', strict => 0, workers => 1, background => 0,
+                         extra_locations => <<"LOC");
+        location /unbound/ {
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+        location /raw/ {
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$arg_k;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    # An ordinary key of another location is not mistaken for a quarantine key,
+    # even when it looks like the textual start of one.
+    request($u, '/raw/warm?k=p4::!1.1');
+    is(request($u, '/raw/warm?k=p4::!1.1')->{headers}{'x-cache'}, 'HIT',
+       'a plain key that spells a quarantine prefix is cached normally');
+    for my $round (1 .. 2) {
+        for my $name (qw(warm item)) {
+            my $r = request($u, "/unbound/$name");
+            is($r->{status}, 200, "unbound $name is served");
+            is($r->{content}, "cache fixture $name", "unbound $name is not answered with another URI's body");
+            isnt($r->{headers}{'x-cache'}, 'HIT', "unbound $name is never a cache hit");
+        }
+    }
+    is(scalar(grep { $_->[1] ne 'p4::!1.1' } cached_entries($u)), 0,
+       'an unbound $cache_purge_key stores nothing');
+    like(read_file("$u->{root}/error.log"),
+         qr/\$cache_purge_key is used in a location without "cache_purge_key"/,
+         'the misconfiguration is logged');
+    stop_server($u);
+};
+
+subtest 'a quarantined key holds for every upstream protocol and does not outlive an internal redirect' => sub {
+    for my $protocol (qw(fastcgi scgi uwsgi)) {
+        my $s = start_server("quarantine-$protocol", strict => 1, workers => 1,
+                             gateway => $protocol, controlled_origin => 1, background => 0,
+                             logical_key => '$request_uri', cache_settings => $big_keys,
+                             extra_locations => 'large_client_header_buffers 4 16k;');
+        my $over = "/gateway/" . ('x' x 8200);
+        for (1 .. 2) {
+            my $r = request($s, $over);
+            is($r->{status}, 200, "$protocol: oversized key is still served");
+            like($r->{content}, qr/\Q$protocol\E origin content/, "$protocol: served from the origin");
+            isnt($r->{headers}{'x-cache'}, 'HIT', "$protocol: oversized key is never a hit");
+        }
+        my @stored;
+        find(sub { push @stored, $File::Find::name if -f $_ && /^[0-9a-f]{32}$/ },
+             "$s->{root}/gateway-cache");
+        is(scalar @stored, 0, "$protocol: nothing is stored for the quarantined key");
+        stop_server($s);
+    }
+    # The first location fails to build its key, an error_page sends the request
+    # to a location whose key is valid: that response must be cached again.
+    my $s = start_server('quarantine-redirect', strict => 1, workers => 1, background => 0,
+                         extra_locations => <<"LOC");
+        large_client_header_buffers 4 16k;
+        location /big/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/missing;
+            proxy_intercept_errors on;
+            error_page 404 = /good/x;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid 200 1h;
+        }
+        location /big2/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/missing;
+            proxy_intercept_errors on;
+            error_page 404 = /legacy/x;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid 200 1h;
+        }
+        location = /legacy/x {
+            internal;
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/warm;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$uri;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+        location = /good/x {
+            internal;
+            cache_purge_key objects "fixed";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/warm;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    my $over = '/big/' . ('x' x 8200);
+    is(request($s, $over)->{headers}{'x-cache'}, 'MISS', 'redirected request is fetched');
+    await(sub { (request($s, $over)->{headers}{'x-cache'} || '') eq 'HIT' },
+          'a valid key after a failed one is cached again');
+    my @entries = cached_entries($s);
+    is(scalar(grep { $_->[1] =~ /^p4:objects:\d{10}:[0-9a-f]{16}:fixed$/ } @entries), 1,
+       'the valid key was stored');
+    is(scalar(grep { $_->[1] !~ /^p4:objects:/ } @entries), 0, 'no quarantine key was stored');
+    # The redirect target does not use $cache_purge_key at all: the failure
+    # before the redirect must not leak into its cache decision.
+    my $over2 = '/big2/' . ('x' x 8200);
+    is(request($s, $over2)->{headers}{'x-cache'}, 'MISS', 'legacy-key redirect target is fetched');
+    await(sub { (request($s, $over2)->{headers}{'x-cache'} || '') eq 'HIT' },
+          'an ordinary native key after a failed $cache_purge_key is cached');
+    is(scalar(grep { $_->[1] eq '/legacy/x' } cached_entries($s)), 1, 'the ordinary key was stored');
+    is(scalar(grep { $_->[1] !~ m{^(?:p4:objects:|/legacy/x$)} } cached_entries($s)), 0,
+       'no quarantine key was stored');
+    stop_server($s);
+};
+
+subtest 'a key expression that wraps $cache_purge_key is never stored when the key is unusable' => sub {
+    # "$scheme$cache_purge_key" does not start with the quarantine value, and
+    # the verdict must not depend on per-request state either: with
+    # -DNGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1 the quarantine key falls
+    # back to the per-worker buffer, which is the double-fault case.
+    note($fault_build ? 'quarantine allocation fault build: per-worker buffer fallback'
+                      : 'normal build: per-request quarantine key');
+    my $s = start_server('wrapped-key', strict => 1, workers => 1, background => 0,
+                         cache_settings => $big_keys, extra_locations => <<"LOC");
+        large_client_header_buffers 4 16k;
+        location /wrap/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key "\$scheme\$cache_purge_key";
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    my $short = '/wrap/warm';
+    request($s, $short);
+    await(sub { (request($s, $short)->{headers}{'x-cache'} || '') eq 'HIT' },
+          'a usable wrapped key is cached');
+    my $stored = scalar(cached_entries($s));
+    is($stored, 1, 'the usable wrapped key was stored');
+    my ($entry) = cached_entries($s);
+    like($entry->[1], qr/^httpp4:objects:\d{10}:[0-9a-f]{16}:/, 'the wrapped key carries the generation envelope');
+    my @over = map { '/wrap/warm?p=' . ($_ x 8200) } qw(x y);
+    for my $round (1 .. 2) {
+        for my $over (@over) {
+            my $r = request($s, $over);
+            is($r->{status}, 200, 'oversized wrapped key is still served');
+            is($r->{content}, 'cache fixture warm', 'served from the origin');
+            isnt($r->{headers}{'x-cache'}, 'HIT', 'oversized wrapped key is never a hit');
+        }
+    }
+    is(scalar(cached_entries($s)), $stored, 'oversized wrapped responses are not stored');
+    is(scalar(grep { $_->[1] =~ /p4::\0/ } cached_entries($s)), 0, 'no quarantine key was stored');
+    stop_server($s);
+};
+
+subtest 'an entry stored by an earlier version is never found under a quarantine key' => sub {
+    # The lookup runs before any header filter, and a cache zone outlives the
+    # process.  A version without the filter (4.0.4 with proxy_cache_key
+    # $request_body) can have stored a response under "p4::" NUL <anything>,
+    # and the old form of the key, pid and counter, is easy to guess.  The key
+    # carries a per-worker nonce, so such an entry is never found, whether
+    # the quarantine key was built normally or is the allocation fallback
+    # (the seam build), and whether the guess uses the old or the current
+    # fixed-width form of pid and counter.
+    note($fault_build ? 'quarantine allocation fault build' : 'normal build');
+    my $s = start_server('stale-entry', strict => 1, workers => 1, background => 0,
+                         logical_key => '$request_uri', cache_settings => $big_keys,
+                         extra_locations => 'large_client_header_buffers 4 16k;'
+                                           . body_key_location());
+    my $prefix = warm($s);
+    my ($pid) = live_workers($s);
+    my @stale = ("p4::\0", map { ("p4::\0$pid.$_",
+                                   "p4::\0" . ('0' x 16) . sprintf('%010d.%016x', $pid, $_)) } 1 .. 8);
+    stored_response($s, $_, $prefix, 'STALE') for @stale;
+    # control: the crafted entries are servable, as a location that builds
+    # such a key itself would find them
+    my $control = post_body($s, "p4::\0");
+    is($control->{content}, 'STALE', 'control: the entry stored by an earlier version is served');
+    is($control->{headers}{'x-cache'}, 'HIT', 'control: it is a cache hit');
+    for my $round (1 .. 4) {
+        my $r = request($s, '/cache/warm?p=' . ('z' x 8200));
+        is($r->{status}, 200, "oversized key $round is served");
+        isnt($r->{content}, 'STALE', "oversized key $round is not answered from the old entry");
+        isnt($r->{headers}{'x-cache'}, 'HIT', "oversized key $round is not a hit");
+    }
+    stop_server($s);
+};
+
+subtest 'a raw request body is not stored when it spells the quarantine prefix' => sub {
+    # nginx rejects NUL in a request path, header and cookie, so only the raw
+    # body can put the prefix into a key that another location builds.  The
+    # verdict is read from the native key, so such a request is served
+    # uncached; any other body is cached as before.
+    my $s = start_server('body-key', strict => 0, workers => 1, background => 0,
+                         extra_locations => body_key_location());
+    for (1 .. 3) {
+        my $r = post_body($s, "p4::\0attacker");
+        is($r->{status}, 200, 'a body that spells the quarantine prefix is served');
+        isnt($r->{headers}{'x-cache'}, 'HIT', 'it is never a cache hit');
+    }
+    is(scalar(grep { $_->[1] =~ /p4::\0/ } cached_entries($s)), 0, 'it is never stored');
+    post_body($s, 'plainbody');
+    await(sub { (post_body($s, 'plainbody')->{headers}{'x-cache'} || '') eq 'HIT' },
+          'an ordinary body is cached as before');
+    is(scalar(grep { $_->[1] eq 'plainbody' } cached_entries($s)), 1, 'the ordinary body key was stored');
+    stop_server($s);
+};
+
+subtest 'a failed reload followed by a worker respawn keeps the sink guard' => sub {
+    # A reload that fails after postconfiguration (a busy listen port) leaves
+    # the failed configuration's header filter chain in the master, and every
+    # respawned worker inherits it.  The filter is linked in each worker, so
+    # the guard still holds after the respawn.
+    plan skip_all => 'needs /proc to find the workers' unless -r "/proc/$$/stat";
+    my $s = start_server('failed-reload', strict => 1, workers => 1, background => 0,
+                         logical_key => '$request_uri', cache_settings => $big_keys,
+                         extra_locations => 'large_client_header_buffers 4 16k;');
+    $s->{listen_fault} = 1;
+    my $over = sub { my ($c) = @_; return '/cache/warm?p=' . ($c x 8200) };
+    my $never_stored = sub {
+        my ($when) = @_;
+        for my $c (qw(x y x y)) {
+            my $r = request($s, $over->($c));
+            is($r->{status}, 200, "$when: oversized key is served");
+            isnt($r->{headers}{'x-cache'}, 'HIT', "$when: oversized key is never a hit");
+        }
+        is(scalar(grep { $_->[1] !~ /^p4:objects:/ } cached_entries($s)), 0,
+           "$when: no entry outside the namespace was stored");
+    };
+    $never_stored->('before the failed reload');
+
+    my $busy = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
+        or die $!;
+    $s->{extra_locations} = 'large_client_header_buffers 4 16k; listen 127.0.0.1:'
+                          . $busy->sockport . ';';
+    my $mark = length read_file("$s->{root}/error.log");
+    my $old = $s->{generation};
+    $s->{generation}++;
+    write_file("$s->{root}/nginx.conf", config($s));
+    kill 'HUP', $s->{pid};
+    await(sub { substr(read_file("$s->{root}/error.log"), $mark) =~ /still could not bind\(\)/ },
+          'the provoked reload failure was not logged', 30);
+    $s->{generation} = $old;
+    is(request($s, '/status-a')->{headers}{'x-generation'}, $old,
+       'the failed reload left the old configuration serving');
+    $never_stored->('after the failed reload');
+
+    # Make the master respawn the worker: it inherits the failed chain.
+    my %known = map { $_ => 1 } live_workers($s);
+    my $parent = sub {
+        my $stat = eval { read_file("/proc/$_[0]/stat") } or return -1;
+        # "pid (comm) state ppid ...": comm may hold spaces, so cut after it
+        return $stat =~ /\)\s+\S+\s+(\d+)/ ? $1 : -1;
+    };
+    my @workers = grep { $parent->($_) == $s->{pid} } keys %known;
+    is(scalar @workers, 1, 'one worker is a child of the master');
+    kill 'QUIT', @workers;
+    await(sub { my @now = live_workers($s);
+                @now && !grep { $known{$_} } @now
+                && (eval { request($s, '/status-a')->{status} } || 0) == 200 },
+          'the master did not respawn the worker', 30);
+    $never_stored->('after the respawn');
+    stop_server($s);
+};
+
+subtest 'a quarantine key keeps its length when the key expression evaluates it twice' => sub {
+    # nginx sizes a complex value before it copies it.  A map that refers to
+    # $cache_purge_key flushes and re-evaluates it between the two passes, so
+    # a key whose length followed the sequence number changed under the copy:
+    # a 500 with "no buffer space in script copy" on NGINX that checks the
+    # length, a heap overflow on NGINX that does not.
+    my $s = start_server('quarantine-length', strict => 1, workers => 1, background => 0,
+                         cache_settings => $big_keys,
+                         http_extra => 'map $uri $quarantine_twice { default $cache_purge_key; }',
+                         extra_locations => <<"LOC");
+        large_client_header_buffers 4 16k;
+        location /twice/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key "\$cache_purge_key\$quarantine_twice";
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    # two quarantine keys per request: 60 requests cross 9/10 and 99/100
+    my @status = map { request($s, "/twice/warm?n=$_&p=" . ('x' x 8200))->{status} } 1 .. 60;
+    is(scalar(grep { $_ != 200 } @status), 0, 'every request with a twice-evaluated quarantine key is served');
+    unlike(read_file("$s->{root}/error.log"), qr/no buffer space in script copy/,
+           'the copy pass never sees a longer key than the length pass');
+    is(scalar(grep { $_->[1] !~ /^p4:objects:/ } cached_entries($s)), 0, 'nothing was stored');
+    stop_server($s);
+};
+
+subtest 'an upstream error is never shared between quarantine keys' => sub {
+    # Errors cached by the upstream finalizer or by proxy_intercept_errors are
+    # stored before any header filter runs.  The quarantine key must stay
+    # unique even when its allocation fails (the seam build), or the next
+    # quarantined request of the worker is answered with that error.
+    note($fault_build ? 'quarantine allocation fault build' : 'normal build');
+    my $dead = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
+        or die $!;
+    my $dead_port = $dead->sockport;
+    close $dead;
+    my $s = start_server('quarantine-error', strict => 1, workers => 1, background => 0,
+                         cache_settings => $big_keys, extra_locations => <<"LOC");
+        large_client_header_buffers 4 16k;
+        location /down/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:$dead_port;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid any 1h;
+        }
+        location /missing/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/missing;
+            proxy_intercept_errors on;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid any 1h;
+        }
+        location /up/ {
+            cache_purge_key objects "\$request_uri";
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid any 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    my $pad = '?p=' . ('x' x 8200);
+    is(request($s, "/down/a$pad")->{status}, 502, 'a dead upstream answers 502');
+    my $up = request($s, "/up/warm$pad" . 'b');
+    is($up->{status}, 200, 'another quarantined request is not answered with the cached 502');
+    is($up->{content}, 'cache fixture warm', 'it is served from the origin');
+    is(request($s, "/missing/c$pad")->{status}, 404, 'an intercepted 404 is returned');
+    $up = request($s, "/up/warm$pad" . 'd');
+    is($up->{status}, 200, 'another quarantined request is not answered with the cached 404');
+    isnt($up->{headers}{'x-cache'}, 'HIT', 'it is not a cache hit');
     stop_server($s);
 };
 

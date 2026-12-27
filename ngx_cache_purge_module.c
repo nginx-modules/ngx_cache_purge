@@ -69,6 +69,13 @@ ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static ngx_int_t
 ngx_http_cache_purge_init_module(ngx_cycle_t *cycle);
+static ngx_int_t
+ngx_http_cache_purge_header_filter(ngx_http_request_t *r);
+static void
+ngx_http_cache_purge_link_header_filter(void);
+static ngx_int_t
+ngx_http_cache_purge_init_process(ngx_cycle_t *cycle);
+static ngx_http_output_header_filter_pt  ngx_http_cache_purge_next_header_filter;
 static void *
 ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf);
 static char *
@@ -250,7 +257,7 @@ ngx_module_t  ngx_http_cache_purge_module = {
     NGX_HTTP_MODULE,
     NULL,                                   /* init master  */
     ngx_http_cache_purge_init_module,       /* init module  */
-    ngx_http_cache_purge_init_worker,       /* init process */
+    ngx_http_cache_purge_init_process,      /* init process */
     NULL,                                   /* init thread  */
     NULL,                                   /* exit thread  */
     ngx_http_cache_purge_exit_worker,       /* exit process */
@@ -261,24 +268,105 @@ ngx_module_t  ngx_http_cache_purge_module = {
 /* Each worker owns one fixed key array and one active walk. */
 /* -- main configuration ------------------------------------------------- */
 
+/*
+ * One report per location, worker and minute: a client can trigger the
+ * oversized-key case with every request.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_key_error_due(ngx_http_cache_purge_loc_conf_t *conf)
+{
+    time_t  now;
+
+    now = ngx_time();
+    if (conf->key_error_logged != 0 && now - conf->key_error_logged < 60) {
+        return 0;
+    }
+    conf->key_error_logged = now;
+    return 1;
+}
+
+
+/*
+ * Only while ngx_http_upstream_cache() builds the native key: it creates
+ * r->cache, calls u->create_key() and attaches the zone afterwards.  PURGE
+ * evaluates the key before it sets r->cache.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_building_cache_key(ngx_http_request_t *r)
+{
+    return r->upstream != NULL && r->cache != NULL
+           && r->cache->file_cache == NULL;
+}
+
+
+/*
+ * Never fails: a failed variable would expand to an empty key shared by all
+ * such requests.  An unusable key becomes a quarantine key and the response
+ * is not stored (docs/ARCHITECTURE.md, "Cache-key invariant").
+ */
 static ngx_int_t
 ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
     ngx_http_cache_purge_loc_conf_t *conf;
     ngx_str_t                       logical, encoded;
+    ngx_int_t                       rc;
 
     (void) data;
     conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
-    if (conf->namespace == NULL) {
-        v->not_found = 1;
+    if (!ngx_http_cache_purge_building_cache_key(r)) {
+        /* log_format, add_header, proxy_set_header, predicates: unchanged */
+        if (conf->namespace == NULL) {
+            v->not_found = 1;
+            return NGX_OK;
+        }
+        if (ngx_http_cache_purge_generation_key(r, conf->namespace,
+                            &conf->logical_key, &logical, &encoded) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
+        v->data = encoded.data;
+        v->len = encoded.len;
+        v->valid = 1;
+        v->no_cacheable = 1;
+        v->not_found = 0;
         return NGX_OK;
     }
-    if (ngx_http_cache_purge_generation_key(r, conf->namespace,
-                        &conf->logical_key, &logical, &encoded) != NGX_OK)
-    {
-        return NGX_ERROR;
+    if (conf->namespace == NULL) {
+        if (ngx_http_cache_purge_key_error_due(conf)) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "ngx_cache_purge: $cache_purge_key is used in a "
+                          "location without \"cache_purge_key\"; requests "
+                          "are served uncached");
+        }
+
+    } else {
+        rc = ngx_http_cache_purge_generation_key(r, conf->namespace,
+                                &conf->logical_key, &logical, &encoded);
+        if (rc == NGX_OK) {
+            v->data = encoded.data;
+            v->len = encoded.len;
+            v->valid = 1;
+            v->no_cacheable = 1;
+            v->not_found = 0;
+            return NGX_OK;
+        }
+        if (ngx_http_cache_purge_key_error_due(conf)) {
+            if (rc == NGX_DECLINED) {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "ngx_cache_purge: logical key for namespace "
+                              "\"%V\" exceeds %d bytes; request is served "
+                              "uncached", &conf->namespace->name,
+                              NGX_CACHE_PURGE_LOGICAL_KEY_MAX);
+            } else {
+                ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                              "ngx_cache_purge: cannot build the cache key "
+                              "for namespace \"%V\"; request is served "
+                              "uncached", &conf->namespace->name);
+            }
+        }
     }
+    ngx_http_cache_purge_generation_quarantine(r, &encoded);
     v->data = encoded.data;
     v->len = encoded.len;
     v->valid = 1;
@@ -559,16 +647,48 @@ ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
+static void
+ngx_http_cache_purge_link_header_filter(void)
+{
+    ngx_http_cache_purge_next_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = ngx_http_cache_purge_header_filter;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_init_process(ngx_cycle_t *cycle)
+{
+    /* a fresh nonce for every worker, a respawned one included */
+    ngx_http_cache_purge_generation_quarantine_seed();
+
+    if (ngx_process == NGX_PROCESS_WORKER
+        && ngx_http_cycle_get_module_main_conf(cycle, ngx_http_core_module)
+           != NULL)
+    {
+        ngx_http_cache_purge_link_header_filter();
+    }
+
+    return ngx_http_cache_purge_init_worker(cycle);
+}
+
+
 /* Stores the class names init_shm_zone only checked (see queue.c). */
 static ngx_int_t
 ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
 {
     ngx_http_cache_purge_main_conf_t  *cmcf;
+    ngx_core_conf_t                   *ccf;
 
     cmcf = ngx_http_cycle_get_module_main_conf(cycle,
                                                ngx_http_cache_purge_module);
     if (cmcf == NULL) {
         return NGX_OK;
+    }
+
+    /* workers link the filter in init_process; without a master, here */
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+    if (!ccf->master) {
+        ngx_http_cache_purge_link_header_filter();
     }
 
     return ngx_http_cache_purge_traffic_class_commit(cmcf, cycle->log);
@@ -837,6 +957,22 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
 
     return NGX_CONF_OK;
 }
+
+/* The store side of the key invariant: runs before nginx decides to store. */
+static ngx_int_t
+ngx_http_cache_purge_header_filter(ngx_http_request_t *r)
+{
+    ngx_http_upstream_t  *u;
+
+    u = r->upstream;
+    if (u != NULL && u->cacheable && r->cache != NULL
+        && ngx_http_cache_purge_generation_quarantined(r))
+    {
+        u->cacheable = 0;
+    }
+    return ngx_http_cache_purge_next_header_filter(r);
+}
+
 
 /* Reject paths that do not name a registered cache. */
 static ngx_int_t

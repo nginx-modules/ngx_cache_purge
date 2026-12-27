@@ -386,6 +386,172 @@ ngx_http_cache_purge_generation_cleanup(void *data)
 }
 
 
+/*
+ * Test seam, off by default: -DNGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1
+ * makes the quarantine allocation fail, the only way to reach the per-worker
+ * buffer fallback on demand (t/purge_runtime.t reads the flags "nginx -V"
+ * prints).
+ */
+#ifndef NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC
+#define NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC  0
+#endif
+
+
+/*
+ * Quarantine key (rationale: docs/ARCHITECTURE.md): "p4::" NUL, a per-worker
+ * nonce of 16 hex digits (the "marker"), then "<pid>.<seq>" with a fixed
+ * width, so every quarantine key has the same length.  The prefix
+ * cannot start a generation key, whose namespace name is never empty.  The
+ * nonce keeps an entry that another version stored under a guessable
+ * "p4::" NUL ... key from being found: the lookup in
+ * ngx_http_file_cache_open() runs before any header filter.
+ */
+#define NGX_HTTP_CACHE_PURGE_QUARANTINE_NONCE   16     /* hex digits */
+
+static u_char      ngx_http_cache_purge_quarantine_prefix[] = "p4::\0";
+static ngx_uint_t  ngx_http_cache_purge_quarantine_seq;
+static ngx_flag_t  ngx_http_cache_purge_quarantine_seeded;
+
+#define NGX_HTTP_CACHE_PURGE_QUARANTINE_LEN                                  \
+    (sizeof(ngx_http_cache_purge_quarantine_prefix) - 1)
+
+#define NGX_HTTP_CACHE_PURGE_QUARANTINE_MARKER_LEN                           \
+    (NGX_HTTP_CACHE_PURGE_QUARANTINE_LEN                                     \
+     + NGX_HTTP_CACHE_PURGE_QUARANTINE_NONCE)
+
+static u_char  ngx_http_cache_purge_quarantine_marker[
+                   NGX_HTTP_CACHE_PURGE_QUARANTINE_MARKER_LEN];
+
+/* "%010P.%016xL": a pid fits 10 digits, the sequence number 16 hex digits */
+#define NGX_HTTP_CACHE_PURGE_QUARANTINE_KEY_LEN                              \
+    (NGX_HTTP_CACHE_PURGE_QUARANTINE_MARKER_LEN + 10 + 1 + 16)
+static u_char  ngx_http_cache_purge_quarantine_fallback[
+                   NGX_HTTP_CACHE_PURGE_QUARANTINE_KEY_LEN];
+
+
+/*
+ * Draws the nonce: /dev/urandom, else a mix of random(), pid, time and a
+ * stack address (weaker, never fails).  Run by every worker from
+ * init_process, so a respawned worker gets a new one, and lazily by the
+ * first key.
+ */
+void
+ngx_http_cache_purge_generation_quarantine_seed(void)
+{
+    u_char    raw[NGX_HTTP_CACHE_PURGE_QUARANTINE_NONCE / 2];
+    ssize_t   n;
+    ngx_fd_t  fd;
+    uint64_t  mix;
+
+    n = 0;
+
+    fd = ngx_open_file((u_char *) "/dev/urandom", NGX_FILE_RDONLY,
+                       NGX_FILE_OPEN, 0);
+    if (fd != NGX_INVALID_FILE) {
+        n = ngx_read_fd(fd, raw, sizeof(raw));
+        (void) ngx_close_file(fd);
+    }
+
+    if (n != (ssize_t) sizeof(raw)) {
+        mix = ((uint64_t) ngx_random() << 32) ^ (uint64_t) ngx_random()
+              ^ ((uint64_t) ngx_pid << 16) ^ (uint64_t) ngx_current_msec
+              ^ (uint64_t) (uintptr_t) &raw;
+        ngx_memcpy(raw, &mix, sizeof(raw));
+    }
+
+    ngx_memcpy(ngx_http_cache_purge_quarantine_marker,
+               ngx_http_cache_purge_quarantine_prefix,
+               NGX_HTTP_CACHE_PURGE_QUARANTINE_LEN);
+    (void) ngx_hex_dump(ngx_http_cache_purge_quarantine_marker
+                        + NGX_HTTP_CACHE_PURGE_QUARANTINE_LEN,
+                        raw, sizeof(raw));
+
+    ngx_http_cache_purge_quarantine_seq = 0;
+    ngx_http_cache_purge_quarantine_seeded = 1;
+}
+
+
+/*
+ * Cannot fail.  The pid and the sequence number make the key unique among
+ * the requests alive at the same time (r->subrequests is a depth budget, not
+ * an identifier).  The length is constant: nginx sizes a complex value before
+ * it copies it, and a map that refers to $cache_purge_key re-evaluates it
+ * between the two passes.  If the request pool is exhausted the key is
+ * written into a per-worker buffer instead.  It is still unique: the complex
+ * value copies it before anything else evaluates the variable, and a
+ * re-evaluation in between writes a key of the same length.
+ */
+void
+ngx_http_cache_purge_generation_quarantine(ngx_http_request_t *r,
+    ngx_str_t *key)
+{
+    u_char  *p;
+
+    if (!ngx_http_cache_purge_quarantine_seeded) {
+        ngx_http_cache_purge_generation_quarantine_seed();
+    }
+
+#if (NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC)
+    p = NULL;                        /* test seam, see above */
+#else
+    p = ngx_pnalloc(r->pool, NGX_HTTP_CACHE_PURGE_QUARANTINE_KEY_LEN);
+#endif
+    if (p == NULL) {
+        p = ngx_http_cache_purge_quarantine_fallback;
+    }
+
+    key->data = p;
+    p = ngx_cpymem(p, ngx_http_cache_purge_quarantine_marker,
+                   NGX_HTTP_CACHE_PURGE_QUARANTINE_MARKER_LEN);
+    p = ngx_slprintf(p, key->data + NGX_HTTP_CACHE_PURGE_QUARANTINE_KEY_LEN,
+                     "%010P.%016xL", ngx_pid,
+                     (uint64_t) ++ngx_http_cache_purge_quarantine_seq);
+    key->len = p - key->data;
+}
+
+
+/*
+ * Stateless: the verdict is read from the native key being answered, so it
+ * follows the key that was actually built (nothing is left over after an
+ * internal redirect) and holds when the allocation above failed.  The prefix
+ * is searched anywhere in the key, which also covers a key expression that
+ * wraps $cache_purge_key ("$scheme$cache_purge_key").  A key that merely
+ * contains the prefix (a raw request body, say) is not stored either.
+ */
+ngx_flag_t
+ngx_http_cache_purge_generation_quarantined(ngx_http_request_t *r)
+{
+    ngx_str_t   *native;
+    ngx_uint_t   i;
+    size_t       len;
+    u_char      *p, *last;
+
+    if (r->cache == NULL) {
+        return 0;
+    }
+
+    len = NGX_HTTP_CACHE_PURGE_QUARANTINE_LEN;
+    native = r->cache->keys.elts;
+
+    for (i = 0; i < r->cache->keys.nelts; i++) {
+        p = native[i].data;
+        last = p + native[i].len;
+
+        /* not memchr(): a key made of the first byte ("ppp...") would make
+         * it one call per byte */
+        for ( ; (size_t) (last - p) >= len; p++) {
+            if (*p == ngx_http_cache_purge_quarantine_prefix[0]
+                && ngx_memcmp(p, ngx_http_cache_purge_quarantine_prefix, len)
+                   == 0)
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+
 ngx_int_t
 ngx_http_cache_purge_generation_key(ngx_http_request_t *r,
     ngx_http_cache_purge_namespace_t *ns, ngx_http_complex_value_t *expression,

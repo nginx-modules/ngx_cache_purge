@@ -325,6 +325,25 @@ subtest 'generation rules and conditional invalidation' => sub {
     run("$tmp/generation");
 };
 
+subtest 'quarantine keys have a fixed length and stay unique without memory' => sub {
+    my $nginx = abs_path($ENV{NGINX_SOURCE} || die 'NGINX_SOURCE is required');
+    my @inc = map { "-I$nginx/$_" }
+              qw(src/core src/event src/event/modules src/os/unix objs
+                 src/http src/http/modules src/http/v2 src/http/v3);
+    unshift @inc, "-I$ENV{NGINX_BUILD_DIR}" if $ENV{NGINX_BUILD_DIR};
+    my $generation = read_file("$root/ngx_cache_purge_invalidation.c");
+    $generation =~ /(#ifndef NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC\n.*?)(?=\nngx_int_t\nngx_http_cache_purge_generation_key\()/s
+        or die 'missing quarantine block';
+    my $code = "#include \"$root/ngx_cache_purge_invalidation.h\"\n"
+               . "#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\n" . $1
+               . fixture('quarantine_main');
+    $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};
+    write_file("$tmp/quarantine.c", $code);
+    run(@cc, @asan, @inc, '-Wno-missing-field-initializers', "$tmp/quarantine.c",
+        "$nginx/src/core/ngx_string.c", '-o', "$tmp/quarantine");
+    run("$tmp/quarantine");
+};
+
 subtest 'bounded native cache-header reader' => sub {
     my $nginx = abs_path($ENV{NGINX_SOURCE} || die 'NGINX_SOURCE is required');
     my @inc = map { "-I$nginx/$_" }

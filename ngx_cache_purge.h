@@ -277,6 +277,7 @@ typedef struct {
     ngx_str_t                    thread_pool_name;
     ngx_http_cache_purge_namespace_t *namespace;
     ngx_http_complex_value_t          logical_key;
+    time_t                            key_error_logged; /* per worker */
 # if (NGX_HTTP_PROXY)
     ngx_flag_t                   refresh;
     ngx_str_t                    refresh_location;
