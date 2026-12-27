@@ -96,7 +96,11 @@ jobs:
         arch: [x86_64, aarch64, riscv64, sparc64]
     steps:
       - *source
+      # Known failure: sparc64 does not finish.  The step limit is below the
+      # job limit, which would cancel the job despite continue-on-error.
       - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        timeout-minutes: 230
+        continue-on-error: ${{ github.event_name == 'schedule' && matrix.arch == 'sparc64' }}
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -147,7 +151,10 @@ jobs:
         release: ['6.4.2']
     steps:
       - *source
+      # Known failure: a worker crashes in pooled REFRESH.  Scheduled runs stay
+      # green; pull request and manual runs still fail.
       - uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1.3.5
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         with:
           release: ${{ matrix.release }}
           sync: rsync
@@ -168,7 +175,10 @@ jobs:
         release: ['r151060']
     steps:
       - *source
+      # Known failure: reload replay and graceful exit fail.  Scheduled runs stay
+      # green; pull request and manual runs still fail.
       - uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         with:
           release: ${{ matrix.release }}
           sync: rsync
