@@ -1,7 +1,7 @@
 name: Label pull request components
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -16,6 +16,8 @@ concurrency:
 jobs:
   label:
     name: Apply changed-file component labels
+    # Fork PRs receive a read-only GITHUB_TOKEN; do not attempt label writes.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Run Label Manager

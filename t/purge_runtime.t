@@ -43,7 +43,8 @@ sub cache_header_layout {
 
 sub read_file {
     my ($path) = @_;
-    open my $fh, '<', $path or die "$path: $!";
+    my (undef, $file, $line) = caller;
+    open my $fh, '<', $path or die "$path: $! (called from $file line $line)";
     binmode $fh;
     local $/;
     return <$fh>;
@@ -57,19 +58,42 @@ sub write_file {
     close $fh or die "$path: $!";
 }
 
+# TEST_NGINX_TIME_SCALE stretches the waits on slow (emulated) guests.
+my $time_scale = ($ENV{TEST_NGINX_TIME_SCALE} // '') =~ /^([1-9]\d{0,2})$/ ? $1 : 1;
+$http->timeout(3 * $time_scale);
+
 sub await {
-    my ($test, $why, $seconds) = @_;
-    my $deadline = time + ($seconds || 10);
+    my ($test, $why, $seconds, $s) = @_;
+    my $deadline = time + ($seconds || 10) * $time_scale;
+    my $error;
     while (time < $deadline) {
-        return if $test->();
+        my $done;
+        eval { $done = $test->(); 1 } or do { $error = $@; last };
+        return if $done;
         sleep 0.01;
     }
-    die "$why\n";
+    dump_state($s) if $s;
+    die $error || "timed out: $why\n";
+}
+
+# Queue state and log tails. Never dies: the server may be what failed.
+sub dump_state {
+    my ($s) = @_;
+    my $v = eval { status($s) };
+    diag('status: ' . ($v ? JSON::PP::encode_json({ queue => $v->{queue}, cache => $v->{cache} })
+                          : "unavailable: $@"));
+    for my $name (qw(error.log process.log)) {
+        my @lines = split /^/, eval { read_file("$s->{root}/$name") } // '';
+        splice @lines, 0, -30 if @lines > 30;
+        diag("$name tail: ", @lines) if @lines;
+    }
 }
 
 sub config {
     my ($s) = @_;
     my $user = $> == 0 ? 'user root;' : '';
+    # illumos defaults to /dev/poll, which cannot notify thread pools.
+    my $events = $^O eq 'solaris' && $ENV{TEST_NGINX_THREADS} ? 'use eventport;' : '';
     my $background = $s->{background} ? 'on' : 'off';
     my $legacy = exists $s->{legacy} ? "cache_purge_legacy_status $s->{legacy};" : '';
     my $response = $s->{default_response} ? '' : 'cache_purge_response_type json;';
@@ -210,7 +234,7 @@ worker_processes $count;
 $pool
 pid $s->{root}/nginx.pid;
 error_log $s->{root}/error.log $log_level;
-events { worker_connections 1024; accept_mutex off; }
+events { $events worker_connections 1024; accept_mutex off; }
 http {
     access_log off;
     $selection
@@ -386,8 +410,12 @@ sub classify_generation_file {
 
 sub drain {
     my ($s) = @_;
-    await(sub { my $v = status($s); !$v->{cache}{pending}{total} && !$v->{cache}{active} },
-          'pending work did not drain', 30);
+    await(sub {
+        my $v = status($s);
+        !$v->{cache}{pending}{total} && !$v->{cache}{active}
+            && !$v->{queue}{size} && !$v->{queue}{running};
+    },
+          'pending work did not drain', 30, $s);
 }
 
 # A controllable origin gives deterministic late-writer/probe races. It runs
@@ -557,7 +585,7 @@ sub start_server {
         }
         my $ready = request($s, '/status-a');
         $ready->{status} == 200;
-    }, 'nginx did not start');
+    }, 'nginx did not start', 10, $s);
     return $s;
 }
 
@@ -618,13 +646,15 @@ sub stop_server {
         @severe = grep { !/\[emerg\].*cache_purge_traffic_class needs more distinct/ } @severe;
     }
     if ($s->{listen_fault}) {
-        @severe = grep { !/\[emerg\].*(?:bind\(\) to 127\.0\.0\.1:\d+ failed \(\d+: (?:Address already in use|Unknown error)\)|still could not bind\(\))/ } @severe;
+        @severe = grep { !/\[emerg\].*(?:bind\(\) to 127\.0\.0\.1:\d+ failed \(\d+: (?:Address(?: already)? in use|Unknown error)\)|still could not bind\(\))/ } @severe;
     }
     is_deeply(\@severe, [], 'no unexpected severe diagnostic');
 
 }
 
 END {
+    # Keep Test::Builder's exit status: waitpid() overwrites $?.
+    my $status = $?;
     for my $s (@servers) {
         next unless $s->{pid};
         kill 'CONT', @{$s->{stopped}} if @{$s->{stopped}};
@@ -632,6 +662,7 @@ END {
         waitpid($s->{pid}, 0);
         stop_origin($s);
     }
+    $? = $status;
 }
 
 sub warm {
@@ -681,7 +712,10 @@ sub fixture {
             or die "unsupported native field width: $size";
         substr($prefix, $offset, $size) = pack($template, $value{$field});
     }
-    write_file($path, "$prefix$key\nbody\n");
+    # The cache loader deletes files it cannot index, but skips nginx temp names.
+    my $temporary = "$directory/$digest.0000000001";
+    write_file($temporary, "$prefix$key\nbody\n");
+    rename $temporary, $path or die "$temporary: $!";
     return $path;
 }
 
@@ -700,15 +734,16 @@ sub live_workers {
 # quit signal (accept_mutex is off), so a request sent right after the first
 # new-generation reply can still be answered by the old configuration.
 sub reload_server {
-    my ($s, $settle) = @_;
+    my ($s, $settle, $seconds) = @_;
     my %old = map { $_ => 1 } ($settle ? live_workers($s) : ());
     $s->{generation}++;
     write_file("$s->{root}/nginx.conf", config($s));
     kill 'HUP', $s->{pid};
     await(sub { (request($s, '/status-a')->{headers}{'x-generation'} || '-1')
-                eq $s->{generation} }, 'new generation did not serve a response');
+                eq $s->{generation} }, 'new generation did not serve a response',
+          10, $s);
     await(sub { !grep { $old{$_} } live_workers($s) },
-          'the previous generation did not exit') if $settle;
+          'the previous generation did not exit', $seconds, $s) if $settle;
 }
 
 sub nginx_has_rewrite {
@@ -1475,7 +1510,8 @@ subtest 'unreadable scan roots return an explicit HTTP problem' => sub {
             : request($s, '/cache/*', 'PURGE');
         unlink $s->{cache} or die $!;
         rename "$s->{cache}.saved", $s->{cache} or die $!;
-        is($r->{status}, 500, 'scan failure is not reported as success');
+        is($r->{status}, 500, 'scan failure is not reported as success')
+            or do { diag('response: ' . JSON::PP::encode_json($r)); dump_state($s) };
         is($r->{headers}{'cache-purge-code'}, 'scan_failed', 'specific scan error header');
         is($r->{headers}{'content-type'}, 'application/problem+json', 'scan error uses problem JSON');
         my $body = decode_json($r->{content});
@@ -1880,8 +1916,11 @@ subtest 'late core revalidation cannot refresh a replacement generation' => sub 
     write_file("$s->{root}/get-block", '');
     write_file("$s->{root}/get-block-version", '1');
     my $old = pending_request($s, $uri, 'GET');
-    await(sub { -f "$s->{root}/get-started" }, 'conditional GET did not start');
-    like(read_file("$s->{root}/get-started"), qr/If-None-Match: "v1"/i, 'core supplies cached validator');
+    my $sent = '';
+    await(sub { -f "$s->{root}/get-started"
+                && ($sent = read_file("$s->{root}/get-started")) =~ /\r\n\r\n\z/ },
+          'conditional GET did not start');
+    like($sent, qr/If-None-Match: "v1"/i, 'core supplies cached validator');
     is(request($s, $uri, 'PURGE')->{status}, 200, 'invalidate during revalidation');
     write_file("$s->{root}/version", '2');
     like(request($s, $uri)->{content}, qr/object version 2\n/, 'replacement uses current origin');
@@ -2150,7 +2189,9 @@ subtest 'path protection, concurrent walks and diagnostics' => sub {
        'long prefix rejected');
     my $prefix = warm($s);
     my @protected = (fixture($s, '/cache/batch0/protected', $prefix, "$s->{temp}/nested"));
-    for my $name ('0000000123', ('a' x 32) . '.0000000123') {
+    # The cache loader deletes a bare temp name unless it is under "temp".
+    make_path("$s->{cache}/temp");
+    for my $name ('temp/0000000123', ('a' x 32) . '.0000000123') {
         my $path = "$s->{cache}/$name";
         write_file($path, 'in-flight response');
         push @protected, $path;
@@ -2278,10 +2319,12 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
           'single worker did not expose an active walk between events', 4);
     is(request($s, '/health')->{status}, 200, 'same worker serves HTTP during walk');
     my ($old) = read_file("$s->{root}/error.log") =~ /start worker process (\d+)/;
-    reload_server($s);
+    reload_server($s, 1, 30);
     drain($s);
-    ok(!grep({ -e $_ } @targets), 'active walk completed across reload');
-    is(status($s)->{cache}{files}{deleted}, $files, 'active walk counted exactly once');
+    ok(!grep({ -e $_ } @targets), 'active walk completed across reload')
+        or dump_state($s);
+    is(status($s)->{cache}{files}{deleted}, $files, 'active walk counted exactly once')
+        or dump_state($s);
     await(sub { read_file("$s->{root}/error.log") =~ /worker process $old exited with code 0/ },
           'old worker did not finish graceful exit');
     like(read_file("$s->{root}/error.log"), qr/interpreting it as milliseconds/,
@@ -2304,7 +2347,7 @@ subtest "one worker serves HTTP and completes active work, thread pool=$pool" =>
         die $error;
     };
     await(sub { my $v = status($s); !$v->{cache}{active} && $v->{cache}{files}{deleted} == 2 * $files },
-          'exit cleanup did not record completed work');
+          'exit cleanup did not record completed work', 30, $s);
     ok(!grep({ -e $_ } @targets), 'worker exit records completed traversal once');
     @targets = map { fixture($s, "/cache/exit/$_", $prefix, $s->{cache}) } 1 .. $files;
     is(request($s, '/cache/exit*', 'PURGE')->{status}, 202, 'shutdown work accepted');
@@ -2398,7 +2441,7 @@ subtest 'traffic class HIT/MISS counters are subsets of the totals' => sub {
         my $t = $totals->();
         ($t->{hit} + $t->{miss}) - ($before->{hit} + $before->{miss}) == $counted;
     }, 'counted requests were not observed');
-    my ($v, $c) = class_status($s);
+    ($v, $c) = class_status($s);
     for my $name (qw(bot human)) {
         is($c->{$name}{hit},  $seen{$name}{HIT}  || 0, "$name HIT count");
         is($c->{$name}{miss}, $seen{$name}{MISS} || 0, "$name MISS count");
@@ -2542,7 +2585,7 @@ subtest 'a reload that fails after the shared zone is attached keeps its slots f
     write_file("$s->{root}/nginx.conf", config($s));
     kill 'HUP', $s->{pid};
     await(sub { substr(read_file("$s->{root}/error.log"), $mark)
-                =~ /bind\(\) to 127\.0\.0\.1:\d+ failed \(\d+: (?:Address already in use|Unknown error)\)/ },
+                =~ /bind\(\) to 127\.0\.0\.1:\d+ failed \(\d+: (?:Address(?: already)? in use|Unknown error)\)/ },
           'the provoked reload failure was not logged', 20);
     $s->{generation}--;
     is(request($s, '/status-a')->{headers}{'x-generation'}, $s->{generation},
@@ -2677,7 +2720,7 @@ subtest 'capacity, duplicate tasks and reload ownership' => sub {
     await(sub {
         my $log = read_file("$s->{root}/error.log");
         !grep { $log !~ /worker process $_ exited with code 0/ } @old;
-    }, 'old workers did not exit');
+    }, 'old workers did not exit', 30, $s);
     $s->{throttle} = '10ms';
     reload_server($s);
     drain($s);

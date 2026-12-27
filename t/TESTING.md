@@ -133,6 +133,9 @@ code that runs the tests also reports their status. Before accepting a
 downloads. Emulated targets are slow, so check a timeout before reading it as a
 module failure.
 
+A manual `vm.yml` run with `arm64_host` moves only the `aarch64` guests to
+`ubuntu-24.04-arm`, to compare durations.
+
 A failed traversal mode also appears as an error annotation with its failure
 lines and the end of its log. A failure while preparing the guest or container
 has no such annotation; read the job log.
@@ -480,8 +483,9 @@ sustained storage-latency measurements remain separate qualification work.
 ### PVS-Studio
 
 `.github/workflows/pvs-studio.yml` runs a separate PVS-Studio check on pushes
-to `main`, `releases/**` and `dev/**`, weekly on the default branch, and through
-manual dispatch on branches. Pull requests and tags do not run this check.
+to `main` and `releases/**`, weekly on the default branch, and through manual
+dispatch on those branches, the only refs its secrets environment deploys to.
+Pull requests and tags do not run this check.
 README, `docs/`, license and issue/PR-template-only branch changes skip it;
 Scheduled runs and manual dispatch on branches still run the check. Add
 **Actions secrets** `PVS_STUDIO_LICENSE_NAME` and

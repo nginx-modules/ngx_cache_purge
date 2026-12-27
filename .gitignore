@@ -1,0 +1,22 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Build and test artifacts
+dist/
+reports/
+test-results/
+
+# Runtime data and caches
+servroot/
+cache/
+cache2/
+perfcache/
+bgcache/
+concurrent/
+throttle/
+purge-runtime-*/
+
+# Downloaded NGINX sources and archives
+nginx-*/
+*.tar.gz

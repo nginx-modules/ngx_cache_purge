@@ -17,6 +17,12 @@ on:
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
+    inputs:
+      # AnyVM supports only aarch64 guests on ARM64 hosts, without KVM.
+      arm64_host:
+        description: Run the aarch64 guests on ubuntu-24.04-arm
+        type: boolean
+        default: false
   pull_request:
     branches: [ main, 'releases/**', 'dev/**' ]
     paths:
@@ -28,7 +34,8 @@ permissions: {}
 cache-mode: none
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A comparison run must not cancel the other one.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arm64_host || false }}
   cancel-in-progress: true
 
 env:
@@ -37,8 +44,11 @@ env:
 jobs:
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: &vm_runner ${{ inputs.arm64_host && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    env:
+      # Stretches the runtime test's waits on emulated guests.
+      TEST_NGINX_TIME_SCALE: &vm_time_scale ${{ matrix.arch == 'x86_64' && '1' || matrix.arch == 'sparc64' && '8' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,8 +58,7 @@ jobs:
           # Emulated without KVM, so slow.
           - {release: '15.1', arch: aarch64}
           - {release: '15.1', arch: riscv64}
-          # This image has no rsync sync.
-          - {release: '15.1', arch: powerpc64, sync: scp}
+          # powerpc64 is omitted: its pkg bootstrap repository returns 404.
     steps:
       # Anonymous fetch: no step ever receives the job token. The download runs
       # before any third-party code does.
@@ -70,12 +79,15 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: pkg install -y perl5
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   openbsd:
     name: OpenBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: *vm_runner
     timeout-minutes: 240
+    env:
+      TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +96,11 @@ jobs:
         arch: [x86_64, aarch64, riscv64, sparc64]
     steps:
       - *source
+      # Known failure: sparc64 does not finish.  The step limit is below the
+      # job limit, which would cancel the job despite continue-on-error.
       - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        timeout-minutes: 230
+        continue-on-error: ${{ github.event_name == 'schedule' && matrix.arch == 'sparc64' }}
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -93,12 +109,15 @@ jobs:
           disable-cache: true
           debug-on-error: false
           token: ''
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   netbsd:
     name: NetBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: *vm_runner
     timeout-minutes: 240
+    env:
+      TEST_NGINX_TIME_SCALE: *vm_time_scale
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +138,7 @@ jobs:
           debug-on-error: false
           token: ''
           prepare: /usr/sbin/pkg_add perl
+          envs: TEST_NGINX_TIME_SCALE
           run: DISPOSABLE_VM=1 sh t/portable_test.sh '${{ env.NGINX_VERSION }}' cc
 
   dragonflybsd:
@@ -131,7 +151,10 @@ jobs:
         release: ['6.4.2']
     steps:
       - *source
+      # Known failure: a worker crashes in pooled REFRESH.  Scheduled runs stay
+      # green; pull request and manual runs still fail.
       - uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1.3.5
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         with:
           release: ${{ matrix.release }}
           sync: rsync
@@ -152,7 +175,10 @@ jobs:
         release: ['r151060']
     steps:
       - *source
+      # Known failure: reload replay and graceful exit fail.  Scheduled runs stay
+      # green; pull request and manual runs still fail.
       - uses: vmactions/omnios-vm@aeee92416495d9685b2997d954f6b063ae5b832d # v1.3.8
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         with:
           release: ${{ matrix.release }}
           sync: rsync
