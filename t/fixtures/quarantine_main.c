@@ -125,6 +125,12 @@ int main(void)
     keys[0].data = (u_char *) "p4::";
     keys[0].len = 4;
     assert(!contains(&r, &c, keys, 1));
+    keys[0].data = (u_char *) "p4::\0";
+    keys[0].len = 5;
+    assert(contains(&r, &c, keys, 1));
+    keys[0].data = (u_char *) "httpp4::\0";
+    keys[0].len = 9;
+    assert(contains(&r, &c, keys, 1));
     r.cache = NULL;
     assert(!ngx_http_cache_purge_generation_quarantined(&r));
     release_pool();

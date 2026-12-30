@@ -76,6 +76,7 @@ ngx_http_cache_purge_link_header_filter(void);
 static ngx_int_t
 ngx_http_cache_purge_init_process(ngx_cycle_t *cycle);
 static ngx_http_output_header_filter_pt  ngx_http_cache_purge_next_header_filter;
+static ngx_flag_t ngx_http_cache_purge_header_filter_linked;
 static void *
 ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf);
 static char *
@@ -314,15 +315,25 @@ ngx_http_cache_purge_key_variable(ngx_http_request_t *r,
 
     (void) data;
     conf = ngx_http_get_module_loc_conf(r, ngx_http_cache_purge_module);
+
+    if (ngx_process == NGX_PROCESS_SINGLE
+        && !ngx_http_cache_purge_header_filter_linked
+        && ngx_http_cache_purge_building_cache_key(r))
+    {
+        ngx_http_cache_purge_link_header_filter();
+    }
+
     if (!ngx_http_cache_purge_building_cache_key(r)) {
         /* log_format, add_header, proxy_set_header, predicates: unchanged */
         if (conf->namespace == NULL) {
+            v->no_cacheable = 1;
             v->not_found = 1;
             return NGX_OK;
         }
         if (ngx_http_cache_purge_generation_key(r, conf->namespace,
                             &conf->logical_key, &logical, &encoded) != NGX_OK)
         {
+            v->no_cacheable = 1;
             return NGX_ERROR;
         }
         v->data = encoded.data;
@@ -650,8 +661,18 @@ ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 static void
 ngx_http_cache_purge_link_header_filter(void)
 {
+    if (ngx_http_cache_purge_header_filter_linked) {
+        return;
+    }
+
+    if (ngx_http_top_header_filter == ngx_http_cache_purge_header_filter) {
+        ngx_http_cache_purge_header_filter_linked = 1;
+        return;
+    }
+
     ngx_http_cache_purge_next_header_filter = ngx_http_top_header_filter;
     ngx_http_top_header_filter = ngx_http_cache_purge_header_filter;
+    ngx_http_cache_purge_header_filter_linked = 1;
 }
 
 
@@ -990,6 +1011,9 @@ ngx_http_cache_purge_postconfiguration(ngx_conf_t *cf)
     ngx_shm_zone_t                     *zones;
     ngx_http_cache_purge_namespace_t  **namespaces;
     size_t                             prefix;
+
+    /* The core rebuilds the filter chain during postconfiguration. */
+    ngx_http_cache_purge_header_filter_linked = 0;
 
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
     locations = cmcf->queue_status_locations.elts;

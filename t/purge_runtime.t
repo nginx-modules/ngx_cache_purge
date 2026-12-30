@@ -228,9 +228,11 @@ GATEWAY
         . 'proxy_cache_purge PURGE purge_all from 127.0.0.1; '
         . "cache_purge_response_type $_; }"
     } qw(html json xml text none);
+    my $single_process = $s->{single_process} ? "master_process off;\n" : '';
     return <<EOF;
 $user
 daemon off;
+$single_process
 worker_processes $count;
 $pool
 pid $s->{root}/nginx.pid;
@@ -1070,6 +1072,7 @@ subtest 'an unusable cache key is served uncached and never shares an entry' => 
     my $u = start_server('unbound-key', strict => 0, workers => 1, background => 0,
                          extra_locations => <<"LOC");
         location /unbound/ {
+            set \$saved_key \$cache_purge_key;
             proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
             proxy_set_header Host origin.test;
             proxy_cache a;
@@ -1105,6 +1108,34 @@ LOC
          qr/\$cache_purge_key is used in a location without "cache_purge_key"/,
          'the misconfiguration is logged');
     stop_server($u);
+};
+
+subtest 'a rewrite-phase read is re-evaluated when the native key is built' => sub {
+    my $s = start_server('pre-read-key', strict => 1, workers => 1,
+                         background => 0, logical_key => '$request_uri',
+                         cache_settings => $big_keys,
+                         extra_locations => <<"LOC");
+        large_client_header_buffers 4 16k;
+        location /pre-read/ {
+            cache_purge_key objects "\$request_uri";
+            set \$saved_key \$cache_purge_key;
+            proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
+            proxy_set_header Host origin.test;
+            proxy_cache a;
+            proxy_cache_key \$cache_purge_key;
+            proxy_cache_valid 200 1h;
+            add_header X-Cache \$upstream_cache_status always;
+        }
+LOC
+    for my $name (qw(warm item)) {
+        my $uri = "/pre-read/$name?p=" . ('x' x 8200);
+        my $r = request($s, $uri);
+        is($r->{status}, 200, "$name: oversized key read in rewrite phase is served");
+        is($r->{content}, "cache fixture $name", "$name: request is served by its own origin resource");
+        isnt($r->{headers}{'x-cache'}, 'HIT', "$name: failed early read is re-evaluated as a quarantine key");
+    }
+    is(scalar(cached_entries($s)), 0, 'rewrite-phase failures do not create an empty-key cache entry');
+    stop_server($s);
 };
 
 subtest 'a quarantined key holds for every upstream protocol and does not outlive an internal redirect' => sub {
@@ -1334,10 +1365,40 @@ subtest 'a failed reload followed by a worker respawn keeps the sink guard' => s
     is(scalar @workers, 1, 'one worker is a child of the master');
     kill 'QUIT', @workers;
     await(sub { my @now = live_workers($s);
-                @now && !grep { $known{$_} } @now
+                @now && !grep({ $known{$_} } @now)
                 && (eval { request($s, '/status-a')->{status} } || 0) == 200 },
           'the master did not respawn the worker', 30);
     $never_stored->('after the respawn');
+    stop_server($s);
+};
+
+subtest 'a single-process failed reload restores quarantine no-store enforcement' => sub {
+    my $s = start_server('single-process-reload', strict => 1, workers => 1,
+                         background => 0, single_process => 1,
+                         logical_key => '$request_uri', cache_settings => $big_keys,
+                         extra_locations => 'large_client_header_buffers 4 16k;');
+    my $over = '/cache/warm?p=' . ('x' x 8200);
+    my $never_stored = sub {
+        my ($phase) = @_;
+        my $r = request($s, $over);
+        is($r->{status}, 200, "$phase: oversized key is served");
+        isnt($r->{headers}{'x-cache'}, 'HIT', "$phase: oversized key is not a hit");
+        is(scalar(grep { $_->[1] !~ /^p4:objects:/ } cached_entries($s)), 0,
+           "$phase: no quarantine response file is stored");
+    };
+    $never_stored->('before reload');
+
+    my $busy = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
+        or die $!;
+    $s->{extra_locations} = 'large_client_header_buffers 4 16k; listen 127.0.0.1:'
+                          . $busy->sockport . ';';
+    my $mark = length read_file("$s->{root}/error.log");
+    write_file("$s->{root}/nginx.conf", config($s));
+    kill 'HUP', $s->{pid};
+    await(sub { substr(read_file("$s->{root}/error.log"), $mark) =~ /still could not bind\(\)/ },
+          'the single-process failed reload was not logged', 30);
+    close $busy;
+    $never_stored->('after failed reload');
     stop_server($s);
 };
 
@@ -1380,7 +1441,6 @@ subtest 'an upstream error is never shared between quarantine keys' => sub {
     my $dead = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1)
         or die $!;
     my $dead_port = $dead->sockport;
-    close $dead;
     my $s = start_server('quarantine-error', strict => 1, workers => 1, background => 0,
                          cache_settings => $big_keys, extra_locations => <<"LOC");
         large_client_header_buffers 4 16k;
@@ -1409,6 +1469,7 @@ subtest 'an upstream error is never shared between quarantine keys' => sub {
             add_header X-Cache \$upstream_cache_status always;
         }
 LOC
+    close $dead;
     my $pad = '?p=' . ('x' x 8200);
     is(request($s, "/down/a$pad")->{status}, 502, 'a dead upstream answers 502');
     my $up = request($s, "/up/warm$pad" . 'b');
