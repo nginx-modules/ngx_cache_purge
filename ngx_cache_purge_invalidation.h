@@ -24,6 +24,15 @@ ngx_http_cache_purge_namespace_t *ngx_http_cache_purge_namespace_create(
 ngx_int_t ngx_http_cache_purge_generation_key(ngx_http_request_t *r,
     ngx_http_cache_purge_namespace_t *ns, ngx_http_complex_value_t *expression,
     ngx_str_t *logical, ngx_str_t *encoded);
+/*
+ * While the native cache key is built, $cache_purge_key never fails: an
+ * unusable key becomes a quarantine key, and the header filter does not store
+ * the response.  See "Cache-key invariant" in docs/ARCHITECTURE.md.
+ */
+void ngx_http_cache_purge_generation_quarantine_seed(void);
+void ngx_http_cache_purge_generation_quarantine(ngx_http_request_t *r,
+    ngx_str_t *key);
+ngx_flag_t ngx_http_cache_purge_generation_quarantined(ngx_http_request_t *r);
 ngx_int_t ngx_http_cache_purge_generation_invalidate(
     ngx_http_cache_purge_namespace_t *ns, ngx_str_t *key, ngx_flag_t all, ngx_str_t *expected);
 ngx_int_t ngx_http_cache_purge_generation_stale(
