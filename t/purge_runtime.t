@@ -756,6 +756,7 @@ sub post_body {
 # back to the per-worker buffer, the double-fault case.
 my $big_keys = 'proxy_buffer_size 16k; proxy_buffers 8 16k; proxy_busy_buffers_size 32k;';
 my $fault_build = qx{"$nginx" -V 2>&1} =~ /NGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1/ ? 1 : 0;
+my $rewrite_module = qx{"$nginx" -V 2>&1} !~ /--without-http_rewrite_module/;
 
 sub fixture {
     my ($s, $key, $prefix, $directory) = @_;
@@ -1072,7 +1073,6 @@ subtest 'an unusable cache key is served uncached and never shares an entry' => 
     my $u = start_server('unbound-key', strict => 0, workers => 1, background => 0,
                          extra_locations => <<"LOC");
         location /unbound/ {
-            set \$saved_key \$cache_purge_key;
             proxy_pass http://127.0.0.1:\@ORIGIN\@/origin/;
             proxy_set_header Host origin.test;
             proxy_cache a;
@@ -1111,6 +1111,7 @@ LOC
 };
 
 subtest 'a rewrite-phase read is re-evaluated when the native key is built' => sub {
+    plan skip_all => 'requires ngx_http_rewrite_module' unless $rewrite_module;
     my $s = start_server('pre-read-key', strict => 1, workers => 1,
                          background => 0, logical_key => '$request_uri',
                          cache_settings => $big_keys,
@@ -1375,6 +1376,7 @@ subtest 'a failed reload followed by a worker respawn keeps the sink guard' => s
 subtest 'a single-process failed reload restores quarantine no-store enforcement' => sub {
     my $s = start_server('single-process-reload', strict => 1, workers => 1,
                          background => 0, single_process => 1,
+                         listen_fault => 1,
                          logical_key => '$request_uri', cache_settings => $big_keys,
                          extra_locations => 'large_client_header_buffers 4 16k;');
     my $over = '/cache/warm?p=' . ('x' x 8200);
