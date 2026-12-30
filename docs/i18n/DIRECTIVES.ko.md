@@ -325,6 +325,8 @@ Context: http, server, location
 
 Location을 기존 네임스페이스에 바인딩하고 `$cache_purge_key`를 제공합니다. 별도 PURGE location까지 포함해 `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key`, `uwsgi_cache_key`의 전체 값을 이 변수로 설정하십시오. 확장된 네이티브 키와 생성된 키가 다르면 PURGE는 엄격한 무효화를 주장하는 대신 `500`으로 실패합니다. 자체 논리 식 안에서 `$cache_purge_key`를 참조하지 마십시오. 논리 키 최대 길이는 8096바이트입니다. 식이 빈 문자열로 확장되는 PURGE(예: 인수가 없는 `"$arg_v"`)는 `400 empty_selector`로 거부되며, 전체 네임스페이스는 `*`와 `purge_all`만 선택합니다. 식이 비어 있는 모든 요청은 하나의 캐시 항목을 공유하므로 URI 같은 비어 있지 않은 부분을 식에 포함하십시오. 기존 의미가 필요한 location은 바인딩하지 마십시오. 상속된 바인딩을 취소하는 `off`는 없습니다.
 
+키를 만들 수 없는 경우(확장된 논리 키가 길이 제한을 초과하거나, 식이 `$cache_purge_key`를 참조하거나, 메모리가 부족하거나, `cache_purge_key` 바인딩이 없는 location에서 변수를 사용하는 경우) 요청은 캐시에 저장되지 않고 upstream에서 처리됩니다. `[error]` 로그는 location 및 worker별로 분당 최대 한 번만 기록되도록 제한됩니다. `cache_purge_key` 자체 참조에 대한 기존 메시지는 변경되지 않으며 계속 요청마다 기록됩니다. 그렇지 않으면 nginx가 변수 평가 실패를 빈 키로 변환하여 해당 요청들이 모두 같은 키를 공유하게 됩니다. 이 동작은 변수가 네이티브 캐시 키를 만드는 경우에 적용됩니다. `log_format`, `add_header`, `proxy_set_header` 또는 캐시 조건식에서는 사용할 수 없는 키가 이전과 마찬가지로 빈 값으로 확장되며 로그에 기록되지 않습니다. 길이 제한을 초과한 selector를 사용하는 PURGE는 계속 `400 invalid_selector`로 거부됩니다.
+
 <a id="proxy_cache_refresh"></a>
 
 ## `proxy_cache_refresh`

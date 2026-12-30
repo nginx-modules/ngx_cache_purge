@@ -22,6 +22,24 @@
 
 <a id="execution-ownership"></a>
 
+## 缓存键不变量
+
+上游模块构建原生缓存键时，`$cache_purge_key` 是一个全函数：它返回 generation 键（`p4:<namespace>:<epoch>:<generation>:<logical key>`）或隔离键（quarantine key），不会在该阶段失败。原因是 nginx 会把变量处理器返回失败的变量展开为空字符串；所有此类请求随后共用同一个空键，而且该键无法通过任何失效操作触达。可能的失败原因包括逻辑键超长、逻辑表达式引用 `$cache_purge_key` 自身、内存耗尽，或在未绑定 `cache_purge_key` 的 location 中使用此变量。
+
+这一阶段可通过核心状态识别：`ngx_http_upstream_cache()` 创建 `r->cache`，调用 `u->create_key()`，之后才附加 cache zone。因此，从 NGINX 1.7.9 起，只有在 `create_key()` 内部才会出现 `r->cache` 已设置而 `file_cache` 尚未设置的状态；PURGE 则在设置 `r->cache` 之前计算自己的键。在其他位置（日志格式、响应头、条件判断等）使用该变量时，它仍保持原有结果：不可用的键展开为空值，可用的键则是 generation 键，而且不会记录日志。若在这些位置返回隔离键，NUL 字节可能进入请求或响应头，worker nonce 也可能泄漏到日志中。
+
+隔离键格式为 `p4::<NUL><nonce><pid>.<sequence>`：PID 使用 10 位十进制数，序列号使用 16 位十六进制数，因此隔离键固定为 48 字节。`p4::` 不可能成为 generation 键的前缀，因为命名空间名称不能为空。NGINX 会拒绝路径、请求头和 Cookie 中的 NUL 字节；`$arg_*` 会保留其百分号编码形式，因此只有原始请求体构建出的键才能包含该标记。PID 与每个 worker 独立的序列号确保存活请求之间不重复。nonce 为 16 位十六进制数，worker 启动时优先从 `/dev/urandom` 获取；不可用时使用 `random()`、PID 和时间生成较弱的替代值。nonce 用于保护读取路径：cache zone 的生命周期可能跨越进程，而旧版本在过滤器启用前写入的 `p4::<NUL>` 加上可猜测的 PID 和计数器，不应被新请求命中。键长度必须固定，因为 NGINX 会先计算 complex value 的空间再复制；引用该变量的 `map` 可能在两个阶段之间重新求值。长度增长一个数字时，未进行复制长度检查的 NGINX（例如 1.30.0）可能发生越界写入，带检查的版本则可能以 `no buffer space in script copy` 使请求失败。请求池分配失败时，键会写入每个 worker 自己的缓冲区；complex value 会在 worker 处理其他内容之前复制它，后续重新求值写入的仍是相同长度。共享的回退键并不安全，因为错误响应可能在响应头过滤器运行前就被存储。
+
+对于隔离请求，“不存储”表示不会写入响应文件。NGINX 在响应头过滤器执行后才决定是否存储响应（`ngx_http_upstream_send_response()` 会先调用 `ngx_http_send_header()`），因此本模块的 header filter 会清除 `upstream->cacheable`，由核心释放 cache node 并丢弃临时文件。过滤器不保存逐请求状态：只要请求的任一原生键在任何位置包含隔离前缀，就拒绝存储响应。这也覆盖包装 `$cache_purge_key` 的键表达式（例如 `"$scheme$cache_purge_key"`）、自引用的逻辑键以及仅含标记的回退键；内部重定向前发生的失败也不会污染后续 location。代价是：在加载此模块的 NGINX 实例中，任何包含该前缀的键都会被禁止存储，不受 location 影响。实际情况下，只有原始请求体或其他二进制值构建的键才可能包含它。
+
+过滤器由每个 worker 在 `init_process` 中链接，而不是在 `postconfiguration` 中链接：普通 HTTP 类型模块的初始化早于 `ngx_http_header_filter_module`，后者的 `postconfiguration` 会覆盖过滤器链顶端。将模块注册为 `HTTP_AUX_FILTER` 又会改变 `ngx_modules[]` 中所有阶段处理器的位置。在 master 中通过 `init_module` 链接也不够：reload 若在 `postconfiguration` 后失败，失败配置留下的过滤器指针可能被重生的 worker 使用，而该 worker 并未正确运行过滤器。关闭 master 进程（`master_process off`）时，则由 `init_module` 完成链接。
+
+在单进程模式下，如果检测到失败的 reload 重置了过滤器链，变量 getter 也会延迟重新链接过滤器。链接辅助函数具备幂等性，因此不会重复插入过滤器。
+
+限制：在 `u->create_key()` 与 `ngx_http_file_cache_open()` 之间，NGINX 没有可供变量处理器跳过缓存查找的钩子。因此，读取路径依赖于没有其他请求存储隔离键，而不是依赖跳过查找。过滤器运行期间写入的条目不会包含该前缀；此前其他版本写入的条目也无法猜中 nonce。上游 finalizer（例如针对 502 或 504 的 `proxy_cache_valid`）以及 `proxy_intercept_errors` 会在 header filter 运行前把错误状态写入 keys zone；这些节点使用每个请求唯一的键，因此不会被其他请求命中。如果攻击者能从 worker 内存中读取 nonce，这一保证不再成立。新增的不可用键原因只需返回隔离键，存储侧无需修改。
+
+测试入口：使用 `-DNGX_HTTP_CACHE_PURGE_FAULT_QUARANTINE_ALLOC=1` 构建，会使隔离键分配按需失败，从而触发每 worker 缓冲区回退路径。该宏默认关闭，不会影响普通构建；`t/purge_runtime.t` 会从 `nginx -V` 读取构建标志，并对该路径执行相同断言。
+
 ## 执行所有权
 
 worker 负责 HTTP 请求与完成回调。共享队列独立于提交请求，负责已接纳的物理清理任务。可选的核线程池执行文件系统操作；事件循环回调发布结果并释放准入额度。没有可用线程池时，增量执行使用有界遍历步进。REFRESH 只在事件循环中执行 HTTP 子请求。

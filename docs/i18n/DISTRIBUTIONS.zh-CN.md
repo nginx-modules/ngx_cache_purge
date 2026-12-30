@@ -19,6 +19,8 @@
 | FreeBSD / NGINX | [`www/nginx-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/nginx-module-cache-purge/Makefile)；为 NGINX ports 提供源码 |
 | FreeBSD / Angie | [`www/angie-module-cache-purge`](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge) | [Port Makefile](https://cgit.freebsd.org/ports/tree/www/angie-module-cache-purge/Makefile)；Angie 动态模块 |
 
+下游版本矩阵的核对日期为 **2026-12-21**。Debian `forky` 与 `sid` 均提供 `1:4.0.2-1`（上游 `4.0.2`）；Alpine `v3.23` 为 `2.5.4`，`v3.24`、`v3.25` 和 `edge` 为 `3.0.4`；Arch Linux Extra 的 x86_64 软件包为 `3.0.4-1`，针对 NGINX `1.30.5` 构建；Gentoo [官方仓库](https://github.com/gentoo/gentoo/tree/master/www-nginx/ngx-cache-purge) 为 `4.0.2-r1`（`~amd64`、`~arm64` 测试关键字，尚未稳定）；FreeBSD / NGINX port 使用模块源码 `3.0.4`；FreeBSD / Angie port 使用源码 `3.0.2`，当前 2026Q4 季度 port 版本为 `3.0.2_5,1`。这些均为下游打包版本，不代表本项目上游版本 `4.0.5`。
+
 ## 版本与二进制兼容性
 
 仅凭软件包名称无法判断上游版本。较早的软件包可能基于不同的上游；Debian 从软件包版本

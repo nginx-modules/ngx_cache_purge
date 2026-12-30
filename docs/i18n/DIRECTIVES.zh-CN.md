@@ -325,6 +325,8 @@ Context: http, server, location
 
 将 location 绑定到已有命名空间并提供 `$cache_purge_key`。将完整的 `proxy_cache_key`、`fastcgi_cache_key`、`scgi_cache_key` 或 `uwsgi_cache_key` 设为此变量，对应的独立 PURGE location 也必须如此。若展开后的原生键与生成键不同，PURGE 返回 `500`，不会声称完成严格失效。逻辑表达式中不要引用 `$cache_purge_key` 自身。逻辑键最大 8096 字节。表达式展开为空字符串的 PURGE（例如缺少参数的 `"$arg_v"`）会被 `400 empty_selector` 拒绝；只有 `*` 和 `purge_all` 才能选择整个命名空间。表达式为空的所有请求还会共用同一个缓存条目，因此请在表达式中包含 URI 等非空部分。若其他 location 需要传统语义，仅绑定参与的 location；没有用于取消继承绑定的 `off` 形式。
 
+当无法构建该键时（展开后的逻辑键超出长度上限、表达式引用 `$cache_purge_key`、内存耗尽，或变量在未绑定 `cache_purge_key` 的 location 中使用），请求会直接由上游处理且不会写入缓存。`[error]` 日志按 location 和 worker 限流，每分钟最多记录一次。关于 `cache_purge_key` 自引用的现有日志消息保持不变，仍会对每个请求记录。否则，nginx 会将变量求值失败转换为空键，导致所有此类请求共用同一个键。此行为仅适用于该变量构建原生缓存键的场景。在 `log_format`、`add_header`、`proxy_set_header` 或缓存判断条件中，不可用的键仍与以前一样展开为空值，且不会记录日志。选择条件超长的 PURGE 仍以 `400 invalid_selector` 拒绝。
+
 <a id="proxy_cache_refresh"></a>
 
 ## `proxy_cache_refresh`

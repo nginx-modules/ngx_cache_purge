@@ -325,6 +325,8 @@ Context: http, server, location
 
 Liên kết location với không gian tên có sẵn, cung cấp `$cache_purge_key`. Dùng biến này làm toàn bộ `proxy_cache_key`, `fastcgi_cache_key`, `scgi_cache_key` hoặc `uwsgi_cache_key`, kể cả location PURGE riêng tương ứng. Nếu khóa bản địa mở rộng khác khóa sinh ra, PURGE trả `500` thay vì xác nhận vô hiệu hóa nghiêm ngặt. Không tham chiếu `$cache_purge_key` trong chính biểu thức logic của nó. Khóa logic tối đa 8096 byte. PURGE có biểu thức khai triển thành chuỗi rỗng (ví dụ `"$arg_v"` khi thiếu tham số) bị từ chối với `400 empty_selector`; chỉ `*` và `purge_all` mới chọn toàn bộ không gian tên. Mọi yêu cầu có biểu thức rỗng cũng dùng chung một mục cache, vì vậy hãy đưa vào biểu thức một phần không rỗng, chẳng hạn URI. Chỉ liên kết location tham gia khi nơi khác cần hành vi cũ; không có `off` để bỏ liên kết kế thừa.
 
+Khi không thể tạo khóa (khóa logic sau khi mở rộng vượt giới hạn, biểu thức tham chiếu `$cache_purge_key`, hết bộ nhớ hoặc biến được dùng trong location không có liên kết `cache_purge_key`), yêu cầu được upstream phục vụ mà không lưu vào cache. Nhật ký `[error]` được giới hạn tối đa một lần mỗi phút cho từng location và worker. Thông báo hiện có về việc `cache_purge_key` tự tham chiếu được giữ nguyên và vẫn ghi ở mọi yêu cầu. Nếu không, nginx sẽ chuyển lỗi của biến thành khóa rỗng dùng chung cho tất cả các yêu cầu đó. Quy tắc này áp dụng khi biến tạo khóa cache gốc. Trong `log_format`, `add_header`, `proxy_set_header` hoặc điều kiện cache, khóa không dùng được vẫn mở rộng thành giá trị rỗng như trước và không được ghi nhật ký. PURGE có selector vượt giới hạn vẫn bị từ chối với `400 invalid_selector`.
+
 <a id="proxy_cache_refresh"></a>
 
 ## `proxy_cache_refresh`
