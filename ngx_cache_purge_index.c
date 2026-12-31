@@ -50,6 +50,7 @@ typedef struct {
     ngx_http_cache_purge_index_entry_t  reconciled;
     unsigned                            reconciling:1;
     ngx_http_cache_purge_protection_t  *protection;
+    ngx_http_file_cache_sh_t           *metadata;
     ngx_pid_t                           writers[NGX_MAX_PROCESSES + 1];
     ngx_uint_t                          nwriters;
     time_t                              writers_checked;
@@ -1071,16 +1072,11 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     /*
      * On Windows a master reopens a named mapping that processes of an older
      * configuration still hold. It lacks what processes without the index
-     * stored and keeps entries of files removed meanwhile, so it is emptied
-     * and built again.
+     * stored and keeps entries of files removed meanwhile, so it is bound,
+     * and thereby built, again.
      */
     sh = ngx_http_cache_purge_index_lock(ix);
-
-    if (zone->shm.exists) {
-        ngx_http_cache_purge_index_discard(sh);
-    }
-
-    ngx_http_cache_purge_index_writers(ix, sh);
+    sh->metadata = NULL;
     ngx_http_cache_purge_index_unlock(ix);
 
     return NGX_OK;
@@ -1090,11 +1086,13 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
 /*
  * The queue zone keeps its size across reloads and stores each distinct set
  * of protected paths once, so the pointer names the set. An index built with
- * another set lacks the files it excluded, and is built again once the
- * processes that still use that set have exited.
+ * another set lacks the files it excluded. A resized keys_zone gets new cache
+ * metadata, and processes that use the old one take files stored through the
+ * new one for evicted. Either way the index is built again once those
+ * processes have exited.
  */
 void
-ngx_http_cache_purge_index_protect(ngx_http_cache_purge_main_conf_t *cmcf)
+ngx_http_cache_purge_index_bind(ngx_http_cache_purge_main_conf_t *cmcf)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t    **ix;
@@ -1110,13 +1108,17 @@ ngx_http_cache_purge_index_protect(ngx_http_cache_purge_main_conf_t *cmcf)
         sh = ngx_http_cache_purge_index_lock(ix[i]);
 
         if (sh->protection != cmcf->protection
-            && sh->state != NGX_CACHE_PURGE_INDEX_EMPTY)
+            || sh->metadata != ix[i]->cache->sh)
         {
-            ngx_http_cache_purge_index_discard(sh);
+            if (sh->state != NGX_CACHE_PURGE_INDEX_EMPTY) {
+                ngx_http_cache_purge_index_discard(sh);
+            }
+
             ngx_http_cache_purge_index_writers(ix[i], sh);
         }
 
         sh->protection = cmcf->protection;
+        sh->metadata = ix[i]->cache->sh;
         ngx_http_cache_purge_index_unlock(ix[i]);
     }
 }

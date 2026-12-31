@@ -132,6 +132,7 @@ sub config {
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
     $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
     my $inactive = $s->{inactive} || '1h';
+    my $keys_zone = $s->{keys_zone} || '2m';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -228,7 +229,7 @@ http {
     $gateway_http
     client_body_temp_path $s->{root}/client-temp;
     proxy_temp_path $s->{temp};
-    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=$inactive;
+    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:$keys_zone inactive=$inactive;
     proxy_cache_path $s->{cache_b} levels=1:2 keys_zone=b:2m inactive=1h;
     cache_purge_background_queue $background;
     cache_purge_queue_size $s->{capacity};
@@ -2162,6 +2163,13 @@ sub index_built {
     return $entries;
 }
 
+sub index_builds {
+    my ($s) = @_;
+    my @entries = read_file("$s->{root}/error.log")
+                  =~ /key index of cache "a" built with (\d+) entries/g;
+    return @entries;
+}
+
 sub index_full_log { qr/key index of cache "a" is full/ }
 
 sub index_full {
@@ -2187,10 +2195,15 @@ sub build_b_queued {
 
 # Holds a response in a worker so that it outlives a reload.
 sub hold_old_worker {
-    my ($s) = @_;
-    my %workers = map { $_ => 1 } live_workers($s);
+    my ($s, $uri) = @_;
+    my %workers;
+    await(sub {
+        %workers = map { $_ => 1 } live_workers($s);
+        keys %workers >= ($s->{workers} || $workers);
+    }, 'the workers did not start');
+    unlink "$s->{root}/body-started";
     write_file("$s->{root}/body-block", '');
-    my $socket = pending_request($s, '/cache/late', 'GET');
+    my $socket = pending_request($s, $uri || '/cache/late', 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
     return { socket => $socket, workers => \%workers };
@@ -2452,21 +2465,46 @@ subtest 'a reload that changes the protected paths builds the key index again' =
     my $s = start_server('index-protection');
     my $prefix = warm($s);
     my $file = fixture($s, '/cache/protection/later', $prefix);
-    my $builds = sub {
-        my @entries = read_file("$s->{root}/error.log")
-                      =~ /key index of cache "a" built with (\d+) entries/g;
-        return @entries;
-    };
-    $s->{index} = '1m';
+    # A fixed share, so that resizing keys_zone leaves the index size alone.
+    $s->{index} = '1m a=512k';
     reload_server($s, 1);
     my $all = index_built($s, 'a');
     $s->{temp} = dirname($file);
     reload_server($s, 1);
-    await(sub { $builds->() == 2 }, 'the index was not built again', 20);
-    is(($builds->())[1], $all - 1, 'the rebuilt index leaves out the newly protected file');
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is((index_builds($s))[1], $all - 1, 'the rebuilt index leaves out the newly protected file');
     reload_server($s, 1);
     sleep 2;
-    is(scalar $builds->(), 2, 'a reload that keeps the protected paths keeps the index');
+    is(scalar index_builds($s), 2, 'a reload that keeps the protected paths keeps the index');
+    $s->{keys_zone} = '4m';
+    reload_server($s, 1);
+    await(sub { index_builds($s) == 3 },
+          'the index was not built again for the replaced cache metadata', 20);
+    stop_server($s);
+};
+
+subtest 'an index emptied by a reload waits for the workers of that reload too' => sub {
+    my $s = start_server('index-reload-twice', index => '1m', reconcile => '1s',
+                         controlled_origin => 1, body_hold => 120);
+    is(index_built($s, 'a'), 0, 'the empty cache is indexed');
+    my $first = hold_old_worker($s);
+    like(readline $first->{socket}, qr/ 200 /, 'the first response has recorded its key');
+    $s->{temp} = "$s->{cache}/second-spool";
+    reload_server($s);
+    sleep 2;
+    my $second = hold_old_worker($s, '/cache/later');
+    $s->{temp} = "$s->{cache}/third-spool";
+    reload_server($s);
+    kill 'TERM', keys %{$first->{workers}};
+    await(sub { !grep { $first->{workers}{$_} } live_workers($s) },
+          'the first workers did not exit');
+    close $first->{socket};
+    sleep 3;
+    is(scalar index_builds($s), 1,
+       'the index is not built while a worker of the first reload still writes');
+    release_old_worker($s, $second);
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is((index_builds($s))[1], 1, 'the build indexes the file that worker stored');
     stop_server($s);
 };
 

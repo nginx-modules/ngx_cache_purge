@@ -591,7 +591,7 @@ ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
 
-    ngx_http_cache_purge_index_protect(cmcf);
+    ngx_http_cache_purge_index_bind(cmcf);
 
     return NGX_OK;
 }
