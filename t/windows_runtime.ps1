@@ -116,9 +116,9 @@ try {
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
-    $listener.Stop()
     $stall = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $stall.Start()
+    $listener.Stop()
     # Status resolution must normalize case, separators and trailing slashes.
     $statusPath = $cache.ToUpperInvariant().Replace('/', '\').Replace('\', '\\') + '///'
     $configuration = @'
