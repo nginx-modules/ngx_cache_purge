@@ -2251,6 +2251,7 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
         my $get = delete $options{get} || $expect->(200);
         my $first = delete $options{first};
         my $files = delete $options{files} || 'stored';
+        my $release = delete $options{release} || sub { };
         my $s = start_server($name, index => $small_index, index_full => 1,
                              cache_settings => $settings, %options);
         is(index_built($s, 'a'), 0, "$name: the empty cache is indexed");
@@ -2268,6 +2269,7 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
             $get->($s, $uris[$i]);
         }
         my $filled = index_full($s) ? 1 : 0;
+        $release->($s);
         stop_server($s);
         return $filled;
     };
@@ -2312,7 +2314,23 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
     };
     is($fills->('index-truncated-body', '', 'stored', controlled_origin => 1,
                 get => $truncated),
-       0, 'responses whose body fails after the headers are not recorded');
+       0, 'responses whose body fails after the headers do not stay recorded');
+    my @held;
+    my $hold = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/body-block", '');
+        push @held, pending_request($s, $uri, 'GET');
+        my $status = readline $held[-1];
+        die "GET $uri returned no 200" unless defined $status && $status =~ / 200 /;
+    };
+    my $release_held = sub {
+        my ($s) = @_;
+        write_file("$s->{root}/body-release", '');
+        finish_request($_) for @held;
+    };
+    is($fills->('index-held-body', '', 'stored', controlled_origin => 1,
+                body_hold => 120, get => $hold, release => $release_held),
+       1, 'responses are recorded before their body ends');
     my $upgrade = sub {
         my ($s, $uri) = @_;
         write_file("$s->{root}/get-status", '101');

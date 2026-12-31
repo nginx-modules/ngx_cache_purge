@@ -196,6 +196,16 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 }
 
 
+static void
+ngx_http_cache_purge_index_remove(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_purge_index_node_t *n)
+{
+    ngx_rbtree_delete(&sh->rbtree, &n->node);
+    ngx_slab_free_locked(ngx_http_cache_purge_index_pool(ix), n);
+    sh->entries--;
+}
+
+
 static ngx_flag_t
 ngx_http_cache_purge_index_fail(ngx_http_cache_purge_index_sh_t *sh)
 {
@@ -356,16 +366,13 @@ ngx_http_cache_purge_index_key(ngx_http_cache_t *c, u_char *buf,
 
 static void
 ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
-    ngx_http_cache_t *c, ngx_log_t *log)
+    ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_t *c, ngx_log_t *log)
 {
-    ngx_http_cache_purge_index_sh_t  *sh;
-    ngx_flag_t                        truncated;
-    size_t                            len;
-    u_char                            key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
+    ngx_flag_t  truncated;
+    size_t      len;
+    u_char      key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
 
     len = ngx_http_cache_purge_index_key(c, key, &truncated);
-
-    sh = ngx_http_cache_purge_index_lock(ix);
 
     if (sh->state != NGX_CACHE_PURGE_INDEX_FAILED
         && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, c->key,
@@ -376,8 +383,24 @@ ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
                                               c->main, log);
 #endif
     }
+}
 
-    ngx_http_cache_purge_index_unlock(ix);
+
+static void
+ngx_http_cache_purge_index_forget(ngx_http_cache_purge_index_t *ix,
+    ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_t *c)
+{
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_flag_t                          truncated;
+    size_t                              len;
+    u_char                              key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
+
+    len = ngx_http_cache_purge_index_key(c, key, &truncated);
+    n = ngx_http_cache_purge_index_find(sh, key, len, c->key);
+
+    if (n != NULL) {
+        ngx_http_cache_purge_index_remove(ix, sh, n);
+    }
 }
 
 
@@ -404,29 +427,47 @@ ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
 }
 
 
+static ngx_flag_t
+ngx_http_cache_purge_index_evicted(ngx_http_file_cache_t *cache, u_char *md5)
+{
+    ngx_http_file_cache_node_t  *fcn;
+
+    fcn = ngx_http_cache_purge_cache_node(cache, md5);
+
+    return fcn == NULL
+           || (!fcn->exists && fcn->count == 0 && !fcn->updating);
+}
+
+
 /*
- * NGINX writes the cache file before it frees the request pool. A response
- * whose body failed leaves no file, and its node no longer exists.
+ * NGINX writes the cache file, or gives up on it, before it frees the request
+ * pool. The key was recorded with the headers, so that a worker that dies in
+ * between leaves an entry without a file rather than a file without an entry.
  */
 static void
-ngx_http_cache_purge_index_stored(void *data)
+ngx_http_cache_purge_index_settle(void *data)
 {
     ngx_http_cache_purge_index_store_t  *store = data;
+    ngx_http_cache_purge_index_sh_t     *sh;
     ngx_http_file_cache_t               *cache;
-    ngx_http_file_cache_node_t          *fcn;
-    ngx_flag_t                           exists;
+    ngx_flag_t                           evicted;
 
     cache = store->cache->file_cache;
+    sh = ngx_http_cache_purge_index_lock(store->index);
 
     ngx_shmtx_lock(&cache->shpool->mutex);
-    fcn = ngx_http_cache_purge_cache_node(cache, store->cache->key);
-    exists = fcn != NULL && fcn->exists;
+    evicted = ngx_http_cache_purge_index_evicted(cache, store->cache->key);
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
-    if (exists) {
-        ngx_http_cache_purge_index_record(store->index, store->cache,
+    if (evicted) {
+        ngx_http_cache_purge_index_forget(store->index, sh, store->cache);
+
+    } else {
+        ngx_http_cache_purge_index_record(store->index, sh, store->cache,
                                           store->log);
     }
+
+    ngx_http_cache_purge_index_unlock(store->index);
 }
 
 
@@ -435,6 +476,7 @@ static ngx_int_t
 ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
 {
     ngx_http_cache_purge_index_t        *ix;
+    ngx_http_cache_purge_index_sh_t     *sh;
     ngx_http_cache_purge_index_store_t  *store;
     ngx_pool_cleanup_t                  *cln;
     ngx_int_t                            rc;
@@ -463,7 +505,11 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
     store->index = ix;
     store->cache = r->cache;
     store->log = r->connection->log;
-    cln->handler = ngx_http_cache_purge_index_stored;
+    cln->handler = ngx_http_cache_purge_index_settle;
+
+    sh = ngx_http_cache_purge_index_lock(ix);
+    ngx_http_cache_purge_index_record(ix, sh, r->cache, store->log);
+    ngx_http_cache_purge_index_unlock(ix);
 
     return rc;
 }
@@ -811,11 +857,10 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
 
     while (sh->rbtree.root != sh->rbtree.sentinel) {
         node = ngx_rbtree_min(sh->rbtree.root, sh->rbtree.sentinel);
-        ngx_rbtree_delete(&sh->rbtree, node);
-        ngx_slab_free_locked(shpool, node);
+        ngx_http_cache_purge_index_remove(ix, sh,
+                                 (ngx_http_cache_purge_index_node_t *) node);
     }
 
-    sh->entries = 0;
     sh->state = NGX_CACHE_PURGE_INDEX_EMPTY;
     ngx_http_cache_purge_index_writers(ix, sh);
     ngx_http_cache_purge_index_unlock(ix);

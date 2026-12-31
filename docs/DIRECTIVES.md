@@ -300,10 +300,9 @@ Keeps the key of every cached file in shared memory, one index per cache zone. P
 
 `<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 60 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
 
-- A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use.
+- A key is recorded when an upstream response is about to be stored, for subrequests too, under both file names a `Vary` response may use. If the body then fails and leaves no cache file, the key is removed when the request ends.
 - After a start the index is built from the files on disk by a task in the purge queue, in the thread pool of the HTTP-level `cache_purge_thread_pool` (`default` when unset) if NGINX has threads. A reload keeps the index unless it changes its size. A reload that adds or resizes it builds it once the processes from before the reload have exited; purges walk the directory until then.
 - Only files at their hashed path are indexed. Files elsewhere below the cache directory are never served by NGINX.
-- A response is recorded when its request ends, if NGINX wrote its cache file. A response whose body fails is not recorded.
 - An index that runs out of memory, or whose build still cannot read the whole cache directory after its retries, logs a `crit` message and stops its build.
 
 The directive creates the purge queue zone. The build task does not count against `cache_purge_queue_size`, so it never delays the admission of a PURGE or REFRESH, nor the invalidation a namespace PURGE or REFRESH publishes on admission. A worker runs one queue task at a time, though: with one worker, cleanup admitted during a build runs after it, and the files of a wildcard PURGE outside a namespace are served until then.
