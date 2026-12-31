@@ -72,6 +72,8 @@ typedef struct {
     ngx_http_cache_purge_index_t  *index;
     ngx_http_cache_t              *cache;
     ngx_log_t                     *log;
+    void                         (*finalize)(ngx_http_request_t *r,
+                                             ngx_int_t rc);
 } ngx_http_cache_purge_index_store_t;
 
 
@@ -571,6 +573,31 @@ ngx_http_cache_purge_index_settle(void *data)
 }
 
 
+/*
+ * NGINX finalizes the upstream right after it writes the cache file. A slow
+ * client keeps the request for longer, and an index emptied since the headers
+ * would lack the file until then.
+ */
+static void
+ngx_http_cache_purge_index_finalize(ngx_http_request_t *r, ngx_int_t rc)
+{
+    ngx_http_cache_purge_index_store_t  *store;
+    ngx_pool_cleanup_t                  *cln;
+
+    for (cln = r->pool->cleanup; cln != NULL; cln = cln->next) {
+        store = cln->data;
+
+        if (cln->handler == ngx_http_cache_purge_index_settle
+            && store->cache == r->cache)
+        {
+            store->finalize(r, rc);
+            ngx_http_cache_purge_index_settle(store);
+            return;
+        }
+    }
+}
+
+
 /* no_cache may read headers that later filters add. */
 static ngx_int_t
 ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
@@ -605,7 +632,9 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
     store->index = ix;
     store->cache = r->cache;
     store->log = r->connection->log;
+    store->finalize = r->upstream->finalize_request;
     cln->handler = ngx_http_cache_purge_index_settle;
+    r->upstream->finalize_request = ngx_http_cache_purge_index_finalize;
 
     sh = ngx_http_cache_purge_index_lock(ix);
     ngx_http_cache_purge_index_record(ix, sh, r->cache, store->log);

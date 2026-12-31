@@ -467,7 +467,7 @@ sub start_origin {
                     }
                 }
                 my $body_block = !$head && $status == 200 && -f "$s->{root}/body-block";
-                $body = ('x' x 65536) . $body if $body_block;
+                $body = ('x' x ($s->{body_size} || 65536)) . $body if $body_block;
                 my $cache_control = $status == 200 || $status == 304
                     ? 'max-age=3600' : 'no-store';
                 my $location = $head && $status >= 300 && $status < 400 && $status != 304
@@ -636,6 +636,11 @@ sub stop_server {
     if ($s->{scan_root_fault}) {
         @severe = grep {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
+        } @severe;
+    }
+    if ($s->{unlinked_files}) {
+        @severe = grep {
+            !/\[crit\].*unlink\(\) "\Q$s->{cache}\E\/.*" failed \(2: No such file or directory\)/
         } @severe;
     }
     if ($s->{index_full}) {
@@ -2549,9 +2554,14 @@ subtest 'a full key index is emptied and rebuilt from the disk' => sub {
     stop_server($s);
 };
 
-subtest 'a response in flight across an index reset is recorded' => sub {
+subtest 'a response in flight across an index reset is recorded once stored' => sub {
+    # The client reads nothing until the end, so the body must outgrow the
+    # socket buffers.
+    my $body_size = 32 * 1024 * 1024;
     my %options = (index => $small_index, index_full => 1, reconcile => '1s',
-                   controlled_origin => 1, background => 0, body_hold => 120);
+                   inactive => '30s', controlled_origin => 1, background => 0,
+                   body_hold => 120, body_size => $body_size,
+                   unlinked_files => 1);
     my $s = start_server('index-reset-late', %options);
     is(index_built($s, 'a'), 0, 'the empty cache is indexed');
     write_file("$s->{root}/body-block", '');
@@ -2570,10 +2580,14 @@ subtest 'a response in flight across an index reset is recorded' => sub {
                       =~ /key index of cache "a" built with/g) >= 2 },
           'the index was not rebuilt', 60);
     ok(!-e "$s->{root}/body-finished", 'the late response is held across the rebuild');
+    is((index_builds($s))[-1], 0, 'the rebuilt index is empty');
     write_file("$s->{root}/body-release", '');
-    my $response = do { local $/; <$late> };
-    close $late;
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "a" dropped 1 entries of evicted files/ },
+          'the stored file was not recorded before the client read the response', 120);
+    my $response = finish_request($late);
     like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    cmp_ok(length $response, '>', $body_size, 'the client receives the whole body');
     stop_server($s);
 };
 
