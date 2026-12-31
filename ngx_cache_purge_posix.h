@@ -184,4 +184,18 @@ ngx_http_cache_purge_delete_entry(u_char *name, ngx_dir_t *parent,
 }
 
 
+static ngx_inline ngx_pid_t
+ngx_http_cache_purge_process_pid(ngx_process_t *p)
+{
+    return (p->pid != NGX_INVALID_PID && !p->exited) ? p->pid : 0;
+}
+
+
+/* The upgraded master is a child of the old one. */
+static ngx_inline ngx_pid_t
+ngx_http_cache_purge_upgrade_master(void)
+{
+    return (ngx_inherited && ngx_is_init_cycle(ngx_cycle)) ? getppid() : 0;
+}
+
 #endif

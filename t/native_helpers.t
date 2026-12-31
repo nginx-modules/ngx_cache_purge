@@ -58,7 +58,7 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
+                 (?:ngx_uint_t|ngx_int_t|ngx_flag_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
                     ngx_http_cache_purge_(?:path|stats|queue_item)_t\s+\*|
                     ngx_http_file_cache_node_t\s+\*)\n
                  ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
@@ -235,7 +235,8 @@ subtest 'pending/running deduplication, admission, metrics and recovery' => sub 
                   qw(path_separator path_char path_min_length));
     $code .= join("\n", map { function($_) }
                   qw(path_equal path_length path_find path_get age stats stat_add
-                     queue_item_alloc queue_item_link recover enqueue
+                     queue_item_build queue_full queue_item_alloc queue_item_link
+                     recover enqueue
                      process_queue queue_status_snapshot probe_credit));
     $code .= fixture('queue_state_main');
     $code .= fixture('no_leak_check') if $ENV{TEST_NGINX_NO_LEAK_CHECK};

@@ -297,12 +297,16 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
             if (rc == NGX_OK) {
                 ctx->file_size = ngx_de_size(&frame->dir);
                 ctx->parent_dir = &frame->dir;
+                rc = NGX_OK;
                 if (ctx->visit != NULL) {
-                    ctx->visit(ctx, &cursor->path);
+                    rc = ctx->visit(ctx, &cursor->path);
                 } else {
                     ngx_http_cache_purge_delete_file(ctx, &cursor->path);
                 }
                 ctx->parent_dir = NULL;
+                if (rc == NGX_ABORT) {
+                    goto failed;
+                }
             } else if (rc == NGX_ERROR && ngx_errno != NGX_ENOENT) {
                 ctx->scan_errors++;
                 ngx_log_error(NGX_LOG_CRIT, ctx->log, ngx_errno,

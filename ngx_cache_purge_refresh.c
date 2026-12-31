@@ -88,7 +88,7 @@ typedef struct {
 
 /* One bounded batch per worker; additional HTTP requests wait without I/O. */
 #if (NGX_HTTP_PROXY)
-static void
+static ngx_int_t
 ngx_http_cache_refresh_collect(void *data, ngx_str_t *path);
 #endif
 #if (NGX_HTTP_PROXY)
@@ -204,7 +204,7 @@ ngx_http_cache_refresh_handler(ngx_http_request_t *r)
 }
 
 
-static void
+static ngx_int_t
 ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
 {
     ngx_http_cache_refresh_scan_t  *scan = data;
@@ -220,25 +220,25 @@ ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
         || ngx_http_cache_purge_is_protected_path(walk, path)
         || !ngx_http_cache_purge_is_hashed_path(&scan->path, path))
     {
-        return;
+        return NGX_OK;
     }
     hash = path->data + path->len - 32;
     if (ngx_memcmp(hash, scan->after, 32) <= 0) {
-        return;
+        return NGX_OK;
     }
     rc = ngx_http_cache_purge_read_key(walk, path, 0);
     if (rc != 0) {
         if (rc == NGX_ERROR) {
             walk->scan_errors++;
         }
-        return;
+        return NGX_OK;
     }
     key.data = walk->key_buffer;
     key.len = walk->entry_key_len;
     if (ngx_http_cache_purge_generation_current(walk->namespace, &key, &logical)
         != NGX_OK)
     {
-        return;
+        return NGX_OK;
     }
     len = scan->filter.len;
     if (len != 0 && scan->filter.data[len - 1] == '*') {
@@ -246,18 +246,18 @@ ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
         if (logical.len < len
             || ngx_strncasecmp(logical.data, scan->filter.data, len))
         {
-            return;
+            return NGX_OK;
         }
     } else if (logical.len != len
                || ngx_memcmp(logical.data, scan->filter.data, len))
     {
-        return;
+        return NGX_OK;
     }
 
     largest = 0;
     for (i = 0; i < scan->count; i++) {
         if (ngx_memcmp(hash, scan->entries[i].hash, 32) == 0) {
-            return;
+            return NGX_OK;
         }
         if (ngx_memcmp(scan->entries[i].hash, scan->entries[largest].hash, 32) > 0) {
             largest = i;
@@ -266,7 +266,7 @@ ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
     if (scan->count == scan->capacity) {
         scan->more = 1;
         if (ngx_memcmp(hash, scan->entries[largest].hash, 32) >= 0) {
-            return;
+            return NGX_OK;
         }
         entry = &scan->entries[largest];
     } else {
@@ -276,6 +276,7 @@ ngx_http_cache_refresh_collect(void *data, ngx_str_t *path)
     ngx_memcpy(entry->key, key.data, key.len);
     entry->key_len = key.len;
     entry->header = walk->header;
+    return NGX_OK;
 }
 
 

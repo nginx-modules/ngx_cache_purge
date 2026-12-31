@@ -210,6 +210,11 @@ static ngx_command_t  ngx_http_cache_purge_module_commands[] = {
       ngx_http_cache_purge_legacy,
       NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
 
+    { ngx_string("cache_purge_index"),
+      NGX_HTTP_MAIN_CONF|NGX_CONF_1MORE,
+      ngx_http_cache_purge_index_conf,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
+
     { ngx_string("cache_purge_vary_aware"),
       NGX_HTTP_MAIN_CONF|NGX_CONF_FLAG,
       ngx_http_cache_purge_flag,
@@ -659,6 +664,11 @@ ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf)
     {
         return NULL;
     }
+    if (ngx_array_init(&cmcf->indexes, cf->pool, 1,
+                       sizeof(ngx_http_cache_purge_index_t *)) != NGX_OK)
+    {
+        return NULL;
+    }
 
     cmcf->paths = &cf->cycle->paths;
     cmcf->background_purge    = NGX_CONF_UNSET;
@@ -666,6 +676,7 @@ ngx_http_cache_purge_create_main_conf(ngx_conf_t *cf)
     cmcf->batch_size          = NGX_CONF_UNSET_UINT;
     cmcf->throttle_ms         = NGX_CONF_UNSET_MSEC;
     cmcf->vary_aware          = NGX_CONF_UNSET;
+    cmcf->index_size          = NGX_CONF_UNSET_SIZE;
 
     return cmcf;
 }
@@ -749,7 +760,8 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
 
     /* Existing tasks still drain after new tasks are disabled. */
     if (!cmcf->background_purge && cmcf->namespaces.nelts == 0 && old_zone == NULL
-        && cmcf->queue_status_locations.nelts == 0)
+        && cmcf->queue_status_locations.nelts == 0
+        && cmcf->index_size == NGX_CONF_UNSET_SIZE)
     {
         return NGX_CONF_OK;
     }
@@ -758,8 +770,9 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
      * Queue capacity counts pending and assigned allocations together.
      * Reserve two item/key allowances per credit for slab rounding and
      * variable inline keys/pool names.  Each cache path also reserves its
-     * record/name plus a cache-line-aligned stats slot per process, doubled
-     * for reload metadata.  Round the total to native pages below and keep
+     * record/name, the task of its key index build, which takes no credit,
+     * and a cache-line-aligned stats slot per process, doubled for reload
+     * metadata.  Round the total to native pages below and keep
      * at least NGX_CACHE_PURGE_SHM_MIN_PAGES for slab metadata.
      *
      * This is a conservative native-layout estimate, not a portable bytes-
@@ -792,7 +805,8 @@ ngx_http_cache_purge_init_main_conf(ngx_conf_t *cf, void *conf)
         bytes = ngx_align(sizeof(ngx_http_cache_purge_stats_t),
                           ngx_max(ngx_cacheline_size, 64)) * NGX_MAX_PROCESSES
                 + ngx_max(ngx_cacheline_size, 64)
-                + sizeof(ngx_http_cache_purge_path_t) + paths[i]->name.len + 1;
+                + sizeof(ngx_http_cache_purge_path_t) + paths[i]->name.len + 1
+                + stride;
         if (bytes > ((size_t) -1 - metadata) / 2) {
             return NGX_CONF_ERROR;
         }
@@ -918,6 +932,10 @@ ngx_http_cache_purge_postconfiguration(ngx_conf_t *cf)
                                "path \"%V\"", name);
             return NGX_ERROR;
         }
+    }
+
+    if (ngx_http_cache_purge_index_init(cf, cmcf) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     if (cmcf->traffic_class_n != 0 && cmcf->queue_status_locations.nelts == 0) {
@@ -1889,7 +1907,8 @@ ngx_http_cache_purge_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 # endif
 
     ngx_conf_merge_str_value(conf->thread_pool_name,
-                             prev->thread_pool_name, "default");
+                             prev->thread_pool_name,
+                             NGX_CACHE_PURGE_THREAD_POOL);
     cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cache_purge_module);
 
 # if (NGX_HTTP_FASTCGI)

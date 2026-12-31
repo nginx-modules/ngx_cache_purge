@@ -379,3 +379,90 @@ GET /status
 --- error_code: 200
 --- no_error_log
 nothing to report
+
+=== TEST 25a: key index splits its total between cache zones
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    proxy_cache_path $TEST_NGINX_SERVROOT/html/cache-b keys_zone=ib:1m;
+    cache_purge_index 1m ia=256k;
+--- config
+    location /health { return 200 "ok"; }
+--- request
+GET /health
+--- error_code: 200
+--- no_error_log
+[emerg]
+[crit]
+
+=== TEST 25b: key index rejects an invalid total
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1q;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/"cache_purge_index" has an invalid size "1q"/
+
+=== TEST 25c: key index share needs a zone and a size
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m ia;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/invalid "cache_purge_index" parameter "ia", expected <zone>=<size>/
+
+=== TEST 25d: key index refuses a zone given twice
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m ia=256k ia=128k;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/duplicate "cache_purge_index" parameter "ia=128k"/
+
+=== TEST 25e: key index refuses a share for an unknown cache zone
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m other=256k;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/"cache_purge_index" names no cache zone "other"/
+
+=== TEST 25f: key index shares cannot exceed the total
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    proxy_cache_path $TEST_NGINX_SERVROOT/html/cache-b keys_zone=ib:1m;
+    cache_purge_index 1m ia=768k ib=512k;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/"cache_purge_index" share exceeds the total for "ib"/
+
+=== TEST 25g: key index refuses a share below the minimum
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    proxy_cache_path $TEST_NGINX_SERVROOT/html/cache-b keys_zone=ib:1m;
+    cache_purge_index 1m ib=1016k;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/"cache_purge_index" gives cache zone "ia" \d+ bytes, less than the minimum of \d+/
+
+=== TEST 25h: key index is configured once
+--- http_config
+    proxy_cache_path $TEST_NGINX_SERVROOT/cache keys_zone=ia:1m;
+    cache_purge_index 1m;
+    cache_purge_index 2m;
+--- config
+    location /health { return 200 "ok"; }
+--- must_die
+--- error_log eval
+qr/"cache_purge_index" directive is duplicate/

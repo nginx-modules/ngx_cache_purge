@@ -32,7 +32,7 @@ typedef struct {
     ngx_str_t cache_root;
     ngx_log_t *log;
     ngx_dir_t *parent_dir;
-    void (*visit)(void *ctx, ngx_str_t *path);
+    ngx_int_t (*visit)(void *ctx, ngx_str_t *path);
 } ngx_http_cache_purge_walk_ctx_t;
 
 #define NGX_OK 0

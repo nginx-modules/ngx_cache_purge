@@ -58,3 +58,4 @@ static void script(ngx_int_t first, ngx_int_t second)
 static ngx_msec_t ngx_http_cache_purge_age(ngx_msec_t since)
 { return ngx_current_msec - since; }
 static void ngx_http_cache_purge_recover(void *queue) { (void) queue; }
+static void ngx_http_cache_purge_index_tick(test_conf_t *conf) { (void) conf; }
