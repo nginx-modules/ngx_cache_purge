@@ -490,6 +490,8 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     ngx_http_cache_purge_main_conf_t *cmcf);
 void
 ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf);
+void
+ngx_http_cache_purge_index_protect(ngx_http_cache_purge_main_conf_t *cmcf);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t

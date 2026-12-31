@@ -570,7 +570,10 @@ ngx_http_cache_purge_traffic_class_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 }
 
 
-/* Stores the class names init_shm_zone only checked (see queue.c). */
+/*
+ * Stores the class names init_shm_zone only checked (see queue.c). Every zone
+ * is initialized by now, so the key indexes can see the protected paths.
+ */
 static ngx_int_t
 ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
 {
@@ -582,7 +585,15 @@ ngx_http_cache_purge_init_module(ngx_cycle_t *cycle)
         return NGX_OK;
     }
 
-    return ngx_http_cache_purge_traffic_class_commit(cmcf, cycle->log);
+    if (ngx_http_cache_purge_traffic_class_commit(cmcf, cycle->log)
+        != NGX_OK)
+    {
+        return NGX_ERROR;
+    }
+
+    ngx_http_cache_purge_index_protect(cmcf);
+
+    return NGX_OK;
 }
 
 

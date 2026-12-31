@@ -2448,6 +2448,28 @@ subtest 'a build queued before a reload waits for the old workers too' => sub {
     stop_server($s);
 };
 
+subtest 'a reload that changes the protected paths builds the key index again' => sub {
+    my $s = start_server('index-protection');
+    my $prefix = warm($s);
+    my $file = fixture($s, '/cache/protection/later', $prefix);
+    my $builds = sub {
+        my @entries = read_file("$s->{root}/error.log")
+                      =~ /key index of cache "a" built with (\d+) entries/g;
+        return @entries;
+    };
+    $s->{index} = '1m';
+    reload_server($s, 1);
+    my $all = index_built($s, 'a');
+    $s->{temp} = dirname($file);
+    reload_server($s, 1);
+    await(sub { $builds->() == 2 }, 'the index was not built again', 20);
+    is(($builds->())[1], $all - 1, 'the rebuilt index leaves out the newly protected file');
+    reload_server($s, 1);
+    sleep 2;
+    is(scalar $builds->(), 2, 'a reload that keeps the protected paths keeps the index');
+    stop_server($s);
+};
+
 subtest 'an unreadable cache directory fails the index build once' => sub {
     my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
     await(sub { read_file("$s->{root}/error.log")

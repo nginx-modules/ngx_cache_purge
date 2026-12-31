@@ -49,6 +49,7 @@ typedef struct {
     ngx_uint_t                          dropped;
     ngx_http_cache_purge_index_entry_t  reconciled;
     unsigned                            reconciling:1;
+    ngx_http_cache_purge_protection_t  *protection;
     ngx_pid_t                           writers[NGX_MAX_PROCESSES + 1];
     ngx_uint_t                          nwriters;
     time_t                              writers_checked;
@@ -680,10 +681,12 @@ ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_sh_t *sh)
 
 
 static ngx_uint_t
-ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_sh_t *sh)
+ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_sh_t *sh,
+    ngx_http_cache_purge_protection_t *protection)
 {
-    return (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
-            || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
+    return sh->protection == protection
+           && (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
+               || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
            && !ngx_http_cache_purge_index_writers_running(sh);
 }
 
@@ -704,8 +707,9 @@ ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_main_conf_t *cmcf,
     rc = NGX_DECLINED;
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (ngx_http_cache_purge_index_buildable(sh)) {
+    if (ngx_http_cache_purge_index_buildable(sh, cmcf->protection)) {
         sh->state = NGX_CACHE_PURGE_INDEX_BUILDING;
+        ctx->protection = cmcf->protection;
         ctx->index = ix;
         ctx->index_generation = sh->generation;
         ctx->visit = ngx_http_cache_purge_index_build_visit;
@@ -881,7 +885,7 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
     for (i = 0; i < cmcf->indexes.nelts; i++) {
         sh = ngx_http_cache_purge_index_lock(ix[i]);
         ngx_http_cache_purge_index_reset(ix[i], sh);
-        buildable = ngx_http_cache_purge_index_buildable(sh);
+        buildable = ngx_http_cache_purge_index_buildable(sh, cmcf->protection);
         ngx_http_cache_purge_index_unlock(ix[i]);
 
         ngx_http_cache_purge_index_reconcile(ix[i], ngx_cycle->log);
@@ -1080,6 +1084,41 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     ngx_http_cache_purge_index_unlock(ix);
 
     return NGX_OK;
+}
+
+
+/*
+ * The queue zone keeps its size across reloads and stores each distinct set
+ * of protected paths once, so the pointer names the set. An index built with
+ * another set lacks the files it excluded, and is built again once the
+ * processes that still use that set have exited.
+ */
+void
+ngx_http_cache_purge_index_protect(ngx_http_cache_purge_main_conf_t *cmcf)
+{
+    ngx_http_cache_purge_index_sh_t  *sh;
+    ngx_http_cache_purge_index_t    **ix;
+    ngx_uint_t                        i;
+
+    if (ngx_process == NGX_PROCESS_WORKER) {
+        return;
+    }
+
+    ix = cmcf->indexes.elts;
+
+    for (i = 0; i < cmcf->indexes.nelts; i++) {
+        sh = ngx_http_cache_purge_index_lock(ix[i]);
+
+        if (sh->protection != cmcf->protection
+            && sh->state != NGX_CACHE_PURGE_INDEX_EMPTY)
+        {
+            ngx_http_cache_purge_index_discard(sh);
+            ngx_http_cache_purge_index_writers(ix[i], sh);
+        }
+
+        sh->protection = cmcf->protection;
+        ngx_http_cache_purge_index_unlock(ix[i]);
+    }
 }
 
 
