@@ -2217,6 +2217,16 @@ sub hold_old_worker {
     return { name => $name, socket => $socket, workers => \%workers };
 }
 
+# A worker logs this in the same step that closes its listening sockets.
+sub await_retiring {
+    my ($s, $held) = @_;
+    await(sub {
+        my %retiring = map { $_ => 1 } read_file("$s->{root}/error.log")
+                                       =~ /(\d+)#\d+: gracefully shutting down/g;
+        !grep { !$retiring{$_} } keys %{$held->{workers}};
+    }, 'the old workers still accept connections', 20);
+}
+
 sub release_old_worker {
     my ($s, $held) = @_;
     write_file("$s->{root}/body-release-$held->{name}", '');
@@ -2498,7 +2508,7 @@ subtest 'an index emptied by a reload waits for the workers of that reload too' 
     my $first = hold_old_worker($s);
     $s->{temp} = "$s->{cache}/second-spool";
     reload_server($s);
-    sleep 2;
+    await_retiring($s, $first);
     my $second = hold_old_worker($s, 'later');
     $s->{temp} = "$s->{cache}/third-spool";
     reload_server($s);
@@ -2586,7 +2596,9 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
           'the stored file was not recorded before the client read the response', 120);
     my $response = finish_request($late);
     like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
-    cmp_ok(length $response, '>', $body_size, 'the client receives the whole body');
+    my ($headers, $body) = split /\r\n\r\n/, $response, 2;
+    my ($length) = $headers =~ /^Content-Length: (\d+)/mi;
+    is(length $body, $length, 'the client receives the whole body');
     stop_server($s);
 };
 
