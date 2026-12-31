@@ -481,7 +481,9 @@ sub start_origin {
                     print {$client} substr($body, 0, 65536);
                     write_file("$s->{root}/body-started", $request);
                     my $until = time + ($s->{body_hold} || 15);
-                    sleep 0.005 until -f "$s->{root}/body-release" || time >= $until;
+                    my ($name) = $request =~ m{([^/ ]+) HTTP/};
+                    sleep 0.005 until -f "$s->{root}/body-release"
+                        || -f "$s->{root}/body-release-$name" || time >= $until;
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
                 } elsif (!$head && $status != 304) {
@@ -2200,7 +2202,8 @@ sub build_b_queued {
 
 # Holds a response in a worker so that it outlives a reload.
 sub hold_old_worker {
-    my ($s, $uri) = @_;
+    my ($s, $name) = @_;
+    $name ||= 'late';
     my %workers;
     await(sub {
         %workers = map { $_ => 1 } live_workers($s);
@@ -2208,15 +2211,15 @@ sub hold_old_worker {
     }, 'the workers did not start');
     unlink "$s->{root}/body-started";
     write_file("$s->{root}/body-block", '');
-    my $socket = pending_request($s, $uri || '/cache/late', 'GET');
+    my $socket = pending_request($s, "/cache/$name", 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
-    return { socket => $socket, workers => \%workers };
+    return { name => $name, socket => $socket, workers => \%workers };
 }
 
 sub release_old_worker {
     my ($s, $held) = @_;
-    write_file("$s->{root}/body-release", '');
+    write_file("$s->{root}/body-release-$held->{name}", '');
     like(finish_request($held->{socket}), qr/^HTTP\/1\.1 200 /,
          'the old worker completes the response');
     await(sub { !grep { $held->{workers}{$_} } live_workers($s) },
@@ -2493,23 +2496,19 @@ subtest 'an index emptied by a reload waits for the workers of that reload too' 
                          controlled_origin => 1, body_hold => 120);
     is(index_built($s, 'a'), 0, 'the empty cache is indexed');
     my $first = hold_old_worker($s);
-    like(readline $first->{socket}, qr/ 200 /, 'the first response has recorded its key');
     $s->{temp} = "$s->{cache}/second-spool";
     reload_server($s);
     sleep 2;
-    my $second = hold_old_worker($s, '/cache/later');
+    my $second = hold_old_worker($s, 'later');
     $s->{temp} = "$s->{cache}/third-spool";
     reload_server($s);
-    kill 'TERM', keys %{$first->{workers}};
-    await(sub { !grep { $first->{workers}{$_} } live_workers($s) },
-          'the first workers did not exit');
-    close $first->{socket};
+    release_old_worker($s, $first);
     sleep 3;
     is(scalar index_builds($s), 1,
        'the index is not built while a worker of the first reload still writes');
     release_old_worker($s, $second);
     await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
-    is((index_builds($s))[1], 1, 'the build indexes the file that worker stored');
+    is((index_builds($s))[1], 2, 'the build indexes the files both workers stored');
     stop_server($s);
 };
 
