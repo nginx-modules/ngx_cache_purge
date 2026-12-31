@@ -298,6 +298,9 @@ http {
     Reload '4'
     Request '/cache/other' | Out-Null
     Assert-True ((Request '/cache/other').Headers['X-Cache'] -eq 'HIT') 'A worker without the index stores a response'
+    $files = Cache-Files
+    Assert-True ((Request '/cache/item' 'PURGE').StatusCode -eq 200) 'A worker without the index purges a file'
+    Assert-True ((Cache-Files) -eq $files - 1) 'The purged file is removed while the index is disabled'
     Reload '5' 'cache_purge_index 1m;'
     Release-Worker $held
     Wait-Until { @(Index-Builds).Count -eq 2 } 'A key index reopened from an older mapping was not built again'
