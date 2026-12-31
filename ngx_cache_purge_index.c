@@ -35,7 +35,7 @@ typedef struct {
     ngx_rbtree_node_t  sentinel;
     ngx_uint_t         state;
     ngx_uint_t         entries;
-    ngx_pid_t         *writers;
+    ngx_pid_t          writers[NGX_MAX_PROCESSES + 1];
     ngx_uint_t         nwriters;
     time_t             writers_checked;
 } ngx_http_cache_purge_index_sh_t;
@@ -464,8 +464,7 @@ ngx_http_cache_purge_index_build_visit(void *data, ngx_str_t *path)
  * reused before a check keeps the build waiting until that process exits.
  */
 static ngx_uint_t
-ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
-    ngx_http_cache_purge_index_sh_t *sh)
+ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_sh_t *sh)
 {
     ngx_uint_t  i, n;
 
@@ -486,24 +485,17 @@ ngx_http_cache_purge_index_writers_running(ngx_http_cache_purge_index_t *ix,
     }
 
     sh->nwriters = n;
-    if (n != 0) {
-        return 1;
-    }
 
-    ngx_slab_free_locked(ngx_http_cache_purge_index_pool(ix), sh->writers);
-    sh->writers = NULL;
-
-    return 0;
+    return n != 0;
 }
 
 
 static ngx_uint_t
-ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_t *ix,
-    ngx_http_cache_purge_index_sh_t *sh)
+ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_sh_t *sh)
 {
     return (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
             || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
-           && !ngx_http_cache_purge_index_writers_running(ix, sh);
+           && !ngx_http_cache_purge_index_writers_running(sh);
 }
 
 
@@ -523,7 +515,7 @@ ngx_http_cache_purge_index_build_begin(ngx_http_cache_purge_main_conf_t *cmcf,
     rc = NGX_DECLINED;
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (ngx_http_cache_purge_index_buildable(ix, sh)) {
+    if (ngx_http_cache_purge_index_buildable(sh)) {
         sh->state = NGX_CACHE_PURGE_INDEX_BUILDING;
         ctx->index = ix;
         ctx->visit = ngx_http_cache_purge_index_build_visit;
@@ -582,7 +574,7 @@ ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
         sh = ngx_http_cache_purge_index_lock(ix[i]);
-        buildable = ngx_http_cache_purge_index_buildable(ix[i], sh);
+        buildable = ngx_http_cache_purge_index_buildable(sh);
         ngx_http_cache_purge_index_unlock(ix[i]);
 
         if (buildable) {
@@ -702,26 +694,14 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 
 
 /* Runs in the master before it starts the new workers. */
-static ngx_int_t
+static void
 ngx_http_cache_purge_index_writers(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh)
 {
-    ngx_slab_pool_t  *shpool;
-    ngx_pid_t         pid;
-    ngx_int_t         i;
-
-    shpool = ngx_http_cache_purge_index_pool(ix);
-
-    if (sh->writers != NULL) {
-        ngx_slab_free_locked(shpool, sh->writers);
-    }
+    ngx_pid_t  pid;
+    ngx_int_t  i;
 
     sh->nwriters = 0;
-    sh->writers = ngx_slab_alloc_locked(shpool, (ngx_last_process + 1)
-                                                * sizeof(ngx_pid_t));
-    if (sh->writers == NULL) {
-        return NGX_ERROR;
-    }
 
     pid = ngx_http_cache_purge_upgrade_master();
     if (pid != 0) {
@@ -736,17 +716,13 @@ ngx_http_cache_purge_index_writers(ngx_http_cache_purge_index_t *ix,
     }
 
     if (sh->nwriters == 0) {
-        ngx_slab_free_locked(shpool, sh->writers);
-        sh->writers = NULL;
-        return NGX_OK;
+        return;
     }
 
     ngx_log_error(NGX_LOG_NOTICE, ix->zone->shm.log, 0,
                   "ngx_cache_purge: key index of cache \"%V\" is built "
                   "once the %ui processes started before it have exited",
                   &ix->cache->shm_zone->shm.name, sh->nwriters);
-
-    return NGX_OK;
 }
 
 
@@ -757,7 +733,7 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     ngx_http_cache_purge_index_t     *ix = zone->data;
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_slab_pool_t                  *shpool;
-    ngx_int_t                         rc;
+    ngx_rbtree_node_t                *node;
 
     if (old != NULL) {
         return NGX_OK;
@@ -783,14 +759,23 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
     /*
      * On Windows a master reopens a named mapping that processes of an older
      * configuration still hold. It lacks what processes without the index
-     * stored, so it is built again like a new one.
+     * stored and keeps entries of files removed meanwhile, so it is emptied
+     * and built again like a new one.
      */
     sh = ngx_http_cache_purge_index_lock(ix);
+
+    while (sh->rbtree.root != sh->rbtree.sentinel) {
+        node = ngx_rbtree_min(sh->rbtree.root, sh->rbtree.sentinel);
+        ngx_rbtree_delete(&sh->rbtree, node);
+        ngx_slab_free_locked(shpool, node);
+    }
+
+    sh->entries = 0;
     sh->state = NGX_CACHE_PURGE_INDEX_EMPTY;
-    rc = ngx_http_cache_purge_index_writers(ix, sh);
+    ngx_http_cache_purge_index_writers(ix, sh);
     ngx_http_cache_purge_index_unlock(ix);
 
-    return rc;
+    return NGX_OK;
 }
 
 
