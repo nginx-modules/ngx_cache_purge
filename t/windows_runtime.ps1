@@ -80,7 +80,12 @@ function Hold-Worker {
     $client.GetStream().Write($bytes, 0, $bytes.Length)
     $accept = $stall.AcceptTcpClientAsync()
     if (-not $accept.Wait(5000)) { throw 'The held request did not reach the stalled upstream' }
-    @{ Client = $client; Upstream = $accept.Result }
+    $upstream = $accept.Result
+    $upstream.ReceiveTimeout = 5000
+    # Closing a socket with unread input resets it, and the worker may lose the response.
+    $request = [IO.StreamReader]::new($upstream.GetStream())
+    while ($request.ReadLine()) { }
+    @{ Client = $client; Upstream = $upstream }
 }
 
 function Release-Worker($Held) {
