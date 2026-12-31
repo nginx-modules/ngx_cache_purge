@@ -482,7 +482,8 @@ sub start_origin {
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
                 } elsif (!$head && $status != 304) {
-                    print {$client} $body;
+                    print {$client} -f "$s->{root}/body-truncate"
+                                    ? substr($body, 0, 1) : $body;
                 }
             }
             close $client;
@@ -2304,6 +2305,14 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
                 controlled_origin => 1, empty_etag => 1,
                 cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
        1, 'stored upstream 502 responses are recorded');
+    my $truncated = sub {
+        my ($s, $uri) = @_;
+        write_file("$s->{root}/body-truncate", '');
+        $expect->(599)->($s, $uri);
+    };
+    is($fills->('index-truncated-body', '', 'stored', controlled_origin => 1,
+                get => $truncated),
+       0, 'responses whose body fails after the headers are not recorded');
     my $upgrade = sub {
         my ($s, $uri) = @_;
         write_file("$s->{root}/get-status", '101');

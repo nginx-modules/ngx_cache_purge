@@ -51,6 +51,12 @@ struct ngx_http_cache_purge_index_s {
     ngx_http_file_cache_t  *cache;
 };
 
+typedef struct {
+    ngx_http_cache_purge_index_t  *index;
+    ngx_http_cache_t              *cache;
+    ngx_log_t                     *log;
+} ngx_http_cache_purge_index_store_t;
+
 
 static ngx_http_output_header_filter_pt  ngx_http_cache_purge_next_header_filter;
 
@@ -398,12 +404,40 @@ ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
 }
 
 
+/*
+ * NGINX writes the cache file before it frees the request pool. A response
+ * whose body failed leaves no file, and its node no longer exists.
+ */
+static void
+ngx_http_cache_purge_index_stored(void *data)
+{
+    ngx_http_cache_purge_index_store_t  *store = data;
+    ngx_http_file_cache_t               *cache;
+    ngx_http_file_cache_node_t          *fcn;
+    ngx_flag_t                           exists;
+
+    cache = store->cache->file_cache;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+    fcn = ngx_http_cache_purge_cache_node(cache, store->cache->key);
+    exists = fcn != NULL && fcn->exists;
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    if (exists) {
+        ngx_http_cache_purge_index_record(store->index, store->cache,
+                                          store->log);
+    }
+}
+
+
 /* no_cache may read headers that later filters add. */
 static ngx_int_t
 ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
 {
-    ngx_http_cache_purge_index_t  *ix;
-    ngx_int_t                      rc;
+    ngx_http_cache_purge_index_t        *ix;
+    ngx_http_cache_purge_index_store_t  *store;
+    ngx_pool_cleanup_t                  *cln;
+    ngx_int_t                            rc;
 
     rc = ngx_http_cache_purge_next_header_filter(r);
     if (rc == NGX_ERROR || rc > NGX_OK
@@ -416,9 +450,20 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
              ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
              r->cache->file_cache);
 
-    if (ix != NULL) {
-        ngx_http_cache_purge_index_record(ix, r->cache, r->connection->log);
+    if (ix == NULL) {
+        return rc;
     }
+
+    cln = ngx_pool_cleanup_add(r->pool, sizeof(*store));
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    store = cln->data;
+    store->index = ix;
+    store->cache = r->cache;
+    store->log = r->connection->log;
+    cln->handler = ngx_http_cache_purge_index_stored;
 
     return rc;
 }
