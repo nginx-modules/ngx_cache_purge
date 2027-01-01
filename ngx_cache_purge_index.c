@@ -1000,13 +1000,12 @@ static void
 ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
     ngx_http_cache_purge_walk_ctx_t *ctx, ngx_http_cache_purge_index_hit_t *hit)
 {
-    ngx_http_file_cache_t       *cache;
-    ngx_http_file_cache_node_t  *fcn;
-    ngx_str_t                    path;
-    ngx_int_t                    rc;
-    off_t                        size;
-    const char                  *failed;
-    u_char                       buf[NGX_MAX_PATH];
+    ngx_http_file_cache_t  *cache;
+    ngx_str_t               path;
+    ngx_int_t               rc;
+    off_t                   size;
+    const char             *failed;
+    u_char                  buf[NGX_MAX_PATH];
 
     cache = ic->ix->cache;
     hit->drop = 0;
@@ -1031,26 +1030,15 @@ ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
     rc = ngx_http_cache_purge_index_unlink(ic, path.data,
                                            cache->path->name.len, &failed);
 
+    if (rc == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_CRIT, ctx->log, ngx_errno,
+                      "ngx_cache_purge: %s \"%V\" failed", failed, &path);
+        if (ctx->delete_errors != (ngx_uint_t) -1) {
+            ctx->delete_errors++;
+        }
+    }
+
     if (rc == NGX_ERROR || rc == NGX_ABORT) {
-        if (rc == NGX_ERROR) {
-            ngx_log_error(NGX_LOG_CRIT, ctx->log, ngx_errno,
-                          "ngx_cache_purge: %s \"%V\" failed", failed, &path);
-            if (ctx->delete_errors != (ngx_uint_t) -1) {
-                ctx->delete_errors++;
-            }
-        }
-
-        if (size > 0
-            && !ngx_http_cache_purge_index_gone(cache, hit->entry.md5))
-        {
-            ngx_shmtx_lock(&cache->shpool->mutex);
-            fcn = ngx_http_cache_purge_cache_node(cache, hit->entry.md5);
-            if (fcn != NULL) {
-                ngx_http_cache_purge_cache_node_restore(cache, fcn, size);
-            }
-            ngx_shmtx_unlock(&cache->shpool->mutex);
-        }
-
         return;
     }
 

@@ -481,9 +481,6 @@ ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
 ngx_int_t
 ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
     u_char *md5, off_t *size);
-void
-ngx_http_cache_purge_cache_node_restore(ngx_http_file_cache_t *cache,
-    ngx_http_file_cache_node_t *fcn, off_t size);
 ngx_int_t
 ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
     ngx_http_file_cache_t *cache, ngx_http_cache_purge_walk_ctx_t *ctx);

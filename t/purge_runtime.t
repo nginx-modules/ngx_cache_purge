@@ -2865,8 +2865,8 @@ sub check_undeletable {
           'the purge did not retry', 20);
     sleep 2.5;
     is($drops->(), 1, 'reconciliation keeps the entry of a file that could not be deleted');
-    is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'HIT',
-       'the cache still accounts for the file');
+    is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'MISS',
+       'a file that could not be deleted is not served');
     unlink "$s->{root}/gate.fail" or die $!;
     await(sub { !-e $file }, 'the last retry did not delete the file', 20);
     drain($s);

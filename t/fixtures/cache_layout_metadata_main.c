@@ -37,12 +37,8 @@ main(void)
     assert(ngx_http_cache_purge_invalidate_node(&cache, key, &size) == NGX_OK);
     assert(!locked && shared.size == 6 && size == 0);
 
-    ngx_http_cache_purge_cache_node_restore(&cache, &node, 3 * cache.bsize);
-    assert(node.exists && node.fs_size == 3 && shared.size == 9);
-    ngx_http_cache_purge_cache_node_restore(&cache, &node, 3 * cache.bsize);
-    assert(node.fs_size == 3 && shared.size == 9);
-
-    shared.size -= node.fs_size;
+    node.exists = 1;
+    node.fs_size = 3;
     node.deleting = 1;
     assert(ngx_http_cache_purge_invalidate_node(&cache, key, &size) == NGX_DECLINED);
     assert(!locked && !node.exists && node.fs_size == 0 && shared.size == 6);

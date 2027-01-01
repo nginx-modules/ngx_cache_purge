@@ -407,7 +407,7 @@ subtest 'native protocol and cache metadata layout' => sub {
     die 'missing core hexadecimal parser' unless defined $hex;
     write_file("$tmp/metadata.c", fixture('cache_layout_metadata_check')
                . $hex . "\n" . function('md5_decode') . function('cache_node')
-               . function('cache_node_clear') . function('cache_node_restore')
+               . function('cache_node_clear')
                . function('invalidate_node')
                . fixture('cache_layout_metadata_main'));
     run(@cc, @inc, "$tmp/metadata.c", '-o', "$tmp/metadata");

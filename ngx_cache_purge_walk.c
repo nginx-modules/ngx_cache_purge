@@ -729,24 +729,6 @@ ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
 }
 
 
-/* Undo the clearing of a node whose file could not be deleted. */
-void
-ngx_http_cache_purge_cache_node_restore(ngx_http_file_cache_t *cache,
-    ngx_http_file_cache_node_t *fcn, off_t size)
-{
-    if (fcn->exists) {
-        return;
-    }
-#if (nginx_version >= 1000001)
-    fcn->fs_size = size / cache->bsize;
-#else
-    fcn->length = size;
-#endif
-    cache->sh->size += size / cache->bsize;
-    fcn->exists = 1;
-}
-
-
 /* The cache lock and the pending-task lock are never nested. */
 ngx_int_t
 ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
