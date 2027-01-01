@@ -2642,6 +2642,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     # quit signal. Once the interval has passed, that tick reconciles. The
     # replaced metadata is still cold, so no other worker can.
     my ($old) = live_workers($s);
+    $s->{stopped} = [$old];
     kill 'STOP', $old or die $!;
     @$s{qw(keys_zone inactive)} = ('4m', '1h');
     reload_server($s);
@@ -2649,6 +2650,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
         for 1 .. 8;
     sleep 2;
     kill 'CONT', $old or die $!;
+    $s->{stopped} = [];
     await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
     is($dropped->(), 20, 'a retiring worker drops no entries of the replacement cache');
     is((index_builds($s))[1], 8, 'the rebuilt index has the files of the replacement cache');
