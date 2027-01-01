@@ -2324,6 +2324,12 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
     }
 };
 
+sub release_gate {
+    my ($s) = @_;
+    open my $gate, '>', "$s->{root}/gate" or die $!;
+    close $gate or die $!;
+}
+
 SKIP: {
 skip 'a worker is held inside unlinkat() on Linux', 2 unless $^O eq 'linux';
 
@@ -2346,12 +2352,6 @@ my $hold_purge = sub {
     ok(-e $targets[-1], 'the purge is held before its last file');
     return ($s, $purge, $stray, @targets);
 };
-my $open_gate = sub {
-    my ($s) = @_;
-    open my $gate, '>', "$s->{root}/gate" or die $!;
-    close $gate or die $!;
-};
-
 subtest 'an indexed purge outlives the worker that runs it' => sub {
     for my $signal ('KILL', 'TERM') {
         my ($s, $purge, $stray, @targets)
@@ -2359,7 +2359,7 @@ subtest 'an indexed purge outlives the worker that runs it' => sub {
         like(finish_request($purge), qr/^HTTP\/1\.1 202 /, 'the purge is accepted');
         my ($worker) = live_workers($s);
         kill $signal, $worker or die $!;
-        $open_gate->($s) if $signal eq 'TERM';
+        release_gate($s) if $signal eq 'TERM';
         await(sub { !grep { $_ == $worker } live_workers($s) },
               "the worker did not exit after SIG$signal", 20);
         await(sub { !grep { -e $_ } @targets },
@@ -2374,7 +2374,7 @@ subtest 'an indexed purge walks the directory once its index is emptied' => sub 
     my ($s, $purge, $stray, @targets) = $hold_purge->('index-emptied', background => 0);
     $s->{keys_zone} = '4m';
     reload_server($s);
-    $open_gate->($s);
+    release_gate($s);
     like(finish_request($purge), qr/^HTTP\/1\.1 200 /, 'the purge completes');
     ok(!grep({ -e $_ } @targets), 'every match is deleted');
     ok(!-e $stray, 'the rest of the purge is a walk');
@@ -2810,16 +2810,17 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
     stop_server($s);
 };
 
-# An EIO from unlinkat() while "gate.fail" exists.
+# Holds the first unlinkat() and fails each one while "gate.fail" exists.
 sub start_undeletable {
-    my %options = (index => '1m a=512k', reconcile => '1s', workers => 1, undeletable => 1,
+    my %options = (index => '1m a=512k', reconcile => '1s', workers => 2, undeletable => 1,
                    gate => md5_hex('/cache/undeletable'), gate_call => 'unlinkat');
     my $s = start_server('index-undeletable', %options);
     my $prefix = warm($s);
     stop_server($s);
     my $gone = fixture($s, '/cache/gone', $prefix);
     unlink "$s->{root}/error.log";
-    write_file("$s->{root}/gate.$_", '') for qw(reached fail);
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    write_file("$s->{root}/gate.fail", '');
     $s = start_server('index-undeletable', %options);
     is(index_built($s, 'a'), 2, 'the key index is built');
     unlink $gone or die $!;
@@ -2838,10 +2839,13 @@ sub check_undeletable {
           'the response was not stored');
     my ($file) = keyed_files($s, '/cache/undeletable');
     is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, 'purge accepted');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach the gate');
+    await(sub { $drops->() == 2 }, 'the key was not dropped while its file was deleted', 20);
+    release_gate($s);
     await(sub { (() = read_file("$s->{root}/error.log") =~ /unlinkat\(\) .* failed \(5: /g) == 3 },
           'the purge did not retry', 20);
     sleep 2.5;
-    is($drops->(), 1, 'reconciliation keeps the entry of a file that could not be deleted');
+    is($drops->(), 2, 'reconciliation keeps the entry of a file that could not be deleted');
     is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'HIT',
        'the cache still accounts for the file');
     unlink "$s->{root}/gate.fail" or die $!;

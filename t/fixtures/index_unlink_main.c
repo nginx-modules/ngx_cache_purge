@@ -93,6 +93,10 @@ main(void)
     assert(mkdir(below("a"), 0700) == 0 && mkdir(below("a/dir"), 0700) == 0);
     assert(delete("a/dir") == NGX_ABORT && exists("a/dir"));
     store("outside/1");
+    store("outside/2");
+    assert(symlink("../outside/2", below("a/link")) == 0);
+    assert(delete("a/link") == NGX_OK && !exists("a/link"));
+    assert(exists("outside/2"));
     assert(symlink("outside", below("e")) == 0);
     assert(delete("e/1") == NGX_ABORT && exists("outside/1"));
 

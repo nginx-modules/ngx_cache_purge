@@ -344,6 +344,7 @@ struct ngx_http_cache_purge_dir_s {
 
 typedef struct {
     size_t  len;
+    u_char  truncated;
     u_char  md5[NGX_HTTP_CACHE_KEY_LEN];
     u_char  key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
 } ngx_http_cache_purge_index_entry_t;

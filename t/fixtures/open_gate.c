@@ -91,10 +91,10 @@ unlinkat(int dirfd, const char *path, int flags)
     if (real == NULL) {
         real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
     }
+    gate_wait("unlinkat", path);
     if (strcmp(path, gate_name) == 0 && access(gate_fail, F_OK) == 0) {
         errno = EIO;
         return -1;
     }
-    gate_wait("unlinkat", path);
     return real(dirfd, path, flags);
 }

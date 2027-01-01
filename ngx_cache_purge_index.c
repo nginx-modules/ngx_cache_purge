@@ -286,6 +286,7 @@ ngx_http_cache_purge_index_entry(ngx_http_cache_purge_index_entry_t *e,
     ngx_http_cache_purge_index_node_t *n)
 {
     e->len = n->len;
+    e->truncated = n->truncated;
     ngx_memcpy(e->md5, n->md5, NGX_HTTP_CACHE_KEY_LEN);
     ngx_memcpy(e->key, n->key, n->len);
 }
@@ -904,7 +905,7 @@ ngx_http_cache_purge_index_unlink(ngx_http_cache_purge_index_cursor_t *ic,
         return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
     }
 
-    if (!ngx_is_file(&info) || !ngx_http_cache_purge_plain(&info)) {
+    if (ngx_is_dir(&info)) {
         return NGX_ABORT;
     }
 
@@ -938,6 +939,38 @@ ngx_http_cache_purge_index_path(ngx_path_t *path, u_char *md5, u_char *buf,
     name->data = buf;
 
     return NGX_OK;
+}
+
+
+/*
+ * Reconciliation may have dropped the entry while the node was cleared. The
+ * node is restored first, or the entry could be dropped again.
+ */
+static void
+ngx_http_cache_purge_index_keep(ngx_http_cache_purge_index_cursor_t *ic,
+    ngx_http_cache_purge_index_entry_t *e, off_t size, ngx_log_t *log)
+{
+    ngx_http_cache_purge_index_sh_t  *sh;
+    ngx_http_file_cache_node_t       *fcn;
+    ngx_http_file_cache_t            *cache;
+
+    cache = ic->ix->cache;
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+    fcn = ngx_http_cache_purge_cache_node(cache, e->md5);
+    if (fcn != NULL) {
+        ngx_http_cache_purge_cache_node_restore(cache, fcn, size);
+    }
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    sh = ngx_http_cache_purge_index_lock(ic->ix);
+    if (sh->state == NGX_CACHE_PURGE_INDEX_READY
+        && sh->generation == ic->generation)
+    {
+        (void) ngx_http_cache_purge_index_add(ic->ix, sh, e->key, e->len,
+                                              e->truncated, e->md5, log);
+    }
+    ngx_http_cache_purge_index_unlock(ic->ix);
 }
 
 
@@ -988,12 +1021,7 @@ ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
         }
 
         if (size > 0) {
-            ngx_shmtx_lock(&cache->shpool->mutex);
-            fcn = ngx_http_cache_purge_cache_node(cache, hit->entry.md5);
-            if (fcn != NULL) {
-                ngx_http_cache_purge_cache_node_restore(cache, fcn, size);
-            }
-            ngx_shmtx_unlock(&cache->shpool->mutex);
+            ngx_http_cache_purge_index_keep(ic, &hit->entry, size, ctx->log);
         }
 
         return;
