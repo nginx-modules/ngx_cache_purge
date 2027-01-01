@@ -599,6 +599,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
     ngx_http_cache_purge_state_t  *st;
+    ngx_str_t              *key;
     ngx_int_t               rc, orc, noent;
     off_t                   size;
 
@@ -649,6 +650,9 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 
     c     = r->cache;
     cache = c->file_cache;
+    key   = c->keys.elts;
+
+    ngx_http_cache_purge_index_purging(cache, key->data, key->len, c->key);
 
     ngx_shmtx_lock(&cache->shpool->mutex);
 

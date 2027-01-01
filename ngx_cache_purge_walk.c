@@ -844,9 +844,15 @@ ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
                 return;
             }
             /* Invalidate the native cache node before deleting its file. */
-            if (ngx_http_cache_purge_md5_decode(path, md5) != NGX_OK
-                || ngx_http_cache_purge_invalidate_node(ctx->cache, md5, &size)
-                   != NGX_OK)
+            if (ngx_http_cache_purge_md5_decode(path, md5) != NGX_OK) {
+                return;
+            }
+
+            ngx_http_cache_purge_index_purging(ctx->cache, ctx->key_partial,
+                                               ctx->key_len, md5);
+
+            if (ngx_http_cache_purge_invalidate_node(ctx->cache, md5, &size)
+                != NGX_OK)
             {
                 return;
             }

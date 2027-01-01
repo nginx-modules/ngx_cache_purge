@@ -524,6 +524,13 @@ ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
     ngx_uint_t limit);
 void
 ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor);
+/*
+ * Reconciliation keeps a marked entry until its file is gone. Call it before
+ * the node is cleared, without cache->shpool->mutex held.
+ */
+void
+ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5);
 ngx_flag_t
 ngx_http_cache_purge_index_check_upgrade(
     ngx_http_cache_purge_main_conf_t *cmcf);

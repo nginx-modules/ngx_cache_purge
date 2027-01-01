@@ -957,6 +957,34 @@ ngx_http_cache_purge_index_gone(ngx_http_file_cache_t *cache, u_char *md5)
 }
 
 
+void
+ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5)
+{
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_t       *ix;
+
+    ix = ngx_http_cache_purge_index_of_cache(
+             ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                                 ngx_http_cache_purge_module),
+             cache);
+    if (ix == NULL) {
+        return;
+    }
+
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    n = ngx_http_cache_purge_index_find(sh, key,
+            ngx_min(len, NGX_CACHE_PURGE_INDEX_KEY_MAX), md5);
+    if (n != NULL) {
+        n->purging = 1;
+    }
+
+    ngx_http_cache_purge_index_unlock(ix);
+}
+
+
 static void
 ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
     ngx_http_cache_purge_walk_ctx_t *ctx, ngx_http_cache_purge_index_hit_t *hit)
@@ -1001,7 +1029,9 @@ ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
             }
         }
 
-        if (size > 0) {
+        if (size > 0
+            && !ngx_http_cache_purge_index_gone(cache, hit->entry.md5))
+        {
             ngx_shmtx_lock(&cache->shpool->mutex);
             fcn = ngx_http_cache_purge_cache_node(cache, hit->entry.md5);
             if (fcn != NULL) {

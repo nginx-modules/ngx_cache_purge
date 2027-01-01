@@ -35,15 +35,21 @@ gate_load(void)
     }
 }
 
+static const char *
+gate_base(const char *path)
+{
+    const char *base = strrchr(path, '/');
+
+    return base != NULL ? base + 1 : path;
+}
+
 static void
 gate_wait(const char *call, const char *path)
 {
-    const char *base = strrchr(path, '/');
-    char        c;
-    int         fd;
+    char  c;
+    int   fd;
 
-    base = base != NULL ? base + 1 : path;
-    if (strcmp(call, gate_call) != 0 || strcmp(base, gate_name) != 0
+    if (strcmp(call, gate_call) != 0 || strcmp(gate_base(path), gate_name) != 0
         || __atomic_exchange_n(&gate_used, 1, __ATOMIC_SEQ_CST)) {
         return;
     }
@@ -83,6 +89,20 @@ gate_wait(const char *call, const char *path)
 GATE_OPENAT(openat)
 GATE_OPENAT(openat64)
 
+/* Whether the deletion fails is settled before it is held. */
+static int
+gate_delete(const char *call, const char *path)
+{
+    int  fails = strcmp(gate_base(path), gate_name) == 0
+                 && access(gate_fail, F_OK) == 0;
+
+    gate_wait(call, path);
+    if (fails) {
+        errno = EIO;
+    }
+    return fails ? -1 : 0;
+}
+
 int
 unlink(const char *path)
 {
@@ -91,8 +111,7 @@ unlink(const char *path)
     if (real == NULL) {
         real = (int (*)(const char *)) dlsym(RTLD_NEXT, "unlink");
     }
-    gate_wait("unlink", path);
-    return real(path);
+    return gate_delete("unlink", path) == -1 ? -1 : real(path);
 }
 
 int
@@ -103,10 +122,5 @@ unlinkat(int dirfd, const char *path, int flags)
     if (real == NULL) {
         real = (int (*)(int, const char *, int)) dlsym(RTLD_NEXT, "unlinkat");
     }
-    gate_wait("unlinkat", path);
-    if (strcmp(path, gate_name) == 0 && access(gate_fail, F_OK) == 0) {
-        errno = EIO;
-        return -1;
-    }
-    return real(dirfd, path, flags);
+    return gate_delete("unlinkat", path) == -1 ? -1 : real(dirfd, path, flags);
 }
