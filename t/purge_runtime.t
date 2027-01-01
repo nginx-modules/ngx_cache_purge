@@ -569,6 +569,7 @@ sub start_server {
             $ENV{OPEN_GATE_NAME} = $gate;
             $ENV{OPEN_GATE_FIFO} = "$s->{root}/gate";
             $ENV{OPEN_GATE_CALL} = $s->{gate_call} if $s->{gate_call};
+            $ENV{OPEN_GATE_HELD} = $s->{gate_held} if $s->{gate_held};
             $ENV{ASAN_OPTIONS} = join ':', grep { length } $ENV{ASAN_OPTIONS} // '',
                                  'verify_asan_link_order=0';
         }
@@ -2917,6 +2918,34 @@ sub check_failed_deletion {
     stop_server($s);
 }
 
+# A purge deletes the file, which is then stored again. A second purge fails to
+# delete that one before the first purge drops the key.
+sub check_refilled_deletion {
+    my ($s) = @_;
+    my $uri = '/cache/undeletable';
+    my $store = sub {
+        my ($stored) = @_;
+        await(sub { (request($s, $stored)->{headers}{'x-cache'} || '') eq 'HIT' },
+              "$stored was not stored");
+    };
+    unlink "$s->{root}/gate.fail" or die $!;
+    write_file("$s->{root}/origin/$_", 'stored') for qw(undeletable undeletable2);
+    $store->($_) for $uri, "${uri}2";
+    is(request($s, "$uri*", 'PURGE')->{status}, 202, 'purge accepted');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach its second file');
+    $store->($uri);
+    my ($file) = keyed_files($s, $uri);
+    write_file("$s->{root}/gate.fail", '');
+    is(request($s, $uri, 'PURGE')->{status}, 500, 'the second purge fails');
+    release_gate($s);
+    drain($s);
+    unlink "$s->{root}/gate.fail" or die $!;
+    is(request($s, "$uri*", 'PURGE')->{status}, 202, 'wildcard purge accepted');
+    await(sub { !-e $file }, 'the index lost the key of the stored file', 20);
+    drain($s);
+    stop_server($s);
+}
+
 # An exact purge fails to delete a file that the index build has not reached.
 sub check_unbuilt_deletion {
     my ($s) = @_;
@@ -2994,6 +3023,9 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
            start_undeletable('index-overlapping')) : ();
     my $unbuilt = $^O eq 'linux'
         ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
+    check_refilled_deletion(start_undeletable('index-refilled',
+                                              gate_held => md5_hex('/cache/undeletable2')))
+        if $^O eq 'linux';
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
            variant => start_undeletable('index-failed-variant',

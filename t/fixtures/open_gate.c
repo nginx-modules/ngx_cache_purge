@@ -9,7 +9,8 @@
 #include <string.h>
 #include <unistd.h>
 
-static char gate_name[NAME_MAX + 1], gate_fifo[PATH_MAX], gate_reached[PATH_MAX];
+static char gate_name[NAME_MAX + 1], gate_held[NAME_MAX + 1];
+static char gate_fifo[PATH_MAX], gate_reached[PATH_MAX];
 static char gate_fail[PATH_MAX];
 static char gate_call[sizeof("unlinkat")];
 static int gate_used;
@@ -18,12 +19,14 @@ __attribute__((constructor)) static void
 gate_load(void)
 {
     const char *name = getenv("OPEN_GATE_NAME"), *fifo = getenv("OPEN_GATE_FIFO");
-    const char *call = getenv("OPEN_GATE_CALL");
+    const char *call = getenv("OPEN_GATE_CALL"), *held = getenv("OPEN_GATE_HELD");
 
     if (name == NULL || fifo == NULL
         || snprintf(gate_call, sizeof(gate_call), "%s", call != NULL ? call : "openat")
            >= (int) sizeof(gate_call)
         || snprintf(gate_name, sizeof(gate_name), "%s", name) >= (int) sizeof(gate_name)
+        || snprintf(gate_held, sizeof(gate_held), "%s", held != NULL ? held : name)
+           >= (int) sizeof(gate_held)
         || snprintf(gate_fifo, sizeof(gate_fifo), "%s", fifo) >= (int) sizeof(gate_fifo)
         || snprintf(gate_reached, sizeof(gate_reached), "%s.reached", fifo)
            >= (int) sizeof(gate_reached)
@@ -49,7 +52,7 @@ gate_wait(const char *call, const char *path)
     char  c;
     int   fd;
 
-    if (strcmp(call, gate_call) != 0 || strcmp(gate_base(path), gate_name) != 0
+    if (strcmp(call, gate_call) != 0 || strcmp(gate_base(path), gate_held) != 0
         || __atomic_exchange_n(&gate_used, 1, __ATOMIC_SEQ_CST)) {
         return;
     }

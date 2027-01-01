@@ -75,6 +75,7 @@ typedef struct {
 typedef struct {
     ngx_http_cache_purge_index_entry_t  entry;
     ngx_flag_t                          drop;
+    u_char                              purging;
 } ngx_http_cache_purge_index_hit_t;
 
 
@@ -213,6 +214,16 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
     }
 
     return NULL;
+}
+
+
+/* Every mark differs from the last, so that a purge can tell its own. */
+static u_char
+ngx_http_cache_purge_index_mark(ngx_http_cache_purge_index_node_t *n)
+{
+    n->purging = (u_char) (n->purging % 255 + 1);
+
+    return n->purging;
 }
 
 
@@ -989,7 +1000,8 @@ ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
         && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5,
                                           ngx_cycle->log) == NGX_OK)
     {
-        ngx_http_cache_purge_index_find(sh, key, len, md5)->purging = 1;
+        (void) ngx_http_cache_purge_index_mark(
+                   ngx_http_cache_purge_index_find(sh, key, len, md5));
     }
 
     ngx_http_cache_purge_index_unlock(ix);
@@ -1180,7 +1192,7 @@ ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_cursor_t *ic,
             break;
         }
 
-        n->purging = 1;
+        hits[*count].purging = ngx_http_cache_purge_index_mark(n);
         ngx_http_cache_purge_index_entry(&hits[(*count)++].entry, n);
 
         n = ngx_http_cache_purge_index_next(sh, n);
@@ -1228,7 +1240,7 @@ ngx_http_cache_purge_index_drop(ngx_http_cache_purge_index_t *ix,
         n = ngx_http_cache_purge_index_find(sh, hits[i].entry.key,
                                             hits[i].entry.len,
                                             hits[i].entry.md5);
-        if (n != NULL) {
+        if (n != NULL && n->purging == hits[i].purging) {
             ngx_http_cache_purge_index_remove(ix, sh, n);
             dropped++;
         }
@@ -1499,6 +1511,7 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
 
         if (ngx_http_cache_purge_index_evicted(cache, n->md5)) {
             if (n->purging) {
+                hits[count].purging = n->purging;
                 hits[count++].entry = sh->reconciled;
 
             } else {
