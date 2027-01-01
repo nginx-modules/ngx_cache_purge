@@ -2812,9 +2812,10 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
 
 # Holds the first deletion of one file and fails each one while "gate.fail"
 # exists. The file is that of "/cache/undeletable", or its variant $variant.
+# With $unbuilt the file is there from the start and the index build is held.
 sub start_undeletable {
     my ($name, %extra) = @_;
-    my $variant = delete $extra{variant};
+    my ($variant, $unbuilt) = delete @extra{qw(variant unbuilt)};
     my %options = (index => '1m a=512k', reconcile => '1s', workers => 2, undeletable => 1,
                    gate => md5_hex($variant || '/cache/undeletable'), gate_call => 'unlinkat',
                    %extra);
@@ -2824,10 +2825,12 @@ sub start_undeletable {
     my $gone = fixture($s, '/cache/gone', $prefix);
     name_variant(fixture($s, '/cache/undeletable', $prefix, hashed_directory($s, $variant)),
                  $variant) if $variant;
+    fixture($s, '/cache/undeletable', $prefix) if $unbuilt;
     unlink "$s->{root}/error.log";
     POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
     write_file("$s->{root}/gate.fail", '');
     $s = start_server($name, %options);
+    return $s if $unbuilt;
     is(index_built($s, 'a'), $variant ? 3 : 2, 'the key index is built');
     unlink $gone or die $!;
     return $s;
@@ -2914,6 +2917,24 @@ sub check_failed_deletion {
     stop_server($s);
 }
 
+# An exact purge fails to delete a file that the index build has not reached.
+sub check_unbuilt_deletion {
+    my ($s) = @_;
+    my ($file) = keyed_files($s, '/cache/undeletable');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the build did not reach the file');
+    await(sub { read_file("$s->{root}/error.log") =~ /http file cache: \Q$s->{cache}\E / },
+          'the cache loader did not finish', 120);
+    is(request($s, '/cache/undeletable', 'PURGE')->{status}, 500, 'the purge fails');
+    release_gate($s);
+    index_built($s, 'a');
+    sleep 2.5;
+    unlink "$s->{root}/gate.fail" or die $!;
+    is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, 'wildcard purge accepted');
+    await(sub { !-e $file }, 'the index lost the key of the unbuilt file', 20);
+    drain($s);
+    stop_server($s);
+}
+
 # Turns a fixture into a Vary variant stored under the hash of $name.
 sub name_variant {
     my ($path, $name) = @_;
@@ -2971,6 +2992,8 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
         ? (start_undeletable('index-undeletable'),
            start_undeletable('index-killed', worker_killed => 1),
            start_undeletable('index-overlapping')) : ();
+    my $unbuilt = $^O eq 'linux'
+        ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
            variant => start_undeletable('index-failed-variant',
@@ -3018,6 +3041,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_killed_deletion($killed) if $killed;
     check_overlapping_deletion($overlapping) if $overlapping;
     check_failed_deletion($_, $failed{$_}) for sort keys %failed;
+    check_unbuilt_deletion($unbuilt) if $unbuilt;
     check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');
     sleep 2;

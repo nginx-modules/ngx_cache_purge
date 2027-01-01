@@ -467,6 +467,14 @@ ngx_http_cache_purge_index_key(ngx_http_cache_t *c, u_char *buf,
 }
 
 
+static ngx_flag_t
+ngx_http_cache_purge_index_records(ngx_http_cache_purge_index_sh_t *sh)
+{
+    return sh->state != NGX_CACHE_PURGE_INDEX_FAILED
+           && sh->state != NGX_CACHE_PURGE_INDEX_RESETTING;
+}
+
+
 static void
 ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_t *c, ngx_log_t *log)
@@ -477,8 +485,7 @@ ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
 
     len = ngx_http_cache_purge_index_key(c, key, &truncated);
 
-    if (sh->state != NGX_CACHE_PURGE_INDEX_FAILED
-        && sh->state != NGX_CACHE_PURGE_INDEX_RESETTING
+    if (ngx_http_cache_purge_index_records(sh)
         && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, c->key,
                                           log) == NGX_OK)
     {
@@ -957,13 +964,14 @@ ngx_http_cache_purge_index_gone(ngx_http_file_cache_t *cache, u_char *md5)
 }
 
 
+/* A build may not have reached the file yet, so the entry is recorded too. */
 void
 ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
     size_t len, u_char *md5)
 {
-    ngx_http_cache_purge_index_node_t  *n;
-    ngx_http_cache_purge_index_sh_t    *sh;
-    ngx_http_cache_purge_index_t       *ix;
+    ngx_http_cache_purge_index_sh_t  *sh;
+    ngx_http_cache_purge_index_t     *ix;
+    ngx_flag_t                        truncated;
 
     ix = ngx_http_cache_purge_index_of_cache(
              ngx_http_cycle_get_module_main_conf(ngx_cycle,
@@ -973,12 +981,15 @@ ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
         return;
     }
 
+    truncated = len > NGX_CACHE_PURGE_INDEX_KEY_MAX;
+    len = ngx_min(len, NGX_CACHE_PURGE_INDEX_KEY_MAX);
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    n = ngx_http_cache_purge_index_find(sh, key,
-            ngx_min(len, NGX_CACHE_PURGE_INDEX_KEY_MAX), md5);
-    if (n != NULL) {
-        n->purging = 1;
+    if (ngx_http_cache_purge_index_records(sh)
+        && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5,
+                                          ngx_cycle->log) == NGX_OK)
+    {
+        ngx_http_cache_purge_index_find(sh, key, len, md5)->purging = 1;
     }
 
     ngx_http_cache_purge_index_unlock(ix);
