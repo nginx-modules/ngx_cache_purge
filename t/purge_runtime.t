@@ -2812,22 +2812,24 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
 
 # Holds the first unlinkat() and fails each one while "gate.fail" exists.
 sub start_undeletable {
+    my ($name, %extra) = @_;
     my %options = (index => '1m a=512k', reconcile => '1s', workers => 2, undeletable => 1,
-                   gate => md5_hex('/cache/undeletable'), gate_call => 'unlinkat');
-    my $s = start_server('index-undeletable', %options);
+                   gate => md5_hex('/cache/undeletable'), gate_call => 'unlinkat', %extra);
+    my $s = start_server($name, %options);
     my $prefix = warm($s);
     stop_server($s);
     my $gone = fixture($s, '/cache/gone', $prefix);
     unlink "$s->{root}/error.log";
     POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
     write_file("$s->{root}/gate.fail", '');
-    $s = start_server('index-undeletable', %options);
+    $s = start_server($name, %options);
     is(index_built($s, 'a'), 2, 'the key index is built');
     unlink $gone or die $!;
     return $s;
 }
 
-sub check_undeletable {
+# Holds a purge at its only file until reconciliation has passed the key.
+sub hold_undeletable {
     my ($s) = @_;
     my $drops = sub {
         return scalar(() = read_file("$s->{root}/error.log")
@@ -2840,12 +2842,19 @@ sub check_undeletable {
     my ($file) = keyed_files($s, '/cache/undeletable');
     is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, 'purge accepted');
     await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach the gate');
-    await(sub { $drops->() == 2 }, 'the key was not dropped while its file was deleted', 20);
+    sleep 2.5;
+    is($drops->(), 1, 'reconciliation keeps the entry of a file that is being deleted');
+    return ($file, $drops);
+}
+
+sub check_undeletable {
+    my ($s) = @_;
+    my ($file, $drops) = hold_undeletable($s);
     release_gate($s);
     await(sub { (() = read_file("$s->{root}/error.log") =~ /unlinkat\(\) .* failed \(5: /g) == 3 },
           'the purge did not retry', 20);
     sleep 2.5;
-    is($drops->(), 2, 'reconciliation keeps the entry of a file that could not be deleted');
+    is($drops->(), 1, 'reconciliation keeps the entry of a file that could not be deleted');
     is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'HIT',
        'the cache still accounts for the file');
     unlink "$s->{root}/gate.fail" or die $!;
@@ -2854,8 +2863,20 @@ sub check_undeletable {
     stop_server($s);
 }
 
+sub check_killed_deletion {
+    my ($s) = @_;
+    my ($file) = hold_undeletable($s);
+    unlink "$s->{root}/gate.fail" or die $!;
+    kill 'KILL', read_file("$s->{root}/gate.reached") or die $!;
+    await(sub { !-e $file }, 'the next worker did not delete the file', 20);
+    drain($s);
+    stop_server($s);
+}
+
 subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
-    my $undeletable = $^O eq 'linux' ? start_undeletable() : undef;
+    my ($undeletable, $killed) = $^O eq 'linux'
+        ? (start_undeletable('index-undeletable'),
+           start_undeletable('index-killed', worker_killed => 1)) : ();
     my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
                    controlled_origin => 1, workers => 1,
                    cache_settings => 'proxy_cache_bypass $http_x_bypass;');
@@ -2896,6 +2917,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     await(sub { $dropped->() >= 20 }, 'evicted entries were not dropped', 120);
     is($dropped->(), 20, 'evicted and unwritten files are dropped once the cache is loaded');
     check_undeletable($undeletable) if $undeletable;
+    check_killed_deletion($killed) if $killed;
     $fail->('/cache/failed-later');
     sleep 2;
     is($dropped->(), 20, 'a later response whose body fails does not stay recorded');

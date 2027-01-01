@@ -319,7 +319,7 @@ Default: 10m
 Context: http
 ```
 
-How often each key index is checked against its cache zone, and how long an index that ran out of memory waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
+How often each key index is checked against its cache zone, and how long an index that ran out of memory waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. It looks for the file of each such entry first, and keeps the entry of a file that is still on the disk because its deletion is running, failed or was interrupted. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
 
 ## `cache_purge_namespace`
 

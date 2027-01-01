@@ -52,7 +52,7 @@ gate_wait(const char *call, const char *path)
     if (fd == -1 && errno == EEXIST) {
         return;
     }
-    if (fd == -1 || close(fd) == -1) {
+    if (fd == -1 || dprintf(fd, "%ld", (long) getpid()) < 0 || close(fd) == -1) {
         abort();
     }
     do {
