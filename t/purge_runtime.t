@@ -2873,7 +2873,59 @@ sub check_killed_deletion {
     stop_server($s);
 }
 
+# Turns a fixture into a Vary variant stored under the hash of $name.
+sub name_variant {
+    my ($path, $name) = @_;
+    my $fields = cache_header_layout()->{fields};
+    my $data = read_file($path);
+    substr($data, $fields->{vary_len}[0], $fields->{vary_len}[1]) = "\1";
+    substr($data, $fields->{variant}[0], $fields->{variant}[1]) = pack('H*', md5_hex($name));
+    my $variant = dirname($path) . '/' . md5_hex($name);
+    write_file($variant, $data);
+    unlink $path or die $!;
+    return $variant;
+}
+
+# Holds the cache manager in the deletion of a file it evicts.
+sub start_evicting {
+    my ($mode, %extra) = @_;
+    my $uri = $mode eq 'variant' ? '/cache/variant-file' : '/cache/evicting';
+    my %options = (inactive => '1s', background => 0, gate => md5_hex($uri),
+                   gate_call => 'unlink', %extra);
+    my $s = start_server("evicting-$mode", %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my $file = fixture($s, $mode eq 'variant' ? '/cache/evicting' : $uri, $prefix,
+                       hashed_directory($s, $uri));
+    $file = name_variant($file, $uri) if $mode eq 'variant';
+    unlink "$s->{root}/error.log";
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    return [start_server("evicting-$mode", %options), $file];
+}
+
+sub check_evicting {
+    my ($mode, $s, $file) = @_;
+    await(sub { -e "$s->{root}/gate.reached" }, "$mode: the manager did not evict the file", 120);
+    my $uri = '/cache/evicting' . ($mode eq 'indexed' ? '*' : '');
+    for my $attempt (1, 2) {
+        my $status = request($s, $uri, 'PURGE')->{status};
+        cmp_ok($status, '<', 500, "$mode: purge $attempt completes");
+        ok(-e $file, "$mode: purge $attempt leaves the file to the cache manager");
+    }
+    release_gate($s);
+    await(sub { !-e $file }, "$mode: the manager did not delete the file");
+    if ($mode eq 'indexed') {
+        await(sub { my $n = 0;
+                    $n += $_ for read_file("$s->{root}/error.log") =~ /dropped (\d+) entries/g;
+                    $n == 2 }, 'the entry of the evicted file was not dropped', 20);
+    }
+    stop_server($s);
+}
+
 subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
+    my %evicting = $^O eq 'linux'
+        ? (indexed => start_evicting('indexed', index => '1m', reconcile => '1s'),
+           map { $_ => start_evicting($_) } qw(exact variant)) : ();
     my ($undeletable, $killed) = $^O eq 'linux'
         ? (start_undeletable('index-undeletable'),
            start_undeletable('index-killed', worker_killed => 1)) : ();
@@ -2918,6 +2970,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     is($dropped->(), 20, 'evicted and unwritten files are dropped once the cache is loaded');
     check_undeletable($undeletable) if $undeletable;
     check_killed_deletion($killed) if $killed;
+    check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');
     sleep 2;
     is($dropped->(), 20, 'a later response whose body fails does not stay recorded');

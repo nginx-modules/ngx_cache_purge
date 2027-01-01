@@ -16,7 +16,8 @@ int main(void)
     FIELD(header_start); printf(",");
     FIELD(body_start); printf(",");
     FIELD(etag_len); printf(",");
-    FIELD(vary_len);
+    FIELD(vary_len); printf(",");
+    FIELD(variant);
     printf("}}\n");
     return 0;
 }

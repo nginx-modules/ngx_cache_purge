@@ -600,6 +600,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
     ngx_http_cache_t       *c;
     ngx_http_cache_purge_state_t  *st;
     ngx_int_t               rc, orc, noent;
+    off_t                   size;
 
     st = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
     if (st == NULL) {
@@ -656,7 +657,7 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         return noent;
     }
 
-    ngx_http_cache_purge_cache_node_clear(cache, c->node);
+    rc = ngx_http_cache_purge_cache_node_clear(cache, c->node, &size);
 # if (nginx_version >= 8001) \
      || ((nginx_version < 8000) && (nginx_version >= 7060))
     c->node->updating = 0;
@@ -665,6 +666,10 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 # endif
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    if (rc != NGX_OK) {
+        return noent;
+    }
 
     rc = ngx_http_cache_purge_unlink(r->connection->log, c->file.name.data, NULL);
     if (rc == NGX_OK)

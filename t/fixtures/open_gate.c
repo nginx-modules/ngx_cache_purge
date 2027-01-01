@@ -84,6 +84,18 @@ GATE_OPENAT(openat)
 GATE_OPENAT(openat64)
 
 int
+unlink(const char *path)
+{
+    static int (*real)(const char *);
+
+    if (real == NULL) {
+        real = (int (*)(const char *)) dlsym(RTLD_NEXT, "unlink");
+    }
+    gate_wait("unlink", path);
+    return real(path);
+}
+
+int
 unlinkat(int dirfd, const char *path, int flags)
 {
     static int (*real)(int, const char *, int);

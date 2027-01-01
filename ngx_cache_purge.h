@@ -470,9 +470,17 @@ ngx_http_cache_purge_access_handler(ngx_http_request_t *r);
  */
 ngx_http_file_cache_node_t *
 ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5);
-off_t
+/*
+ * Both set *size to what they subtract from the cache, and return NGX_DECLINED
+ * if the cache manager is deleting the file: the caller must not delete it too.
+ */
+ngx_int_t
 ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
-    ngx_http_file_cache_node_t *fcn);
+    ngx_http_file_cache_node_t *fcn, off_t *size);
+/* Takes the cache lock itself. */
+ngx_int_t
+ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
+    u_char *md5, off_t *size);
 void
 ngx_http_cache_purge_cache_node_restore(ngx_http_file_cache_t *cache,
     ngx_http_file_cache_node_t *fcn, off_t size);
