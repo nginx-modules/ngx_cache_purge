@@ -130,6 +130,9 @@ sub config {
     } 1 .. $s->{extra_namespaces} if $s->{strict} && $s->{extra_namespaces};
     my $vary = $s->{strict} ? '' : 'add_header Vary Accept-Encoding always;';
     my $index = $s->{index} ? "cache_purge_index $s->{index};" : '';
+    $index .= " cache_purge_index_reconcile $s->{reconcile};" if $s->{reconcile};
+    my $inactive = $s->{inactive} || '1h';
+    my $keys_zone = $s->{keys_zone} || '2m';
     my $refresh = $s->{strict} ? <<"REFRESH" : '';
         location = /refresh {
             cache_purge_response_type none;
@@ -226,7 +229,7 @@ http {
     $gateway_http
     client_body_temp_path $s->{root}/client-temp;
     proxy_temp_path $s->{temp};
-    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:2m inactive=1h;
+    proxy_cache_path $s->{cache} levels=1:2 keys_zone=a:$keys_zone inactive=$inactive;
     proxy_cache_path $s->{cache_b} levels=1:2 keys_zone=b:2m inactive=1h;
     cache_purge_background_queue $background;
     cache_purge_queue_size $s->{capacity};
@@ -464,7 +467,7 @@ sub start_origin {
                     }
                 }
                 my $body_block = !$head && $status == 200 && -f "$s->{root}/body-block";
-                $body = ('x' x 65536) . $body if $body_block;
+                $body = ('x' x ($s->{body_size} || 65536)) . $body if $body_block;
                 my $cache_control = $status == 200 || $status == 304
                     ? 'max-age=3600' : 'no-store';
                 my $location = $head && $status >= 300 && $status < 400 && $status != 304
@@ -478,7 +481,9 @@ sub start_origin {
                     print {$client} substr($body, 0, 65536);
                     write_file("$s->{root}/body-started", $request);
                     my $until = time + ($s->{body_hold} || 15);
-                    sleep 0.005 until -f "$s->{root}/body-release" || time >= $until;
+                    my ($name) = $request =~ m{([^/ ]+) HTTP/};
+                    sleep 0.005 until -f "$s->{root}/body-release"
+                        || -f "$s->{root}/body-release-$name" || time >= $until;
                     print {$client} substr($body, 65536);
                     write_file("$s->{root}/body-finished", '');
                 } elsif (!$head && $status != 304) {
@@ -633,6 +638,11 @@ sub stop_server {
     if ($s->{scan_root_fault}) {
         @severe = grep {
             !/\[crit\].*ngx_cache_purge: .* "\Q$s->{cache}\E" failed \(\d+: Not a directory\)/
+        } @severe;
+    }
+    if ($s->{unlinked_files}) {
+        @severe = grep {
+            !/\[crit\].*unlink\(\) "\Q$s->{cache}\E\/.*" failed \(2: No such file or directory\)/
         } @severe;
     }
     if ($s->{index_full}) {
@@ -2160,6 +2170,13 @@ sub index_built {
     return $entries;
 }
 
+sub index_builds {
+    my ($s) = @_;
+    my @entries = read_file("$s->{root}/error.log")
+                  =~ /key index of cache "a" built with (\d+) entries/g;
+    return @entries;
+}
+
 sub index_full_log { qr/key index of cache "a" is full/ }
 
 sub index_full {
@@ -2185,18 +2202,34 @@ sub build_b_queued {
 
 # Holds a response in a worker so that it outlives a reload.
 sub hold_old_worker {
-    my ($s) = @_;
-    my %workers = map { $_ => 1 } live_workers($s);
+    my ($s, $name) = @_;
+    $name ||= 'late';
+    my %workers;
+    await(sub {
+        %workers = map { $_ => 1 } live_workers($s);
+        keys %workers >= ($s->{workers} || $workers);
+    }, 'the workers did not start');
+    unlink "$s->{root}/body-started";
     write_file("$s->{root}/body-block", '');
-    my $socket = pending_request($s, '/cache/late', 'GET');
+    my $socket = pending_request($s, "/cache/$name", 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
-    return { socket => $socket, workers => \%workers };
+    return { name => $name, socket => $socket, workers => \%workers };
+}
+
+# A worker logs this in the same step that closes its listening sockets.
+sub await_retiring {
+    my ($s, $held) = @_;
+    await(sub {
+        my %retiring = map { $_ => 1 } read_file("$s->{root}/error.log")
+                                       =~ /(\d+)#\d+: gracefully shutting down/g;
+        !grep { !$retiring{$_} } keys %{$held->{workers}};
+    }, 'the old workers still accept connections', 20);
 }
 
 sub release_old_worker {
     my ($s, $held) = @_;
-    write_file("$s->{root}/body-release", '');
+    write_file("$s->{root}/body-release-$held->{name}", '');
     like(finish_request($held->{socket}), qr/^HTTP\/1\.1 200 /,
          'the old worker completes the response');
     await(sub { !grep { $held->{workers}{$_} } live_workers($s) },
@@ -2307,14 +2340,6 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
                 controlled_origin => 1, empty_etag => 1,
                 cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
        1, 'stored upstream 502 responses are recorded');
-    my $truncated = sub {
-        my ($s, $uri) = @_;
-        write_file("$s->{root}/body-truncate", '');
-        $expect->(599)->($s, $uri);
-    };
-    is($fills->('index-truncated-body', '', 'stored', controlled_origin => 1,
-                get => $truncated),
-       0, 'responses whose body fails after the headers do not stay recorded');
     my @held;
     my $hold = sub {
         my ($s, $uri) = @_;
@@ -2446,6 +2471,49 @@ subtest 'a build queued before a reload waits for the old workers too' => sub {
     stop_server($s);
 };
 
+subtest 'a reload that changes the protected paths builds the key index again' => sub {
+    my $s = start_server('index-protection');
+    my $prefix = warm($s);
+    my $file = fixture($s, '/cache/protection/later', $prefix);
+    # A fixed share, so that resizing keys_zone leaves the index size alone.
+    $s->{index} = '1m a=512k';
+    reload_server($s, 1);
+    my $all = index_built($s, 'a');
+    $s->{temp} = dirname($file);
+    reload_server($s, 1);
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is((index_builds($s))[1], $all - 1, 'the rebuilt index leaves out the newly protected file');
+    reload_server($s, 1);
+    sleep 2;
+    is(scalar index_builds($s), 2, 'a reload that keeps the protected paths keeps the index');
+    $s->{keys_zone} = '4m';
+    reload_server($s, 1);
+    await(sub { index_builds($s) == 3 },
+          'the index was not built again for the replaced cache metadata', 20);
+    stop_server($s);
+};
+
+subtest 'an index emptied by a reload waits for the workers of that reload too' => sub {
+    my $s = start_server('index-reload-twice', index => '1m', reconcile => '1s',
+                         controlled_origin => 1, body_hold => 120);
+    is(index_built($s, 'a'), 0, 'the empty cache is indexed');
+    my $first = hold_old_worker($s);
+    $s->{temp} = "$s->{cache}/second-spool";
+    reload_server($s);
+    await_retiring($s, $first);
+    my $second = hold_old_worker($s, 'later');
+    $s->{temp} = "$s->{cache}/third-spool";
+    reload_server($s);
+    release_old_worker($s, $first);
+    sleep 3;
+    is(scalar index_builds($s), 1,
+       'the index is not built while a worker of the first reload still writes');
+    release_old_worker($s, $second);
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is((index_builds($s))[1], 2, 'the build indexes the files both workers stored');
+    stop_server($s);
+};
+
 subtest 'an unreadable cache directory fails the index build once' => sub {
     my $s = start_server('index-unreadable', index => '1m', cache_b_file => 1);
     await(sub { read_file("$s->{root}/error.log")
@@ -2461,6 +2529,131 @@ subtest 'an unreadable cache directory fails the index build once' => sub {
     unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
            'the failed build does not ask for another PURGE');
     is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
+    stop_server($s);
+};
+
+subtest 'a full key index is emptied and rebuilt from the disk' => sub {
+    my %options = (index => $small_index, index_full => 1, reconcile => '3s',
+                   controlled_origin => 1, background => 0);
+    my $s = start_server('index-rebuild', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    my @fixtures = map { fixture($s, "/cache/fill/$_", $prefix) } 1 .. $full_files;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-rebuild', %options);
+    await(sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ },
+          'the index did not run full', 20);
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink @fixtures;
+    is(index_built($s, 'a'), 1, 'the rebuild indexes only the files left on disk');
+    write_file("$s->{root}/body-release", '');
+    my $response = do { local $/; <$late> };
+    close $late;
+    like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    stop_server($s);
+};
+
+subtest 'a response in flight across an index reset is recorded once stored' => sub {
+    # The client reads nothing until the end, so the body must outgrow the
+    # socket buffers.
+    my $body_size = 32 * 1024 * 1024;
+    my %options = (index => $small_index, index_full => 1, reconcile => '1s',
+                   inactive => '30s', controlled_origin => 1, background => 0,
+                   body_hold => 120, body_size => $body_size,
+                   unlinked_files => 1);
+    my $s = start_server('index-reset-late', %options);
+    is(index_built($s, 'a'), 0, 'the empty cache is indexed');
+    write_file("$s->{root}/body-block", '');
+    my $late = pending_request($s, '/cache/late', 'GET');
+    await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
+    unlink "$s->{root}/body-block" or die $!;
+    my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
+    for (my $i = 0; $i < $full_files && !$full->(); $i++) {
+        request($s, "/cache/fill-$i");
+    }
+    await($full, 'the index did not run full');
+    find(sub {
+        unlink $_ if -f $_ && /^[0-9a-f]{32}$/ && read_file($_) =~ /\nKEY: [^\n]*\/cache\/fill-/;
+    }, $s->{cache});
+    await(sub { (() = read_file("$s->{root}/error.log")
+                      =~ /key index of cache "a" built with/g) >= 2 },
+          'the index was not rebuilt', 60);
+    ok(!-e "$s->{root}/body-finished", 'the late response is held across the rebuild');
+    is((index_builds($s))[-1], 0, 'the rebuilt index is empty');
+    write_file("$s->{root}/body-release", '');
+    await(sub { read_file("$s->{root}/error.log")
+                =~ /key index of cache "a" dropped 1 entries of evicted files/ },
+          'the stored file was not recorded before the client read the response', 120);
+    my $response = finish_request($late);
+    like($response, qr/^HTTP\/1\.1 200 /, 'the late response completes');
+    my ($headers, $body) = split /\r\n\r\n/, $response, 2;
+    my ($length) = $headers =~ /^Content-Length: (\d+)/mi;
+    is(length $body, $length, 'the client receives the whole body');
+    stop_server($s);
+};
+
+subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
+    my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
+                   controlled_origin => 1, workers => 1,
+                   cache_settings => 'proxy_cache_bypass $http_x_bypass;');
+    my $s = start_server('index-reconcile', %options);
+    my $prefix = warm($s);
+    stop_server($s);
+    fixture($s, "/cache/evicted/$_", $prefix) for 1 .. 16;
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-reconcile', %options);
+    is(index_built($s, 'a'), 17, 'every file is indexed');
+    my $get = sub {
+        my ($encoding) = @_;
+        my $response = finish_request(pending_request($s, '/cache/varied', 'GET', undef,
+                                                      { 'Accept-Encoding' => $encoding }));
+        like($response, qr/^HTTP\/1\.1 200 /, "$encoding: the response completes");
+    };
+    write_file("$s->{root}/vary", '');
+    $get->('gzip');
+    unlink "$s->{root}/vary" or die $!;
+    # NGINX looks for a variant, then stores the response under the main name.
+    $get->('br');
+    my $fail = sub {
+        my ($uri) = @_;
+        write_file("$s->{root}/body-truncate", '');
+        like(finish_request(pending_request($s, $uri, 'GET', undef, { 'X-Bypass' => 1 })),
+             qr/^HTTP\/1\.1 200 .*\r\n\r\no\z/s, "$uri: the body fails after the headers");
+        unlink "$s->{root}/body-truncate" or die $!;
+    };
+    # The first leaves the older file in place, the second leaves no file.
+    $fail->('/cache/evicted/1');
+    $fail->('/cache/failed');
+    my $dropped = sub {
+        my $entries = 0;
+        $entries += $_ for read_file("$s->{root}/error.log")
+            =~ /key index of cache "a" dropped (\d+) entries of evicted files/g;
+        return $entries;
+    };
+    await(sub { $dropped->() >= 20 }, 'evicted entries were not dropped', 120);
+    is($dropped->(), 20, 'evicted and unwritten files are dropped once the cache is loaded');
+    $fail->('/cache/failed-later');
+    sleep 2;
+    is($dropped->(), 20, 'a later response whose body fails does not stay recorded');
+
+    # A worker paused across the reload runs one more tick before it handles the
+    # quit signal. Once the interval has passed, that tick reconciles. The
+    # replaced metadata is still cold, so no other worker can.
+    my ($old) = live_workers($s);
+    $s->{stopped} = [$old];
+    kill 'STOP', $old or die $!;
+    @$s{qw(keys_zone inactive)} = ('4m', '1h');
+    reload_server($s);
+    is(request($s, "/cache/replacement/$_")->{status}, 200, "replacement $_ is stored")
+        for 1 .. 8;
+    sleep 2;
+    kill 'CONT', $old or die $!;
+    $s->{stopped} = [];
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is($dropped->(), 20, 'a retiring worker drops no entries of the replacement cache');
+    is((index_builds($s))[1], 8, 'the rebuilt index has the files of the replacement cache');
     stop_server($s);
 };
 
