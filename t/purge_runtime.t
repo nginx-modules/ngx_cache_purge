@@ -2340,14 +2340,6 @@ subtest 'only responses that are stored are recorded in the key index' => sub {
                 controlled_origin => 1, empty_etag => 1,
                 cache_valid => 'proxy_cache_valid 502 1h;', get => $bad_gateway),
        1, 'stored upstream 502 responses are recorded');
-    my $truncated = sub {
-        my ($s, $uri) = @_;
-        write_file("$s->{root}/body-truncate", '');
-        $expect->(599)->($s, $uri);
-    };
-    is($fills->('index-truncated-body', '', 'stored', controlled_origin => 1,
-                get => $truncated),
-       0, 'responses whose body fails after the headers do not stay recorded');
     my @held;
     my $hold = sub {
         my ($s, $uri) = @_;
@@ -2603,8 +2595,9 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
 };
 
 subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
-    my %options = (index => '1m', reconcile => '1s', inactive => '1s',
-                   controlled_origin => 1);
+    my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
+                   controlled_origin => 1, workers => 1,
+                   cache_settings => 'proxy_cache_bypass $http_x_bypass;');
     my $s = start_server('index-reconcile', %options);
     my $prefix = warm($s);
     stop_server($s);
@@ -2623,14 +2616,42 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     unlink "$s->{root}/vary" or die $!;
     # NGINX looks for a variant, then stores the response under the main name.
     $get->('br');
-    my $dropped;
-    await(sub {
-        $dropped = 0;
-        $dropped += $_ for read_file("$s->{root}/error.log")
+    my $fail = sub {
+        my ($uri) = @_;
+        write_file("$s->{root}/body-truncate", '');
+        like(finish_request(pending_request($s, $uri, 'GET', undef, { 'X-Bypass' => 1 })),
+             qr/^HTTP\/1\.1 200 .*\r\n\r\no\z/s, "$uri: the body fails after the headers");
+        unlink "$s->{root}/body-truncate" or die $!;
+    };
+    # The first leaves the older file in place, the second leaves no file.
+    $fail->('/cache/evicted/1');
+    $fail->('/cache/failed');
+    my $dropped = sub {
+        my $entries = 0;
+        $entries += $_ for read_file("$s->{root}/error.log")
             =~ /key index of cache "a" dropped (\d+) entries of evicted files/g;
-        $dropped >= 19;
-    }, 'evicted entries were not dropped', 120);
-    is($dropped, 19, 'evicted files and the unwritten variant are dropped once the cache is loaded');
+        return $entries;
+    };
+    await(sub { $dropped->() >= 20 }, 'evicted entries were not dropped', 120);
+    is($dropped->(), 20, 'evicted and unwritten files are dropped once the cache is loaded');
+    $fail->('/cache/failed-later');
+    sleep 2;
+    is($dropped->(), 20, 'a later response whose body fails does not stay recorded');
+
+    # A worker paused across the reload runs one more tick before it handles the
+    # quit signal. Once the interval has passed, that tick reconciles. The
+    # replaced metadata is still cold, so no other worker can.
+    my ($old) = live_workers($s);
+    kill 'STOP', $old or die $!;
+    @$s{qw(keys_zone inactive)} = ('4m', '1h');
+    reload_server($s);
+    is(request($s, "/cache/replacement/$_")->{status}, 200, "replacement $_ is stored")
+        for 1 .. 8;
+    sleep 2;
+    kill 'CONT', $old or die $!;
+    await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
+    is($dropped->(), 20, 'a retiring worker drops no entries of the replacement cache');
+    is((index_builds($s))[1], 8, 'the rebuilt index has the files of the replacement cache');
     stop_server($s);
 };
 

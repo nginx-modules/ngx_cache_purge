@@ -529,6 +529,19 @@ ngx_http_cache_purge_index_will_store(ngx_http_request_t *r)
 }
 
 
+/*
+ * A cache node tells whether its file exists only once the cache loader has
+ * added every file, and only in the metadata the index is bound to. An index
+ * gets ready after the processes that use older metadata have exited.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_index_verifiable(ngx_http_cache_purge_index_sh_t *sh,
+    ngx_http_file_cache_t *cache)
+{
+    return sh->state == NGX_CACHE_PURGE_INDEX_READY && !cache->sh->cold;
+}
+
+
 static ngx_flag_t
 ngx_http_cache_purge_index_evicted(ngx_http_file_cache_t *cache, u_char *md5)
 {
@@ -558,7 +571,8 @@ ngx_http_cache_purge_index_settle(void *data)
     sh = ngx_http_cache_purge_index_lock(store->index);
 
     ngx_shmtx_lock(&cache->shpool->mutex);
-    evicted = ngx_http_cache_purge_index_evicted(cache, store->cache->key);
+    evicted = ngx_http_cache_purge_index_verifiable(sh, cache)
+              && ngx_http_cache_purge_index_evicted(cache, store->cache->key);
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
     if (evicted) {
@@ -802,14 +816,10 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
     time_t                              now;
 
     cache = ix->cache;
-    if (cache->sh->cold) {
-        return;
-    }
-
     now = ngx_time();
     sh = ngx_http_cache_purge_index_lock(ix);
 
-    if (sh->state == NGX_CACHE_PURGE_INDEX_RESETTING) {
+    if (!ngx_http_cache_purge_index_verifiable(sh, cache)) {
         ngx_http_cache_purge_index_unlock(ix);
         return;
     }
