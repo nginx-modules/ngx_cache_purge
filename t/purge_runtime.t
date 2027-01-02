@@ -77,9 +77,31 @@ sub await {
     die "$why\n";
 }
 
+sub spawn_logged {
+    my ($dir, $log, @command) = @_;
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) {
+        setsid() >= 0 or POSIX::_exit(127);
+        chdir $dir or POSIX::_exit(127);
+        open STDOUT, '>', $log or POSIX::_exit(127);
+        open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
+        exec @command or POSIX::_exit(127);
+    }
+    return $pid;
+}
+
+sub run_logged {
+    my $pid = spawn_logged(@_);
+    waitpid($pid, 0) == $pid or die "waitpid: $!";
+    return $?;
+}
+
+sub worker_user { $> == 0 ? 'user root;' : '' }
+
 sub config {
     my ($s) = @_;
-    my $user = $> == 0 ? 'user root;' : '';
+    my $user = worker_user();
     my $background = $s->{background} ? 'on' : 'off';
     my $vary_aware = $s->{vary_aware} ? 'on' : 'off';
     my $legacy = exists $s->{legacy} ? "cache_purge_legacy_status $s->{legacy};" : '';
@@ -796,16 +818,8 @@ http {
     }
 }
 EOF
-    my $pid = fork();
-    die "fork: $!" unless defined $pid;
-    if (!$pid) {
-        open STDOUT, '>', "$root/probe.log" or POSIX::_exit(127);
-        open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
-        exec $nginx, '-g', '', '-t', '-p', "$root/",
-             '-c', "$root/nginx.conf" or POSIX::_exit(127);
-    }
-    waitpid($pid, 0) == $pid or die "waitpid: $!";
-    return 1 if $? == 0;
+    return 1 if run_logged($root, "$root/probe.log", $nginx, '-g', '', '-t',
+                           '-p', "$root/", '-c', "$root/nginx.conf") == 0;
     my $log = read_file("$root/probe.log");
     return 0 if $log =~ /requires PCRE library/;
     die "regex capability probe failed:\n$log";
@@ -814,16 +828,8 @@ EOF
 sub check_config {
     my ($s, $text) = @_;
     write_file("$s->{root}/invalid.conf", $text);
-    my $pid = fork();
-    die "fork: $!" unless defined $pid;
-    if (!$pid) {
-        open STDOUT, '>', "$s->{root}/config.log" or die $!;
-        open STDERR, '>&', \*STDOUT or die $!;
-        exec $nginx, '-g', '', '-t', '-p', "$s->{root}/",
-             '-c', "$s->{root}/invalid.conf" or POSIX::_exit(127);
-    }
-    waitpid($pid, 0) == $pid or die "waitpid: $!";
-    my $rc = $?;
+    my $rc = run_logged($s->{root}, "$s->{root}/config.log", $nginx, '-g', '', '-t',
+                        '-p', "$s->{root}/", '-c', "$s->{root}/invalid.conf");
     my $log = read_file("$s->{root}/config.log");
     unlike($log, qr/AddressSanitizer|LeakSanitizer|runtime error:/,
            'configuration check has no sanitizer report') or diag($log);
@@ -2405,11 +2411,79 @@ sub adopt_orphans {
     return $^O eq 'linux' && defined $number && syscall($number, 36, 1, 0, 0, 0) == 0;
 }
 
-# NGINX before 1.13.8 accepts SIGUSR2 only as a child of init.
-sub nginx_upgrades_below_any_parent {
+sub nginx_version {
     my ($major, $minor, $patch) = `$nginx -v 2>&1` =~ m{/(\d+)\.(\d+)\.(\d+)}
         or die "cannot read the version of $nginx";
-    return $major * 1_000_000 + $minor * 1000 + $patch >= 1_013_008;
+    return $major * 1_000_000 + $minor * 1000 + $patch;
+}
+
+# NGINX before 1.13.8 accepts SIGUSR2 only as a child of init.
+sub nginx_upgrades_below_any_parent { nginx_version() >= 1_013_008 }
+
+sub cc_sanitizes_addresses {
+    write_file("$base/asan-probe.c", "int main(void) { return 0; }\n");
+    return run_logged($base, "$base/asan-probe.log", shellwords($ENV{CC} || 'cc'),
+                      '-fsanitize=address', 'asan-probe.c', '-o', 'asan-probe') == 0;
+}
+
+SKIP: {
+skip 'a module loaded by a reload is tested on Linux with AddressSanitizer and NGINX 1.9.11 or later', 1
+    unless $^O eq 'linux' && nginx_version() >= 1_009_011 && cc_sanitizes_addresses();
+# NGX_DEBUG_PALLOC gives every pool allocation a block of its own, so that
+# AddressSanitizer reports a read past the configuration of the old cycle.
+subtest 'a reload that loads the module binds its key index' => sub {
+    my $build = "$base/dynamic";
+    my $s = { root => "$build/root", cache => "$build/root/cache", stopped => [] };
+    make_path("$s->{root}/logs");
+    my $run = sub {
+        my ($step, @command) = @_;
+        run_logged($build, "$build/$step.log", @command) == 0
+            or die read_file("$build/$step.log");
+    };
+    $run->('copy', 'cp', '-R', (map { "$ENV{NGINX_SOURCE}/$_" } qw(auto src configure)), $build);
+    $run->('configure', './configure', '--with-cc=' . ($ENV{CC} || 'cc'),
+           '--with-cc-opt=-O0 -fsanitize=address -DNGX_DEBUG_PALLOC=1',
+           '--with-ld-opt=-fsanitize=address', '--without-http_rewrite_module',
+           '--without-http_gzip_module',
+           '--add-dynamic-module=' . dirname(dirname(abs_path(__FILE__))));
+    $run->('make', 'make', '-f', 'objs/Makefile', '-j2', 'objs/nginx', 'modules');
+    my $configure = sub {
+        my ($load, $index) = @_;
+        write_file("$s->{root}/nginx.conf", <<EOF);
+${load}daemon off;
+${\ worker_user()}
+error_log error.log notice;
+pid nginx.pid;
+events {}
+http {
+    access_log off;
+    proxy_cache_path cache keys_zone=a:1m;
+    $index
+}
+EOF
+    };
+    $configure->('', '');
+    {
+        # A dynamic module defines ngx_modules and ngx_module_names as the
+        # binary does, which is how NGINX links one.
+        local $ENV{ASAN_OPTIONS} = join ':', grep { length } $ENV{ASAN_OPTIONS} // '',
+                                   'detect_leaks=0', 'detect_odr_violation=0';
+        $s->{pid} = spawn_logged($s->{root}, "$s->{root}/process.log", "$build/objs/nginx",
+                                 '-p', "$s->{root}/", '-c', 'nginx.conf');
+    }
+    push @servers, $s;
+    await(sub { pid_file($s) && (live_workers($s))[0] },
+          'the server without the module did not start');
+    $configure->("load_module $build/objs/ngx_http_cache_purge_module.so;\n",
+                 'cache_purge_index 1m;');
+    kill 'HUP', $s->{pid} or die $!;
+    await(sub {
+        die read_file("$s->{root}/error.log") if waitpid($s->{pid}, WNOHANG) == $s->{pid};
+        read_file("$s->{root}/error.log") =~ /key index of cache "a" built/;
+    }, 'the new cycle did not build the key index', 20);
+    pass('the master survives the reload and the new cycle builds the key index');
+    stop_server($s);
+};
 }
 
 SKIP: {

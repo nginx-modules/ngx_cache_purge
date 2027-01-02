@@ -1959,6 +1959,15 @@ ngx_http_cache_purge_index_retire(ngx_http_cache_purge_main_conf_t *cmcf)
         return;
     }
 
+#if (nginx_version >= 1009011)
+    /* A module that this reload loads has no configuration in the old cycle. */
+    for (i = 0; ngx_cycle->modules[i] != &ngx_http_cache_purge_module; i++) {
+        if (ngx_cycle->modules[i] == NULL) {
+            return;
+        }
+    }
+#endif
+
     old = ngx_http_cycle_get_module_main_conf(ngx_cycle,
                                               ngx_http_cache_purge_module);
     if (old == NULL) {
