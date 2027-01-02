@@ -2420,15 +2420,9 @@ sub nginx_version {
 # NGINX before 1.13.8 accepts SIGUSR2 only as a child of init.
 sub nginx_upgrades_below_any_parent { nginx_version() >= 1_013_008 }
 
-sub cc_sanitizes_addresses {
-    write_file("$base/asan-probe.c", "int main(void) { return 0; }\n");
-    return run_logged($base, "$base/asan-probe.log", shellwords($ENV{CC} || 'cc'),
-                      '-fsanitize=address', 'asan-probe.c', '-o', 'asan-probe') == 0;
-}
-
 SKIP: {
-skip 'a module loaded by a reload is tested on Linux with AddressSanitizer and NGINX 1.9.11 or later', 1
-    unless $^O eq 'linux' && nginx_version() >= 1_009_011 && cc_sanitizes_addresses();
+skip 'a module loaded by a reload is tested in the sanitizer build on Linux with NGINX 1.9.11 or later', 1
+    unless $ENV{TEST_NGINX_SANITIZE} && $^O eq 'linux' && nginx_version() >= 1_009_011;
 # NGX_DEBUG_PALLOC gives every pool allocation a block of its own, so that
 # AddressSanitizer reports a read past the configuration of the old cycle.
 subtest 'a reload that loads the module binds its key index' => sub {
@@ -2442,11 +2436,11 @@ subtest 'a reload that loads the module binds its key index' => sub {
     };
     $run->('copy', 'cp', '-R', (map { "$ENV{NGINX_SOURCE}/$_" } qw(auto src configure)), $build);
     $run->('configure', './configure', '--with-cc=' . ($ENV{CC} || 'cc'),
-           '--with-cc-opt=-O0 -fsanitize=address -DNGX_DEBUG_PALLOC=1',
            '--with-ld-opt=-fsanitize=address', '--without-http_rewrite_module',
-           '--without-http_gzip_module',
+           '--without-http_gzip_module', '--without-http_auth_basic_module',
            '--add-dynamic-module=' . dirname(dirname(abs_path(__FILE__))));
-    $run->('make', 'make', '-f', 'objs/Makefile', '-j2', 'objs/nginx', 'modules');
+    $run->('make', 'make', '-f', 'objs/Makefile', '-j2', 'objs/nginx', 'modules',
+           'CFLAGS=-O0 -g -fsanitize=address -DNGX_DEBUG_PALLOC=1');
     my $configure = sub {
         my ($load, $index) = @_;
         write_file("$s->{root}/nginx.conf", <<EOF);
