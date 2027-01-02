@@ -15,7 +15,7 @@ static void ngx_shmtx_lock(int *p) { (void) p; }
 static void ngx_shmtx_unlock(int *p) { (void) p; }
 typedef struct { int timer_set; int active; } ngx_event_t;
 typedef struct { ngx_event_t event; } ngx_thread_task_t;
-#define NGX_CACHE_PURGE_BUCKETS 2
+#define NGX_CACHE_PURGE_SHARDS 2
 typedef struct {
     struct { void *data; } path;
     size_t allocated;

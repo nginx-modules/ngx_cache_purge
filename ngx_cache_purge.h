@@ -23,6 +23,7 @@
 #define NGX_CACHE_PURGE_KEY_MAX_LEN          512
 #define NGX_CACHE_PURGE_INDEX_KEY_MAX        (NGX_CACHE_PURGE_KEY_MAX_LEN - 1)
 #define NGX_CACHE_PURGE_BUCKETS              16
+#define NGX_CACHE_PURGE_SHARDS               4
 #define NGX_CACHE_PURGE_ENTRY_KEY_MAX        8192
 #define NGX_CACHE_PURGE_STATUS_BODY_MAX      8192
 
@@ -255,6 +256,7 @@ struct ngx_http_cache_purge_main_conf_s {
     ngx_array_t                         index_shares;
     ngx_array_t                         indexes;
     ngx_str_t                           index_pool;
+    ngx_flag_t                          index_parallel;
 };
 
 typedef struct {

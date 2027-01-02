@@ -415,13 +415,13 @@ ngx_http_cache_purge_init_worker(ngx_cycle_t *cycle)
         work->task->event.data = cycle;
         work->task->event.log = cycle->log;
     }
-    if (use_threads && work->shards == NULL && cmcf->indexes.nelts != 0) {
-        work->shards = ngx_pcalloc(cycle->pool, NGX_CACHE_PURGE_BUCKETS
+    if (use_threads && work->shards == NULL && cmcf->index_parallel) {
+        work->shards = ngx_pcalloc(cycle->pool, NGX_CACHE_PURGE_SHARDS
                                    * sizeof(ngx_http_cache_purge_shard_t));
         if (work->shards == NULL) {
             return NGX_ERROR;
         }
-        for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+        for (i = 0; i < NGX_CACHE_PURGE_SHARDS; i++) {
             task = ngx_thread_task_alloc(cycle->pool, 0);
             if (task == NULL) {
                 return NGX_ERROR;
@@ -482,7 +482,7 @@ ngx_http_cache_purge_exit_worker(ngx_cycle_t *cycle)
     }
     ngx_http_cache_purge_cursor_free(&work->cursor);
 #if (NGX_THREADS && !NGX_WIN32)
-    for (i = 0; work->shards != NULL && i < NGX_CACHE_PURGE_BUCKETS; i++) {
+    for (i = 0; work->shards != NULL && i < NGX_CACHE_PURGE_SHARDS; i++) {
         ngx_http_cache_purge_cursor_free(&work->shards[i].cursor);
     }
 #endif
@@ -599,11 +599,11 @@ ngx_http_cache_purge_shards_post(ngx_http_cache_purge_work_t *work)
     work->bucket = 0;
     work->shards_running = 0;
 
-    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+    for (i = 0; i < NGX_CACHE_PURGE_SHARDS; i++) {
         work->shards[i].scan_errors = 0;
     }
 
-    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+    for (i = 0; i < NGX_CACHE_PURGE_SHARDS; i++) {
         shard = &work->shards[i];
         shard->ctx = work->ctx;
         shard->cursor.ctx = &shard->ctx;
@@ -680,7 +680,7 @@ ngx_http_cache_purge_shard_done(ngx_event_t *ev)
         return;
     }
 
-    for (i = 0; i < NGX_CACHE_PURGE_BUCKETS; i++) {
+    for (i = 0; i < NGX_CACHE_PURGE_SHARDS; i++) {
         work->ctx.scan_errors += work->shards[i].scan_errors;
     }
 
@@ -1107,7 +1107,10 @@ ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle, ngx_uint_t final)
 
 #if (NGX_THREADS && !NGX_WIN32)
     if (!final && work->pool != NULL && !work->cursor.started
-        && work->ctx.index != NULL)
+        && work->ctx.index != NULL && work->shards != NULL
+        && item->pool_name.len == work->conf->index_pool.len
+        && ngx_memcmp(item->pool_name.data, work->conf->index_pool.data,
+                      item->pool_name.len) == 0)
     {
         return ngx_http_cache_purge_shards_post(work);
     }

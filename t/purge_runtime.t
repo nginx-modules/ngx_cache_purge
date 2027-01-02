@@ -117,7 +117,8 @@ sub config {
     my $count = $s->{workers} || $workers;
     my $daemon = $s->{daemon} ? 'on' : 'off';
     my $pool = $s->{threads} ? 'thread_pool cleanup threads=2 max_queue=1;' : '';
-    my $selection = $s->{threads} ? 'cache_purge_thread_pool cleanup;' : '';
+    my $selection = $s->{threads} && !$s->{default_pool}
+        ? 'cache_purge_thread_pool cleanup;' : '';
     # cache_purge_traffic_class: classes => [names]; the class comes from the
     # X-Class header, class_map from the User-Agent, or an upstream response
     # header in the class_upstream regression case.
@@ -2292,9 +2293,11 @@ sub release_old_worker {
 }
 
 subtest 'key index serves wildcard and purge_all purges' => sub {
-    for my $background (0, 1) {
-        my $name = "index-$background";
-        my $s = start_server($name, background => $background, index => '1m');
+    for my $case ([0], [1], $ENV{TEST_NGINX_THREADS} ? [1, default_pool => 1] : ()) {
+        my ($background, %pool) = @$case;
+        my $name = join '-', 'index', $background, keys %pool;
+        my %server = (background => $background, index => '1m', %pool);
+        my $s = start_server($name, %server);
         my $prefix = warm($s);
         stop_server($s);
         my @targets = map { fixture($s, "/cache/indexed/$_", $prefix) } 1 .. 64;
@@ -2306,7 +2309,7 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         my @odd = map { fixture($s, $_, $prefix) }
                   '/cache/indexed/leaf-link', '/cache/indexed/leaf-dir', $level_key;
         unlink "$s->{root}/error.log";
-        $s = start_server($name, background => $background, index => '1m');
+        $s = start_server($name, %server);
         is(index_built($s, 'a'), 1 + @targets + @kept + @odd,
            'the build indexes the files at their own paths');
         write_file("$s->{root}/outside-leaf", 'kept');

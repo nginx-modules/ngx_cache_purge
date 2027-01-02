@@ -23,7 +23,7 @@ int main(void)
     ngx_http_cache_purge_exit_worker(NULL);
     assert(finalized == 2 && freed == 2);
     {
-        ngx_http_cache_purge_shard_t shards[NGX_CACHE_PURGE_BUCKETS] = {
+        ngx_http_cache_purge_shard_t shards[NGX_CACHE_PURGE_SHARDS] = {
             { { { work } , 0 } }, { { { NULL }, 0 } } };
         work->shards = shards;
         work->shards_active = 1;
