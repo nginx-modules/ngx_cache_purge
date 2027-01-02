@@ -2159,10 +2159,13 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     cplcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_cache_purge_module);
     if (cplcf->thread_pool_name.data != NULL) {
         cmcf->index_pool = cplcf->thread_pool_name;
-        cmcf->index_parallel = 1;
     } else {
         ngx_str_set(&cmcf->index_pool, NGX_CACHE_PURGE_THREAD_POOL);
     }
+    cmcf->index_parallel =
+        cmcf->index_pool.len != sizeof(NGX_CACHE_PURGE_THREAD_POOL) - 1
+        || ngx_strncmp(cmcf->index_pool.data, NGX_CACHE_PURGE_THREAD_POOL,
+                       cmcf->index_pool.len) != 0;
 #if (NGX_THREADS && !NGX_WIN32)
     if (ngx_thread_pool_add(cf, &cmcf->index_pool) == NULL) {
         return NGX_ERROR;

@@ -116,9 +116,10 @@ sub config {
         : 'proxy_cache_valid 200 1h;';
     my $count = $s->{workers} || $workers;
     my $daemon = $s->{daemon} ? 'on' : 'off';
-    my $pool = $s->{threads} ? 'thread_pool cleanup threads=2 max_queue=1;' : '';
-    my $selection = $s->{threads} && !$s->{default_pool}
-        ? 'cache_purge_thread_pool cleanup;' : '';
+    my $pool = !$s->{threads} ? ''
+        : $s->{thread_pool} // 'thread_pool cleanup threads=2 max_queue=1;';
+    my $selection = !$s->{threads} ? ''
+        : $s->{selection} // 'cache_purge_thread_pool cleanup;';
     # cache_purge_traffic_class: classes => [names]; the class comes from the
     # X-Class header, class_map from the User-Agent, or an upstream response
     # header in the class_upstream regression case.
@@ -2293,7 +2294,7 @@ sub release_old_worker {
 }
 
 subtest 'key index serves wildcard and purge_all purges' => sub {
-    for my $case ([0], [1], $ENV{TEST_NGINX_THREADS} ? [1, default_pool => 1] : ()) {
+    for my $case ([0], [1], $ENV{TEST_NGINX_THREADS} ? [1, selection => ''] : ()) {
         my ($background, %pool) = @$case;
         my $name = join '-', 'index', $background, keys %pool;
         my %server = (background => $background, index => '1m', %pool);
@@ -2807,6 +2808,28 @@ subtest 'an index emptied by a reload waits for the workers of that reload too' 
     await(sub { index_builds($s) == 2 }, 'the index was not built again', 20);
     is((index_builds($s))[1], 2, 'the build indexes the files both workers stored');
     stop_server($s);
+};
+
+subtest 'the index build takes one thread of the default pool and more of another' => sub {
+    plan skip_all => 'needs thread pools and the debug log, which trips UBSan in NGINX core'
+        unless $ENV{TEST_NGINX_THREADS} && !$ENV{TEST_NGINX_SANITIZE}
+               && `$nginx -V 2>&1` =~ /--with-debug/;
+    my ($shards) = read_file(dirname(dirname(abs_path(__FILE__))) . '/ngx_cache_purge.h')
+                   =~ /^#define NGX_CACHE_PURGE_SHARDS\s+(\d+)/m or die 'missing shard count';
+    my @zones = qw(a b);
+    for my $case (['unset', '', 'default', 1],
+                  ['default', 'cache_purge_thread_pool default;', 'default', 1],
+                  ['other', 'cache_purge_thread_pool build;', 'build', $shards]) {
+        my ($name, $selection, $pool, $tasks) = @$case;
+        my $s = start_server("index-pool-$name", index => '1m', log_level => 'debug',
+                             thread_pool => "thread_pool build threads=$shards;",
+                             selection => $selection);
+        index_built($s, $_) for @zones;
+        my $posted = () = read_file("$s->{root}/error.log")
+                          =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
+        is($posted, @zones * $tasks, "$name: tasks posted to pool $pool, $tasks per build");
+        stop_server($s);
+    }
 };
 
 subtest 'an unreadable cache directory fails the index build once' => sub {
