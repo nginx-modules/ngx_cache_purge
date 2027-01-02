@@ -2192,6 +2192,12 @@ my $page_size = POSIX::sysconf(POSIX::_SC_PAGESIZE);
 my $small_index = 16 * $page_size;
 my $full_files = 1024 * $page_size / 4096;
 
+sub uses_epoll_fallback {
+    my ($s) = @_;
+    return read_file("$s->{root}/error.log")
+           =~ /thread notification race; using incremental execution/;
+}
+
 sub index_built {
     my ($s, $zone) = @_;
     my $entries;
@@ -2704,8 +2710,7 @@ subtest 'a held key index build delays queued cleanup, not admission or publicat
     my $prefix = warm($s);
     stop_server($s);
     SKIP: {
-    skip 'this NGINX runs queue tasks in the event loop', 1
-        if read_file("$s->{root}/error.log") =~ /using incremental execution/;
+    skip 'this NGINX runs queue tasks in the event loop', 1 if uses_epoll_fallback($s);
     my $gate = fixture($s, '/cache/gate', $prefix);
     unlink "$s->{root}/error.log";
     POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
@@ -2825,11 +2830,10 @@ subtest 'the index build takes one thread of the default pool and more of anothe
                              thread_pool => "thread_pool build threads=$shards;",
                              selection => $selection);
         index_built($s, $_) for @zones;
-        my $log = read_file("$s->{root}/error.log");
         SKIP: {
-            skip 'this NGINX runs queue tasks in the event loop', 1
-                if $log =~ /using incremental execution/;
-            my $posted = () = $log =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
+            skip 'this NGINX runs queue tasks in the event loop', 1 if uses_epoll_fallback($s);
+            my $posted = () = read_file("$s->{root}/error.log")
+                              =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
             is($posted, @zones * $tasks, "$name: tasks posted to pool $pool, $tasks per build");
         }
         stop_server($s);
