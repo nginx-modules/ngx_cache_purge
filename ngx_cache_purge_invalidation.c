@@ -142,6 +142,12 @@ ngx_http_cache_purge_namespace_create(ngx_conf_t *cf, ngx_str_t *name,
         return NULL;
     }
     ns->name = *name;
+    ns->prefix.len = sizeof("p4::") - 1 + name->len;
+    ns->prefix.data = ngx_pnalloc(cf->pool, ns->prefix.len);
+    if (ns->prefix.data == NULL) {
+        return NULL;
+    }
+    ngx_sprintf(ns->prefix.data, "p4:%V:", name);
     ns->pool = cf->pool;
     ns->state_path = ngx_pcalloc(cf->pool, sizeof(ngx_path_t));
     if (ns->state_path == NULL) {
@@ -254,14 +260,13 @@ ngx_http_cache_purge_generation_decode(ngx_http_cache_purge_namespace_t *ns,
     size_t           i, offset;
     ngx_int_t        digit;
 
-    offset = 3 + ns->name.len + 1 + 10 + 1 + 16 + 1;
-    if (key->len < offset || ngx_memcmp(key->data, "p4:", 3)
-        || ngx_memcmp(key->data + 3, ns->name.data, ns->name.len)
-        || key->data[3 + ns->name.len] != ':')
+    offset = ns->prefix.len + 10 + 1 + 16 + 1;
+    if (key->len < offset
+        || ngx_memcmp(key->data, ns->prefix.data, ns->prefix.len) != 0)
     {
         return NGX_DECLINED;
     }
-    *epoch = key->data + 3 + ns->name.len + 1;
+    *epoch = key->data + ns->prefix.len;
     if ((*epoch)[10] != ':' || (*epoch)[27] != ':') {
         return NGX_DECLINED;
     }
@@ -442,14 +447,15 @@ ngx_http_cache_purge_generation_key(ngx_http_request_t *r,
     if (snap == NULL) {
         return NGX_ERROR;
     }
-    snap->encoded.data = ngx_pnalloc(r->pool, key.len + ns->name.len + 32);
+    snap->encoded.data = ngx_pnalloc(r->pool,
+                                     ns->prefix.len + 10 + 1 + 16 + 1 + key.len);
     if (snap->encoded.data == NULL) {
         return NGX_ERROR;
     }
     slab = (ngx_slab_pool_t *) ns->zone->shm.addr;
     ngx_shmtx_lock(&slab->mutex);
     generation = ngx_http_cache_purge_generation_lookup(ns->shared, &key);
-    p = ngx_sprintf(snap->encoded.data, "p4:%V:%*s:%016xL:", &ns->name,
+    p = ngx_sprintf(snap->encoded.data, "%V%*s:%016xL:", &ns->prefix,
                     (size_t) 10, ns->shared->epoch, generation);
     ngx_shmtx_unlock(&slab->mutex);
     snap->logical.data = p;

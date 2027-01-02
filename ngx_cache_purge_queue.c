@@ -1529,6 +1529,7 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
     ngx_http_cache_purge_main_conf_t  *cmcf;
     ngx_http_cache_purge_queue_stat_t  snap;
     ngx_http_cache_purge_generation_view_t  view;
+    ngx_http_cache_purge_index_view_t  index;
     ngx_http_cache_purge_namespace_t **namespaces;
     u_char                             buf[NGX_CACHE_PURGE_STATUS_BODY_MAX];
     u_char                            *p, *last;
@@ -1605,7 +1606,21 @@ ngx_http_cache_purge_queue_status_handler(ngx_http_request_t *r)
         }
         p = ngx_snprintf(p, last - p, "}");
     }
-    p = ngx_snprintf(p, last - p, "}}");
+    p = ngx_snprintf(p, last - p, "}");
+    if (ngx_http_cache_purge_index_view(cmcf, &cplcf->queue_status_cache_path,
+                                        &index)
+        == NGX_OK)
+    {
+        p = ngx_snprintf(p, last - p,
+                         ",\"index\":{\"state\":\"%V\",\"entries\":%ui,"
+                         "\"size\":%uz,\"free\":%uz,\"builds\":%ui,"
+                         "\"resets\":%ui,\"dropped\":%ui,"
+                         "\"generation\":%ui}",
+                         &index.state, index.entries, index.size, index.free,
+                         index.builds, index.resets, index.dropped,
+                         index.generation);
+    }
+    p = ngx_snprintf(p, last - p, "}");
     if (p == last) {
         return ngx_http_cache_purge_reply(r, NGX_PURGE_RESULT_INTERNAL_ERROR);
     }

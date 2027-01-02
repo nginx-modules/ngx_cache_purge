@@ -11,6 +11,7 @@ typedef struct ngx_http_cache_purge_generation_s
 
 typedef struct {
     ngx_str_t                           name;
+    ngx_str_t                           prefix;
     ngx_shm_zone_t                     *zone;
     ngx_path_t                         *state_path;
     ngx_pool_t                         *pool;

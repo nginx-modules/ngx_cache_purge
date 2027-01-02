@@ -214,6 +214,21 @@ location = /cache_purge_queue_status {
 
 `responses.by_class` appears only when `cache_purge_traffic_class` is configured, so existing replies are unchanged. It lists the names in directive order, for example `"by_class": { "bot": { "hit": 12, "miss": 3, "hit_ratio": 0.800000 } }`.
 
+`cache.index` appears only when `cache_purge_index` keeps an index for this cache, for example `"index": { "state": "ready", "entries": 1024, "size": 1048576, "free": 917504, "builds": 1, "resets": 0, "dropped": 0, "generation": 0 }`. It is one snapshot taken under the index lock, and the error log names the cause of a `failed` state:
+
+| Field | Type / unit | Meaning |
+|---|---|---|
+| `state` | String | `empty` before a build, `building`, `ready` while purges use it, `failed` after it ran out of memory or its build could not read the cache, `resetting` while a failed index is emptied |
+| `entries` | Integer / keys | Keys in the index |
+| `size` | Integer / bytes | Shared memory of the index |
+| `free` | Integer / bytes | Whole free pages of that memory; partly used pages are not counted |
+| `builds` | Integer / builds | Completed builds since the zone was created |
+| `resets` | Integer / resets | Times the index was emptied to be rebuilt: after it ran full or its build failed, after a reload changed the temporary directories that walks skip, or, on Windows, when a reload reopened a mapping that older processes still held |
+| `dropped` | Integer / keys | Entries reconciliation dropped because NGINX evicted or purged their file |
+| `generation` | Integer | Advances with every reset; a purge that sees it change mid-sweep walks the directory instead |
+
+The counters survive reloads and reset on restart.
+
 `namespaces` lists the configured `cache_purge_namespace` entries, whichever cache this location selects, because the generation state of a namespace is shared by every cache path that uses it. Each entry is one consistent snapshot taken under that namespace's lock. Entries are sampled separately; the list is not a global snapshot:
 
 | Field | Type / unit | Meaning |
@@ -284,7 +299,7 @@ Context: http
 
 When `on`, a successful exact-key purge walks the cache directory after deleting the primary file and removes any remaining files that carry the same `KEY:` string. This covers all `Vary` and `gzip_vary` variants of a cached response, which are stored at different filesystem paths but share one logical key. The byte immediately after the key string in each file is verified to be `\n`, preventing false matches against keys that share only a common prefix.
 
-Disabled by default because each exact purge adds a full directory walk. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
+Disabled by default because each exact purge adds a full directory walk, unless `cache_purge_index` serves it. Enable it for multiple `Vary`/`gzip_vary` representations. The walk also runs when the primary entry is already absent. Wildcard and `purge_all` already cover variants. Exact Vary keys are case-sensitive and limited to 511 bytes; longer keys return `400 invalid_selector` before any deletion.
 
 Generation invalidation covers every representation of the logical key without this option.
 
@@ -296,7 +311,7 @@ Default: -
 Context: http
 ```
 
-Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge looks up the matching keys and deletes those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
+Keeps the key of every cached file in shared memory, one index per cache zone, so that a wildcard or `purge_all` purge, the `Vary` walk of `cache_purge_vary_aware` and the cleanup after a `cache_purge_namespace` invalidation look up the matching keys and delete those files instead of walking the cache directory. Its cost follows the number of files it matches, not the size of the cache.
 
 `<size>` is the total. `<zone>=<size>` sets the share of one `keys_zone`, and the rest is divided among the other cache zones in proportion to their `keys_zone` sizes. Every share must be at least eight pages. An entry takes about 70 bytes plus its key, rounded up to a power of two; keys longer than 511 bytes are stored truncated.
 
@@ -319,7 +334,7 @@ Default: 10m
 Context: http
 ```
 
-How often each key index is checked against its cache zone, and how long an index that ran out of memory waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. Only for an entry that a purge was deleting does it look at the disk, and it keeps the entry while the file is still there because that deletion failed or was interrupted. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
+How often each key index is checked against its cache zone, and how long an index that ran out of memory or could not be built waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. Only for an entry that a purge was deleting does it look at the disk, and it keeps the entry while the file is still there because that deletion failed or was interrupted. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
 
 ## `cache_purge_namespace`
 

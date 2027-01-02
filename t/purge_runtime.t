@@ -2326,6 +2326,12 @@ subtest 'key index serves wildcard and purge_all purges' => sub {
         $s = start_server($name, %server);
         is(index_built($s, 'a'), 1 + @targets + @kept + @odd,
            'the build indexes the files at their own paths');
+        my $index = status($s)->{cache}{index};
+        is_deeply([ @{$index}{qw(state entries builds resets dropped)} ],
+                  [ 'ready', 1 + @targets + @kept + @odd, 1, 0, 0 ],
+                  'status reports the built index');
+        ok($index->{size} > $index->{free} && $index->{free} > 0,
+           'status reports the index memory');
         write_file("$s->{root}/outside-leaf", 'kept');
         unlink $odd[0];
         symlink "$s->{root}/outside-leaf", $odd[0] or die $!;
@@ -2893,9 +2899,10 @@ subtest 'an unreadable cache directory fails the index build once' => sub {
     cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
     sleep 3;
     is(cache_b_failures($s), $walks, 'the failed build is not retried');
-    my $cleanup = status($s, '/status-b')->{cache}{cleanup};
-    is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
+    my $b = status($s, '/status-b')->{cache};
+    is_deeply([@{ $b->{cleanup} }{qw(scan_errors retries exhausted)}], [0, 0, 0],
               'the failed build is not counted as failed cleanup');
+    is($b->{index}{state}, 'failed', 'status reports the failed build');
     unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
            'the failed build does not ask for another PURGE');
     is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');
@@ -2919,6 +2926,10 @@ subtest 'a full key index is emptied and rebuilt from the disk' => sub {
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink @fixtures;
     is(index_built($s, 'a'), 1, 'the rebuild indexes only the files left on disk');
+    my $index = status($s)->{cache}{index};
+    is($index->{state}, 'ready', 'status reports the rebuilt index');
+    cmp_ok($index->{resets}, '>=', 1, 'status counts the reset');
+    cmp_ok($index->{generation}, '>=', 1, 'the reset starts a new generation');
     write_file("$s->{root}/body-release", '');
     my $response = do { local $/; <$late> };
     close $late;
@@ -3358,6 +3369,9 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     $fail->('/cache/failed-later');
     sleep 2;
     is($dropped->(), 20, 'a later response whose body fails does not stay recorded');
+    my $index = status($s)->{cache}{index};
+    is_deeply([ @{$index}{qw(entries dropped)} ], [ 0, 20 ],
+              'status reports the dropped entries');
 
     # A worker paused across the reload runs one more tick before it handles the
     # quit signal. Once the interval has passed, that tick reconciles. The
@@ -3378,9 +3392,68 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     stop_server($s);
 };
 
+subtest 'key index serves Vary-aware exact purges' => sub {
+    my $s = start_server('index-vary', index => '1m');
+    my $prefix = warm($s);
+    stop_server($s);
+    my @distinct = map { fixture($s, $_, $prefix) } ('/cache/ITEM', '/cache/itemExtra');
+    my $stray = fixture($s, '/cache/item', $prefix, "$s->{cache}/stray");
+    unlink "$s->{root}/error.log";
+    $s = start_server('index-vary', index => '1m');
+    index_built($s, 'a');
+    for my $encoding (qw(identity gzip)) {
+        await(sub {
+            (request($s, '/cache/item', 'GET', { 'Accept-Encoding' => $encoding })
+             ->{headers}{'x-cache'} || '') eq 'HIT';
+        }, "Vary fixture did not warm: $encoding");
+    }
+    is(request($s, '/cache/item', 'PURGE')->{status}, 200, 'exact Vary purge');
+    is_deeply([ grep { $_ ne $stray } keyed_files($s, '/cache/item') ], [],
+              'every representation is deleted');
+    ok(-e $stray, 'the representations are found through the index');
+    ok(!grep({ !-e $_ } @distinct), 'case and key boundaries are preserved');
+    for my $encoding (qw(identity gzip)) {
+        is(request($s, '/cache/item', 'GET', { 'Accept-Encoding' => $encoding })
+           ->{headers}{'x-cache'}, 'MISS', "Vary entry invalidated: $encoding");
+    }
+    stop_server($s);
+};
+
+subtest 'key index serves namespace generation sweeps' => sub {
+    my $s = start_server('index-namespace', strict => 1, index => '1m',
+                         logical_key => '$uri$is_args$args');
+    is(index_built($s, 'a'), 0, 'the index starts empty');
+    write_file("$s->{root}/origin/n$_", "n$_") for 1 .. 4;
+    my @keys = ((map { "/cache/n$_" } 1 .. 4), '/cache/item?' . ('x' x 600));
+    for my $uri (@keys) {
+        await(sub { (request($s, $uri)->{headers}{'x-cache'} || '') eq 'HIT' },
+              "$uri did not warm");
+    }
+    my %old = map {
+        ($_->[1] =~ /^p4:objects:\d{10}:[0-9a-f]{16}:(.*)\z/s)[0] => $_->[0]
+    } cached_entries($s);
+    is_deeply([ sort keys %old ], [ sort @keys ], 'one file per logical key');
+    my ($name) = $old{'/cache/n2'} =~ m{([0-9a-f]{32})\z};
+    make_path("$s->{cache}/stray");
+    my $stray = "$s->{cache}/stray/$name";
+    write_file($stray, read_file($old{'/cache/n2'}));
+    is(request($s, '/cache/n1', 'PURGE')->{status}, 200, 'exact invalidation');
+    drain($s);
+    ok(!-e $old{'/cache/n1'}, 'the sweep deletes the invalidated generation');
+    ok(!grep({ !-e $old{$_} } grep { $_ ne '/cache/n1' } @keys),
+       'the sweep keeps live generations');
+    is(request($s, '/all', 'PURGE')->{status}, 200, 'namespace invalidation');
+    drain($s);
+    ok(!grep({ -e $old{$_} } @keys), 'the sweep deletes every earlier generation, '
+       . 'including a key longer than the index stores');
+    ok(-e $stray, 'the sweeps are served from the index');
+    stop_server($s);
+};
+
 subtest 'path protection, concurrent walks and diagnostics' => sub {
     my $s = start_server('walks');
     is(status($s)->{cache}{pending}{total}, 0, 'empty initially');
+    ok(!exists status($s)->{cache}{index}, 'no index object without cache_purge_index');
     is(request($s, '/status-a', 'POST')->{status}, 405, 'method restriction');
     my $head = request($s, '/status-a', 'HEAD');
     ok($head->{status} == 200 && !$head->{content}

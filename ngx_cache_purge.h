@@ -347,10 +347,22 @@ struct ngx_http_cache_purge_dir_s {
 };
 
 typedef struct {
-    size_t  len;
-    u_char  md5[NGX_HTTP_CACHE_KEY_LEN];
-    u_char  key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
+    size_t      len;
+    ngx_flag_t  truncated;
+    u_char      md5[NGX_HTTP_CACHE_KEY_LEN];
+    u_char      key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
 } ngx_http_cache_purge_index_entry_t;
+
+typedef struct {
+    ngx_str_t   state;
+    ngx_uint_t  entries;
+    ngx_uint_t  generation;
+    ngx_uint_t  builds;
+    ngx_uint_t  resets;
+    ngx_uint_t  dropped;
+    size_t      size;
+    size_t      free;
+} ngx_http_cache_purge_index_view_t;
 
 typedef struct {
     ngx_http_cache_purge_index_t        *ix;
@@ -566,6 +578,9 @@ void
 ngx_http_cache_purge_index_bind(ngx_http_cache_purge_main_conf_t *cmcf);
 void
 ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic);
+ngx_int_t
+ngx_http_cache_purge_index_view(ngx_http_cache_purge_main_conf_t *cmcf,
+    ngx_str_t *root, ngx_http_cache_purge_index_view_t *view);
 ngx_uint_t
 ngx_http_cache_purge_bucket(u_char *name, size_t len);
 void

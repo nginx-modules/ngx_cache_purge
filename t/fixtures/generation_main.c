@@ -21,6 +21,7 @@ int main(void)
     ns.zone = &zone;
     ns.shared = &state;
     ngx_str_set(&ns.name, "images");
+    ngx_str_set(&ns.prefix, "p4:images:");
     memcpy(state.epoch, "0000000001", 10);
     state.serial = state.baseline = 1;
     zone.shm.addr = (u_char *) &slab;
