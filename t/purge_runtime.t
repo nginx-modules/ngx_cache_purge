@@ -2899,9 +2899,10 @@ subtest 'an unreadable cache directory fails the index build once' => sub {
     cmp_ok($walks, '>', 0, 'the build met the unreadable directory');
     sleep 3;
     is(cache_b_failures($s), $walks, 'the failed build is not retried');
-    my $cleanup = status($s, '/status-b')->{cache}{cleanup};
-    is_deeply([@$cleanup{qw(scan_errors retries exhausted)}], [0, 0, 0],
+    my $b = status($s, '/status-b')->{cache};
+    is_deeply([@{ $b->{cleanup} }{qw(scan_errors retries exhausted)}], [0, 0, 0],
               'the failed build is not counted as failed cleanup');
+    is($b->{index}{state}, 'failed', 'status reports the failed build');
     unlike(read_file("$s->{root}/error.log"), qr/cleanup of .* exhausted three retries/,
            'the failed build does not ask for another PURGE');
     is(index_built($s, 'a'), 0, 'the index of the other, empty cache is built');

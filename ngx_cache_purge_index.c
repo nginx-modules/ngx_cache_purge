@@ -1856,7 +1856,7 @@ ngx_http_cache_purge_index_view(ngx_http_cache_purge_main_conf_t *cmcf,
         ngx_string("empty"),
         ngx_string("building"),
         ngx_string("ready"),
-        ngx_string("full"),
+        ngx_string("failed"),
         ngx_string("resetting")
     };
 

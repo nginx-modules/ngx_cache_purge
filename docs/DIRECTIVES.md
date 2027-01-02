@@ -214,11 +214,11 @@ location = /cache_purge_queue_status {
 
 `responses.by_class` appears only when `cache_purge_traffic_class` is configured, so existing replies are unchanged. It lists the names in directive order, for example `"by_class": { "bot": { "hit": 12, "miss": 3, "hit_ratio": 0.800000 } }`.
 
-`cache.index` appears only when `cache_purge_index` keeps an index for this cache, for example `"index": { "state": "ready", "entries": 1024, "size": 1048576, "free": 917504, "builds": 1, "resets": 0, "dropped": 0, "generation": 0 }`. It is one snapshot taken under the index lock:
+`cache.index` appears only when `cache_purge_index` keeps an index for this cache, for example `"index": { "state": "ready", "entries": 1024, "size": 1048576, "free": 917504, "builds": 1, "resets": 0, "dropped": 0, "generation": 0 }`. It is one snapshot taken under the index lock, and the error log names the cause of a `failed` state:
 
 | Field | Type / unit | Meaning |
 |---|---|---|
-| `state` | String | `empty` before a build, `building`, `ready` while purges use it, `full` after it ran out of memory, `resetting` while a full index is emptied |
+| `state` | String | `empty` before a build, `building`, `ready` while purges use it, `failed` after it ran out of memory or its build could not read the cache, `resetting` while a failed index is emptied |
 | `entries` | Integer / keys | Keys in the index |
 | `size` | Integer / bytes | Shared memory of the index |
 | `free` | Integer / bytes | Whole free pages of that memory; partly used pages are not counted |
@@ -334,7 +334,7 @@ Default: 10m
 Context: http
 ```
 
-How often each key index is checked against its cache zone, and how long an index that ran out of memory waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. Only for an entry that a purge was deleting does it look at the disk, and it keeps the entry while the file is still there because that deletion failed or was interrupted. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
+How often each key index is checked against its cache zone, and how long an index that ran out of memory or could not be built waits before it is rebuilt. A check drops the entries whose cache node is gone, or holds no file and is not in use, a few hundred per purge queue tick. Only for an entry that a purge was deleting does it look at the disk, and it keeps the entry while the file is still there because that deletion failed or was interrupted. It starts once the index is built and the cache loader has finished, because until then a missing node does not mean a missing file. Each check that drops entries logs how many at `notice`.
 
 ## `cache_purge_namespace`
 
