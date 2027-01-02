@@ -2218,6 +2218,20 @@ sub index_full {
     return read_file("$s->{root}/error.log") =~ index_full_log();
 }
 
+# Stores responses until the index is full and deletes their files, so that the
+# index that is built again has room.
+sub fill_index {
+    my ($s) = @_;
+    for (my $i = 0; $i < $full_files && !index_full($s); $i++) {
+        write_file("$s->{root}/origin/fill-$i", 'fill') unless $s->{controlled_origin};
+        request($s, "/cache/fill-$i");
+    }
+    await(sub { index_full($s) }, 'the index did not run full');
+    find(sub {
+        unlink $_ if -f $_ && /^[0-9a-f]{32}$/ && read_file($_) =~ /\nKEY: [^\n]*\/cache\/fill-/;
+    }, $s->{cache});
+}
+
 sub cache_b_failure_log {
     my ($s) = @_;
     return qr/"\Q$s->{cache_b}\E" failed \(\d+: Not a directory\)/;
@@ -2784,17 +2798,8 @@ subtest 'a response in flight across an index reset is recorded once stored' => 
     my $late = pending_request($s, '/cache/late', 'GET');
     await(sub { -e "$s->{root}/body-started" }, 'the late response did not start');
     unlink "$s->{root}/body-block" or die $!;
-    my $full = sub { read_file("$s->{root}/error.log") =~ /key index of cache "a" is full/ };
-    for (my $i = 0; $i < $full_files && !$full->(); $i++) {
-        request($s, "/cache/fill-$i");
-    }
-    await($full, 'the index did not run full');
-    find(sub {
-        unlink $_ if -f $_ && /^[0-9a-f]{32}$/ && read_file($_) =~ /\nKEY: [^\n]*\/cache\/fill-/;
-    }, $s->{cache});
-    await(sub { (() = read_file("$s->{root}/error.log")
-                      =~ /key index of cache "a" built with/g) >= 2 },
-          'the index was not rebuilt', 60);
+    fill_index($s);
+    await(sub { index_builds($s) >= 2 }, 'the index was not rebuilt', 60);
     ok(!-e "$s->{root}/body-finished", 'the late response is held across the rebuild');
     is((index_builds($s))[-1], 0, 'the rebuilt index is empty');
     write_file("$s->{root}/body-release", '');
@@ -2843,14 +2848,18 @@ sub index_drops {
                        =~ /key index of cache "a" dropped \d+ entries/g);
 }
 
+# The first reconciliation pass runs once the cache loader has finished.
+sub await_loaded {
+    my ($s) = @_;
+    await(sub { index_drops($s) }, 'the cache loader did not finish', 120);
+}
+
 # Holds a purge at the gated file until reconciliation has passed the key.
 sub hold_undeletable {
     my ($s, $uri) = @_;
     my $drops = sub { index_drops($s) };
-    await(sub { $drops->() }, 'the cache loader did not finish', 120);
-    write_file("$s->{root}/origin/undeletable", 'stored');
-    await(sub { (request($s, '/cache/undeletable')->{headers}{'x-cache'} || '') eq 'HIT' },
-          'the response was not stored');
+    await_loaded($s);
+    store_undeletable($s, 'undeletable');
     my ($file) = grep { m{/\Q$s->{gate}\E\z} } keyed_files($s, '/cache/undeletable');
     my $purge = pending_request($s, $uri || '/cache/undeletable*', 'PURGE', undef,
                                 { 'Accept-Encoding' => 'identity' });
@@ -2905,6 +2914,10 @@ sub check_overlapping_deletion {
        'the cache does not account for a file that the second purge deleted');
     await(sub { request($s, '/cache/undeletable')->{headers}{'x-cache'} eq 'HIT' },
           'the key was not stored again');
+    my ($refilled) = keyed_files($s, '/cache/undeletable');
+    is(request($s, '/cache/undeletabl*', 'PURGE')->{status}, 202, 'third purge accepted');
+    await(sub { !-e $refilled }, 'the index lost the key of the file stored again', 20);
+    drain($s);
     stop_server($s);
 }
 
@@ -2929,20 +2942,14 @@ sub check_failed_deletion {
 sub check_refilled_deletion {
     my ($s, $reconciled) = @_;
     my $uri = '/cache/undeletable';
-    my $store = sub {
-        my ($stored) = @_;
-        await(sub { (request($s, $stored)->{headers}{'x-cache'} || '') eq 'HIT' },
-              "$stored was not stored");
-    };
-    await(sub { index_drops($s) }, 'the cache loader did not finish', 120) if $reconciled;
+    await_loaded($s) if $reconciled;
     unlink "$s->{root}/gate.fail" or die $!;
-    write_file("$s->{root}/origin/$_", 'stored') for qw(undeletable undeletable2);
-    $store->($_) for $uri, "${uri}2";
+    store_undeletable($s, qw(undeletable undeletable2));
     is(request($s, "$uri*", 'PURGE')->{status}, 202, 'purge accepted');
     await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach its second file');
     await(sub { index_drops($s) == 2 }, 'reconciliation did not drop the key', 20)
         if $reconciled;
-    $store->($uri);
+    store_undeletable($s, 'undeletable');
     my ($file) = keyed_files($s, $uri);
     write_file("$s->{root}/gate.fail", '');
     is(request($s, $uri, 'PURGE')->{status}, 500, 'the second purge fails');
@@ -2951,6 +2958,38 @@ sub check_refilled_deletion {
     unlink "$s->{root}/gate.fail" or die $!;
     is(request($s, "$uri*", 'PURGE')->{status}, 202, 'wildcard purge accepted');
     await(sub { !-e $file }, 'the index lost the key of the stored file', 20);
+    drain($s);
+    stop_server($s);
+}
+
+sub store_undeletable {
+    my ($s, @names) = @_;
+    for my $name (@names) {
+        write_file("$s->{root}/origin/$name", 'stored');
+        await(sub { (request($s, "/cache/$name")->{headers}{'x-cache'} || '') eq 'HIT' },
+              "$name was not stored");
+    }
+}
+
+# Reconciliation finds the file of a purged key gone. Before it drops the entry
+# the key is stored again and a second purge fails to delete that file.
+sub check_reconciled_deletion {
+    my ($s) = @_;
+    my $uri = '/cache/undeletable';
+    await_loaded($s);
+    unlink "$s->{root}/gate.fail" or die $!;
+    store_undeletable($s, 'undeletable');
+    is(request($s, $uri, 'PURGE')->{status}, 200, 'an exact purge deletes the file');
+    await(sub { -e "$s->{root}/gate.reached" }, 'reconciliation did not look for the file', 20);
+    store_undeletable($s, 'undeletable');
+    my ($file) = keyed_files($s, $uri);
+    write_file("$s->{root}/gate.fail", '');
+    is(request($s, $uri, 'PURGE')->{status}, 500, 'the second purge fails');
+    release_gate($s);
+    sleep 2.5;
+    unlink "$s->{root}/gate.fail" or die $!;
+    is(request($s, "$uri*", 'PURGE')->{status}, 202, 'wildcard purge accepted');
+    await(sub { !-e $file }, 'reconciliation dropped the entry of a newer purge', 20);
     drain($s);
     stop_server($s);
 }
@@ -3034,6 +3073,8 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
         ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
     my %refilled = (gate_held => md5_hex('/cache/undeletable2'));
     my $reinserted = $^O eq 'linux' ? start_undeletable('index-reinserted', %refilled) : undef;
+    my $reconciled = $^O eq 'linux'
+        ? start_undeletable('index-reconciled', gate_call => 'lstat') : undef;
     check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
@@ -3084,6 +3125,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_failed_deletion($_, $failed{$_}) for sort keys %failed;
     check_unbuilt_deletion($unbuilt) if $unbuilt;
     check_refilled_deletion($reinserted, 1) if $reinserted;
+    check_reconciled_deletion($reconciled) if $reconciled;
     check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');
     sleep 2;

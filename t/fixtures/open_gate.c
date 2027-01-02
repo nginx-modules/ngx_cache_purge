@@ -106,6 +106,42 @@ gate_delete(const char *call, const char *path)
     return fails ? -1 : 0;
 }
 
+/* Holds a lookup that has found the file gone. */
+static int
+gate_gone(int rc, const char *path)
+{
+    int  err = errno;
+
+    if (rc == -1 && err == ENOENT) {
+        gate_wait("lstat", path);
+    }
+    errno = err;
+    return rc;
+}
+
+#define GATE_COMMA ,
+/* glibc before 2.33 passes the version of the structure first. */
+#define GATE_LSTAT(name, version, ...)                                        \
+    int name(__VA_ARGS__ const char *path, void *info);                       \
+    int name(__VA_ARGS__ const char *path, void *info)                        \
+    {                                                                         \
+        static int (*real)(__VA_ARGS__ const char *, void *);                 \
+                                                                              \
+        if (real == NULL) {                                                   \
+            real = (int (*)(__VA_ARGS__ const char *, void *))                \
+                   dlsym(RTLD_NEXT, #name);                                   \
+        }                                                                     \
+        return gate_gone(real(version path, info), path);                     \
+    }
+
+GATE_LSTAT(lstat, , )
+GATE_LSTAT(lstat64, , )
+/* What lstat() is on 32-bit platforms with a 64-bit time_t: musl, glibc. */
+GATE_LSTAT(__lstat_time64, , )
+GATE_LSTAT(__lstat64_time64, , )
+GATE_LSTAT(__lxstat, version GATE_COMMA, int version,)
+GATE_LSTAT(__lxstat64, version GATE_COMMA, int version,)
+
 int
 unlink(const char *path)
 {
