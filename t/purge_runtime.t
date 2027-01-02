@@ -2825,9 +2825,13 @@ subtest 'the index build takes one thread of the default pool and more of anothe
                              thread_pool => "thread_pool build threads=$shards;",
                              selection => $selection);
         index_built($s, $_) for @zones;
-        my $posted = () = read_file("$s->{root}/error.log")
-                          =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
-        is($posted, @zones * $tasks, "$name: tasks posted to pool $pool, $tasks per build");
+        my $log = read_file("$s->{root}/error.log");
+        SKIP: {
+            skip 'this NGINX runs queue tasks in the event loop', 1
+                if $log =~ /using incremental execution/;
+            my $posted = () = $log =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
+            is($posted, @zones * $tasks, "$name: tasks posted to pool $pool, $tasks per build");
+        }
         stop_server($s);
     }
 };
