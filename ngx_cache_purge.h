@@ -533,11 +533,12 @@ ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
 void
 ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix);
 /*
- * Whether a purge that cleared the cache node of this file may have left the
- * file: it failed to delete it, was killed, or is still deleting it.
+ * Takes the entry of a file that a purge has cleared the cache node of and may
+ * have left: it failed to delete the file, was killed, or is still deleting it.
+ * Returns 0 if there is no such entry, or the cache manager deletes the file.
  */
 ngx_flag_t
-ngx_http_cache_purge_index_left(ngx_http_file_cache_t *cache, u_char *key,
+ngx_http_cache_purge_index_take_left(ngx_http_file_cache_t *cache, u_char *key,
     size_t len, u_char *md5);
 ngx_flag_t
 ngx_http_cache_purge_index_check_upgrade(

@@ -666,8 +666,8 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 
     case NGX_DECLINED:
         /* The cache node does not tell of a file that a purge has left. */
-        return ngx_http_cache_purge_index_left(cache, key->data, key->len,
-                                               c->key)
+        return ngx_http_cache_purge_index_take_left(cache, key->data, key->len,
+                                                    c->key)
                ? ngx_http_cache_purge_delete_cached(r, noent) : noent;
 
 # if (NGX_HAVE_FILE_AIO)

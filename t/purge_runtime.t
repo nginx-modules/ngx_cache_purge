@@ -3123,7 +3123,7 @@ sub check_evicting {
     }
     release_gate($s);
     await(sub { !-e $file }, "$mode: the manager did not delete the file");
-    if ($mode eq 'indexed') {
+    if ($s->{index}) {
         await(sub { my $n = 0;
                     $n += $_ for read_file("$s->{root}/error.log") =~ /dropped (\d+) entries/g;
                     $n == 2 }, 'the entry of the evicted file was not dropped', 20);
@@ -3133,7 +3133,8 @@ sub check_evicting {
 
 subtest 'reconciliation drops the entries of evicted and unwritten files' => sub {
     my %evicting = $^O eq 'linux'
-        ? (indexed => start_evicting('indexed', index => '1m', reconcile => '1s'),
+        ? ((map { $_ => start_evicting($_, index => '1m', reconcile => '1s') }
+                qw(indexed indexed-exact)),
            map { $_ => start_evicting($_) } qw(exact variant)) : ();
     my ($undeletable, $killed, $overlapping) = $^O eq 'linux'
         ? (start_undeletable('index-undeletable'),

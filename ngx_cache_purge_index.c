@@ -1046,26 +1046,32 @@ ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix)
 
 
 ngx_flag_t
-ngx_http_cache_purge_index_left(ngx_http_file_cache_t *cache, u_char *key,
+ngx_http_cache_purge_index_take_left(ngx_http_file_cache_t *cache, u_char *key,
     size_t len, u_char *md5)
 {
     ngx_http_cache_purge_index_sh_t    *sh;
     ngx_http_cache_purge_index_node_t  *n;
     ngx_http_cache_purge_index_t       *ix;
     ngx_flag_t                          left;
+    off_t                               size;
 
     ix = ngx_http_cache_purge_index_of_cache(cache);
     if (ix == NULL) {
         return 0;
     }
 
+    left = 0;
     sh = ngx_http_cache_purge_index_lock(ix);
 
     n = ngx_http_cache_purge_index_find(sh, key,
                                         ngx_min(len,
                                                 NGX_CACHE_PURGE_INDEX_KEY_MAX),
                                         md5);
-    left = n != NULL && n->owner != 0;
+    if (n != NULL && n->owner != 0) {
+        (void) ngx_http_cache_purge_index_own(sh, n);
+        left = ngx_http_cache_purge_invalidate_node(cache, md5, &size)
+               == NGX_OK;
+    }
 
     ngx_http_cache_purge_index_unlock(ix);
 
