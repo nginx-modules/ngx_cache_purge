@@ -32,6 +32,7 @@ typedef struct {
     ngx_str_t cache_root;
     ngx_log_t *log;
     ngx_dir_t *parent_dir;
+    ngx_uint_t bucket;
     ngx_int_t (*visit)(void *ctx, ngx_str_t *path);
 } ngx_http_cache_purge_walk_ctx_t;
 
@@ -42,6 +43,7 @@ typedef struct ngx_http_cache_purge_index_s ngx_http_cache_purge_index_t;
 #define ngx_http_cache_purge_index_sweep_begin(cursor) ((cursor)->index.ix = NULL)
 #define ngx_http_cache_purge_index_step(cursor, limit) NGX_ERROR
 #define NGX_OK 0
+#define ngx_str_null(str) ((str)->len = 0, (str)->data = NULL)
 #define ngx_inline inline
 #define NGX_ERROR -1
 #define NGX_AGAIN -2
@@ -168,6 +170,18 @@ static ngx_int_t ngx_read_dir(ngx_dir_t *dir)
     }
     dir->entry = readdir(dir->dir);
     return dir->entry == NULL ? NGX_ERROR : NGX_OK;
+}
+
+static ngx_int_t ngx_hextoi(u_char *line, size_t n)
+{
+    assert(n == 1);
+    if (*line >= '0' && *line <= '9') {
+        return *line - '0';
+    }
+    if ((*line | 0x20) >= 'a' && (*line | 0x20) <= 'f') {
+        return (*line | 0x20) - 'a' + 10;
+    }
+    return NGX_ERROR;
 }
 
 static void ngx_http_cache_purge_delete_file(

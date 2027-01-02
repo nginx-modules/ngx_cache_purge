@@ -21,7 +21,22 @@ int main(void)
     work->item = work;
     work->cursor.path.data = work;
     ngx_http_cache_purge_exit_worker(NULL);
-    assert(finalized == 2 && freed == 2 && upgrade_checks == 0);
+    assert(finalized == 2 && freed == 2);
+    {
+        ngx_http_cache_purge_shard_t shards[NGX_CACHE_PURGE_SHARDS] = {
+            { { { work } , 0 } }, { { { NULL }, 0 } } };
+        work->shards = shards;
+        work->shards_active = 1;
+        work->item = work;
+        ngx_http_cache_purge_exit_worker(NULL);
+        assert(finalized == 2 && freed == 2 && work->item == work);
+        assert(shards[0].cursor.path.data == work);
+        work->shards_active = 0;
+        ngx_http_cache_purge_exit_worker(NULL);
+        assert(finalized == 3 && freed == 3 && shards[0].cursor.path.data == NULL);
+        work->shards = NULL;
+    }
+    assert(upgrade_checks == 0);
     work->conf = &conf;
     ngx_http_cache_purge_exit_worker(NULL);
     assert(upgrade_checks == 1);

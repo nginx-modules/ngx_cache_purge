@@ -2162,6 +2162,10 @@ ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     } else {
         ngx_str_set(&cmcf->index_pool, NGX_CACHE_PURGE_THREAD_POOL);
     }
+    cmcf->index_parallel =
+        cmcf->index_pool.len != sizeof(NGX_CACHE_PURGE_THREAD_POOL) - 1
+        || ngx_strncmp(cmcf->index_pool.data, NGX_CACHE_PURGE_THREAD_POOL,
+                       cmcf->index_pool.len) != 0;
 #if (NGX_THREADS && !NGX_WIN32)
     if (ngx_thread_pool_add(cf, &cmcf->index_pool) == NULL) {
         return NGX_ERROR;

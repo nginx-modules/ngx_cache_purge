@@ -1,3 +1,13 @@
+#if (NGX_THREADS)
+static void test_shard_end(ngx_http_cache_purge_shard_t *shard, ngx_int_t rc)
+{
+    ngx_http_cache_purge_shard_thread(shard, NULL);
+    shard->rc = rc;
+    shard->task->event.active = 0;
+    ngx_http_cache_purge_shard_done(&shard->task->event);
+}
+#endif
+
 int main(void)
 {
     ngx_http_cache_purge_queue_t queue;
@@ -19,6 +29,10 @@ int main(void)
     unsigned i;
 #if (NGX_THREADS)
     ngx_thread_task_t task;
+#if (NGX_THREADS)
+    ngx_http_cache_purge_shard_t shards[NGX_CACHE_PURGE_SHARDS];
+    ngx_thread_task_t shard_tasks[NGX_CACHE_PURGE_SHARDS];
+#endif
 #endif
 
     memset(&queue, 0, sizeof(queue));
@@ -127,9 +141,81 @@ int main(void)
     assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_BUSY);
     assert(posts == 2 && !work->cursor.started && !task.event.active);
     reject_post = 0;
+    memset(shards, 0, sizeof(shards));
+    memset(shard_tasks, 0, sizeof(shard_tasks));
+    for (i = 0; i < NGX_CACHE_PURGE_SHARDS; i++) {
+        shards[i].task = &shard_tasks[i];
+        shard_tasks[i].event.data = &shards[i];
+    }
+    work->shards = shards;
+    work->ctx.index = (ngx_http_cache_purge_index_t *) &queue;
+    conf.index_pool = location.thread_pool_name;
+    reject_post = 1;
+    assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_BUSY);
+    assert(posts == 3 && !work->cursor.started && work->shards_running == 0);
+    assert(work->shards_active == 0 && !shard_tasks[0].event.active);
+    reject_post = 0;
+    post_limit = posts + 2;
     assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
-    assert(posts == 3 && task.event.active);
-    task.event.active = 0;
+    assert(posts == 6 && work->cursor.started && work->bucket == 2);
+    assert(work->shards_running == 2 && work->shards_active == 2);
+    assert(shard_tasks[1].event.active && !shard_tasks[2].event.active);
+    for (i = 0; i < 2; i++) {
+        assert(shards[i].cursor.ctx == &shards[i].ctx);
+        assert(shards[i].ctx.index == work->ctx.index && shards[i].ctx.bucket == i + 1);
+    }
+    scan_errors = 3;
+    test_shard_end(&shards[0], NGX_OK);
+    assert(posts == 7 && work->shards_running == 1 && work->bucket == 2 && resumed == 0);
+    assert(work->ctx.scan_errors == 3 && work->shards_active == 1);
+    scan_errors = 0;
+    test_shard_end(&shards[1], NGX_OK);
+    assert(posts == 8 && work->shards_running == 0 && work->bucket == 2 && resumed == 1);
+    assert(!work->cursor.started && !work->cursor.complete && work->shards_active == 0);
+    post_limit = 0;
+    assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
+    assert(posts == 8 + NGX_CACHE_PURGE_SHARDS && work->cursor.started);
+    assert(work->shards_running == NGX_CACHE_PURGE_SHARDS);
+    assert(work->bucket == 2 + NGX_CACHE_PURGE_SHARDS && shards[0].ctx.bucket == 3);
+    while (work->bucket < NGX_CACHE_PURGE_BUCKETS - 1) {
+        i = work->bucket % NGX_CACHE_PURGE_SHARDS;
+        posts = 0;
+        test_shard_end(&shards[i], NGX_OK);
+        assert(posts == 1 && shards[i].ctx.bucket == work->bucket && shard_tasks[i].event.active);
+        assert(work->shards_running == NGX_CACHE_PURGE_SHARDS && resumed == 1);
+    }
+    posts = 0;
+    test_shard_end(&shards[0], NGX_ABORT);
+    assert(work->bucket == NGX_CACHE_PURGE_BUCKETS && !work->cursor.complete);
+    for (i = 1; i < NGX_CACHE_PURGE_SHARDS; i++) {
+        assert(work->shards_running == NGX_CACHE_PURGE_SHARDS - i && resumed == 1);
+        test_shard_end(&shards[i], NGX_OK);
+    }
+    assert(posts == 0 && work->shards_running == 0 && work->shards_active == 0);
+    assert(work->cursor.complete && resumed == 2 && work->ctx.scan_errors == 3);
+    work->ctx.scan_errors = 0;
+    {
+        struct {
+            void *index;
+            ngx_http_cache_purge_shard_t *shards;
+            ngx_str_t pool;
+        } one_task[] = {
+            { NULL, shards, ngx_string("cleanup") },
+            { &queue, NULL, ngx_string("cleanup") },
+            { &queue, shards, ngx_string("default") }
+        };
+        for (i = 0; i < sizeof(one_task) / sizeof(one_task[0]); i++) {
+            work->cursor.started = 0;
+            work->ctx.index = one_task[i].index;
+            work->shards = one_task[i].shards;
+            conf.index_pool = one_task[i].pool;
+            assert(ngx_http_cache_purge_process_queue(&cycle, 0) == NGX_DONE);
+            assert(posts == i + 1 && task.event.active);
+            assert(work->shards_running == 0 && !shard_tasks[0].event.active);
+            task.event.active = 0;
+        }
+    }
+    work->ctx.index = NULL;
     work->cursor.started = work->cursor.complete = 1;
     work->pool = NULL;
 #endif

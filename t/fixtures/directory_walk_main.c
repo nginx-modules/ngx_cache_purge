@@ -46,8 +46,37 @@ int main(void)
     } while (rc == NGX_AGAIN);
     assert(rc == NGX_OK && matched == 512 && calls > 1);
     assert(allocs == 2 && live == 1 && handles == 0);
-    ngx_free(cursor.path.data);
-    assert(live == 0);
+    ngx_http_cache_purge_cursor_free(&cursor);
+    assert(live == 0 && cursor.path.data == NULL && cursor.allocated == 0);
+
+    snprintf(path, sizeof(path), "%s/subz", root);
+    assert(mkdir(path, 0700) == 0);
+    for (i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/subz/%u", root, i);
+        file = fopen(path, "w");
+        assert(file != NULL);
+        assert(fclose(file) == 0);
+    }
+    calls = 0;
+    for (ctx.bucket = 1; ctx.bucket <= 16; ctx.bucket++) {
+        matched = 0;
+        memset(&cursor, 0, sizeof(cursor));
+        cursor.ctx = &ctx;
+        assert(ngx_http_cache_purge_walk_step(&cursor, 0) == NGX_OK);
+        ngx_http_cache_purge_cursor_free(&cursor);
+        assert(matched == (ctx.bucket == 1 ? 52 + 3
+                           : ctx.bucket <= 2 ? 52
+                           : ctx.bucket <= 10 ? 51 : 0));
+        calls += matched;
+    }
+    assert(calls == 512 + 3 && live == 0 && handles == 0);
+    ctx.bucket = 0;
+    for (i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/subz/%u", root, i);
+        assert(unlink(path) == 0);
+    }
+    snprintf(path, sizeof(path), "%s/subz", root);
+    assert(rmdir(path) == 0);
 
     clock_step = 1;
     memset(&cursor, 0, sizeof(cursor));
