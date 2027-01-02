@@ -27,7 +27,7 @@ enum {
 typedef struct {
     ngx_rbtree_node_t  node;
     u_char             md5[NGX_HTTP_CACHE_KEY_LEN];
-    uint32_t           purging;
+    uint64_t           purging;
     u_short            len;
     u_char             truncated;
     u_char             key[1];
@@ -39,7 +39,7 @@ typedef struct {
     ngx_uint_t                          state;
     ngx_uint_t                          generation;
     ngx_uint_t                          entries;
-    uint32_t                            marks;
+    uint64_t                            marks;
     time_t                              retry_at;
     time_t                              reconcile_at;
     ngx_uint_t                          dropped;
@@ -76,7 +76,7 @@ typedef struct {
 typedef struct {
     ngx_http_cache_purge_index_entry_t  entry;
     ngx_flag_t                          drop;
-    uint32_t                            purging;
+    uint64_t                            purging;
 } ngx_http_cache_purge_index_hit_t;
 
 
@@ -218,16 +218,15 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 }
 
 
-/* No two marks are the same, so that a purge can tell its own. */
-static uint32_t
+/*
+ * The mark is the token of the purge that last took the entry. No two are the
+ * same, and an entry that is recorded again starts without one.
+ */
+static uint64_t
 ngx_http_cache_purge_index_mark(ngx_http_cache_purge_index_sh_t *sh,
     ngx_http_cache_purge_index_node_t *n)
 {
-    if (++sh->marks == 0) {
-        sh->marks = 1;
-    }
-
-    n->purging = sh->marks;
+    n->purging = ++sh->marks;
 
     return n->purging;
 }

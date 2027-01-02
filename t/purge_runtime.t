@@ -2903,6 +2903,8 @@ sub check_overlapping_deletion {
     write_file($file, $stored);
     is(request($s, '/cache/undeletable')->{headers}{'x-cache'}, 'MISS',
        'the cache does not account for a file that the second purge deleted');
+    await(sub { request($s, '/cache/undeletable')->{headers}{'x-cache'} eq 'HIT' },
+          'the key was not stored again');
     stop_server($s);
 }
 
