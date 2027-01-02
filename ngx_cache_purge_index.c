@@ -27,9 +27,9 @@ enum {
 typedef struct {
     ngx_rbtree_node_t  node;
     u_char             md5[NGX_HTTP_CACHE_KEY_LEN];
+    uint32_t           purging;
     u_short            len;
     u_char             truncated;
-    u_char             purging;
     u_char             key[1];
 } ngx_http_cache_purge_index_node_t;
 
@@ -39,6 +39,7 @@ typedef struct {
     ngx_uint_t                          state;
     ngx_uint_t                          generation;
     ngx_uint_t                          entries;
+    uint32_t                            marks;
     time_t                              retry_at;
     time_t                              reconcile_at;
     ngx_uint_t                          dropped;
@@ -75,7 +76,7 @@ typedef struct {
 typedef struct {
     ngx_http_cache_purge_index_entry_t  entry;
     ngx_flag_t                          drop;
-    u_char                              purging;
+    uint32_t                            purging;
 } ngx_http_cache_purge_index_hit_t;
 
 
@@ -217,11 +218,16 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 }
 
 
-/* Every mark differs from the last, so that a purge can tell its own. */
-static u_char
-ngx_http_cache_purge_index_mark(ngx_http_cache_purge_index_node_t *n)
+/* No two marks are the same, so that a purge can tell its own. */
+static uint32_t
+ngx_http_cache_purge_index_mark(ngx_http_cache_purge_index_sh_t *sh,
+    ngx_http_cache_purge_index_node_t *n)
 {
-    n->purging = (u_char) (n->purging % 255 + 1);
+    if (++sh->marks == 0) {
+        sh->marks = 1;
+    }
+
+    n->purging = sh->marks;
 
     return n->purging;
 }
@@ -1000,7 +1006,7 @@ ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
         && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5,
                                           ngx_cycle->log) == NGX_OK)
     {
-        (void) ngx_http_cache_purge_index_mark(
+        (void) ngx_http_cache_purge_index_mark(sh,
                    ngx_http_cache_purge_index_find(sh, key, len, md5));
     }
 
@@ -1192,7 +1198,7 @@ ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_cursor_t *ic,
             break;
         }
 
-        hits[*count].purging = ngx_http_cache_purge_index_mark(n);
+        hits[*count].purging = ngx_http_cache_purge_index_mark(sh, n);
         ngx_http_cache_purge_index_entry(&hits[(*count)++].entry, n);
 
         n = ngx_http_cache_purge_index_next(sh, n);

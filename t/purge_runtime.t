@@ -2837,13 +2837,16 @@ sub start_undeletable {
     return $s;
 }
 
+sub index_drops {
+    my ($s) = @_;
+    return scalar(() = read_file("$s->{root}/error.log")
+                       =~ /key index of cache "a" dropped \d+ entries/g);
+}
+
 # Holds a purge at the gated file until reconciliation has passed the key.
 sub hold_undeletable {
     my ($s, $uri) = @_;
-    my $drops = sub {
-        return scalar(() = read_file("$s->{root}/error.log")
-                           =~ /key index of cache "a" dropped \d+ entries/g);
-    };
+    my $drops = sub { index_drops($s) };
     await(sub { $drops->() }, 'the cache loader did not finish', 120);
     write_file("$s->{root}/origin/undeletable", 'stored');
     await(sub { (request($s, '/cache/undeletable')->{headers}{'x-cache'} || '') eq 'HIT' },
@@ -2919,20 +2922,24 @@ sub check_failed_deletion {
 }
 
 # A purge deletes the file, which is then stored again. A second purge fails to
-# delete that one before the first purge drops the key.
+# delete that one before the first purge drops the key. With $reconciled the
+# key is dropped and recorded again in between.
 sub check_refilled_deletion {
-    my ($s) = @_;
+    my ($s, $reconciled) = @_;
     my $uri = '/cache/undeletable';
     my $store = sub {
         my ($stored) = @_;
         await(sub { (request($s, $stored)->{headers}{'x-cache'} || '') eq 'HIT' },
               "$stored was not stored");
     };
+    await(sub { index_drops($s) }, 'the cache loader did not finish', 120) if $reconciled;
     unlink "$s->{root}/gate.fail" or die $!;
     write_file("$s->{root}/origin/$_", 'stored') for qw(undeletable undeletable2);
     $store->($_) for $uri, "${uri}2";
     is(request($s, "$uri*", 'PURGE')->{status}, 202, 'purge accepted');
     await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach its second file');
+    await(sub { index_drops($s) == 2 }, 'reconciliation did not drop the key', 20)
+        if $reconciled;
     $store->($uri);
     my ($file) = keyed_files($s, $uri);
     write_file("$s->{root}/gate.fail", '');
@@ -3023,9 +3030,9 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
            start_undeletable('index-overlapping')) : ();
     my $unbuilt = $^O eq 'linux'
         ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
-    check_refilled_deletion(start_undeletable('index-refilled',
-                                              gate_held => md5_hex('/cache/undeletable2')))
-        if $^O eq 'linux';
+    my %refilled = (gate_held => md5_hex('/cache/undeletable2'));
+    my $reinserted = $^O eq 'linux' ? start_undeletable('index-reinserted', %refilled) : undef;
+    check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
            variant => start_undeletable('index-failed-variant',
@@ -3074,6 +3081,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_overlapping_deletion($overlapping) if $overlapping;
     check_failed_deletion($_, $failed{$_}) for sort keys %failed;
     check_unbuilt_deletion($unbuilt) if $unbuilt;
+    check_refilled_deletion($reinserted, 1) if $reinserted;
     check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');
     sleep 2;
