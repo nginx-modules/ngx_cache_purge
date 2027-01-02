@@ -35,6 +35,21 @@ For a future persistent file-to-tag index, populating it during the native loade
 
 Relevant core implementation: [`src/http/ngx_http_file_cache.c`](https://github.com/nginx/nginx/blob/master/src/http/ngx_http_file_cache.c), [`src/event/modules/ngx_epoll_module.c`](https://github.com/nginx/nginx/blob/master/src/event/modules/ngx_epoll_module.c), and the versioned [1.7.11](https://nginx.org/download/nginx-1.7.11.tar.gz) / [1.7.12](https://nginx.org/download/nginx-1.7.12.tar.gz) source archives.
 
+## Key index ownership
+
+While the key index is ready, a cache file on disk has an entry. NGINX's cache node normally tells whether the file is there, so an entry whose node says it is gone is removed from memory alone. That is safe only while the node accounts for the file, so an entry is *owned* whenever it may not:
+
+- A purge takes the entry and clears the cache node of its file in one critical section, under the index lock and then the cache lock. Indexed, exact and `Vary` purges all do. Taking writes a token from a 64-bit counter in the shared index state. No token is issued twice, and an entry that is recorded again starts without an owner.
+- A build takes the entry of every file that its cache node does not account for, because a purge may have cleared the node while the index could not record it.
+- Only the holder of the token removes an owned entry: the purge, once its unlink has succeeded or found nothing; or reconciliation, once `lstat` has found the file gone. Both require that the entry still carries the token they read and that the node is still cleared. A purge that fails or is killed leaves the entry owned, and a later purge deletes the file: an exact purge asks the index when the cache node tells of no file. An indexed purge that finds no entry skips the file, which is gone, unless the index was emptied since it found the key: then it deletes the file as a directory walk does.
+- Reconciliation releases an owned entry when its cache node accounts for a file again.
+- An unowned entry is removed when its cache node says there is no file. The check and the removal are one critical section.
+- A refill records a missing key and never changes an owner. An emptied index gets a new generation, and a purge or reconciliation pass of an older generation removes nothing.
+
+Neither lock is held across disk access.
+
+Two states are left to NGINX. A directory walk, or a refill that lands between a purge clearing a node and unlinking its file, can leave a node that accounts for a deleted file: NGINX treats the missing file as a miss and stores it again. A file that the cache manager fails to delete is unknown to NGINX, and to the index until the next build.
+
 ## Execution model
 
 In this section, **invalidation** means making an old cache key unusable; **cleanup** means deleting its files. **Admission** means reserving a queue slot for pending or active cleanup. **SHM** is memory shared by NGINX workers; a **worker** is a process serving requests. A namespace sweep is a directory walk that removes files made obsolete by generation rules.
@@ -79,7 +94,7 @@ PID/slot epochs identify assigned tasks. Workers check at most 64 active records
 
 Internal queue layouts are not an upgrade ABI. Deploy this build with a full restart when replacing a build with a different layout, draining accepted work first if it must complete. Ordinary reloads of the same build reuse the zone.
 
-Deletion is best effort. A `202` confirms acceptance, not completed deletion; a completed walk is not an atomic cache snapshot. Concurrent requests may create cache entries during or after the walk, and file errors are logged. Wildcard and full-cache walks unlink files without synchronously updating every native cache node. Exact and Vary operations, and purges served by the key index, invalidate matched nodes. A file that they cannot delete is no longer served or counted in the cache size, and NGINX loads it again at its next start. With the key index its key is kept, so a later purge that matches the key deletes it, an exact one included.
+Deletion is best effort. A `202` confirms acceptance, not completed deletion; a completed walk is not an atomic cache snapshot. Concurrent requests may create cache entries during or after the walk, and file errors are logged. Wildcard and full-cache walks unlink files without synchronously updating every native cache node. Exact and Vary operations, and purges served by the key index, invalidate matched nodes. A file that they cannot delete is no longer served or counted in the cache size, and NGINX loads it again at its next start, or earlier if its cache loader is still running and has not reached the file. With the key index its key is kept, so a later purge that matches the key deletes it, an exact one included.
 
 An upstream error that NGINX caches without a file (an intercepted status with `error_page`, or a cached 502/504) exists only as a state of its keys-zone node. An exact PURGE clears that state and answers `purged`; `deleted` counts only files actually unlinked, so it is `0` unless an older file was left under the node, which is removed as well. Wildcard and `purge_all` walks find entries by file, so they do not reach such nodes: the error stays cached until its `*_cache_valid` time ends or an exact PURGE clears it.
 
