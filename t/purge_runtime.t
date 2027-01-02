@@ -2971,6 +2971,32 @@ sub store_undeletable {
     }
 }
 
+# A purge is held before it reaches a key. The file of that key is deleted, its
+# entry is dropped, and the key is stored again. The purge then fails to delete
+# the new file.
+sub check_stalled_deletion {
+    my ($s) = @_;
+    my $uri = '/cache/undeletable';
+    await_loaded($s);
+    unlink "$s->{root}/gate.fail" or die $!;
+    store_undeletable($s, qw(undeletabl0 undeletable));
+    my $purge = pending_request($s, '/cache/undeletabl*', 'PURGE');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach its first file');
+    is(request($s, $uri, 'PURGE')->{status}, 200, 'an exact purge deletes the file');
+    await(sub { index_drops($s) == 2 }, 'reconciliation did not drop the key', 20);
+    store_undeletable($s, 'undeletable');
+    my ($file) = keyed_files($s, $uri);
+    write_file("$s->{root}/gate.fail", '');
+    release_gate($s);
+    like(finish_request($purge), qr/^HTTP\/1\.1 500 .*delete_failed/s,
+         'the held purge fails to delete the file stored again');
+    sleep 2.5;
+    unlink "$s->{root}/gate.fail" or die $!;
+    is(request($s, "$uri*", 'PURGE')->{status}, 200, 'wildcard purged');
+    ok(!-e $file, 'the index keeps the key of a file that a held purge failed to delete');
+    stop_server($s);
+}
+
 # Reconciliation finds the file of a purged key gone. Before it drops the entry
 # the key is stored again and a second purge fails to delete that file.
 sub check_reconciled_deletion {
@@ -2990,6 +3016,29 @@ sub check_reconciled_deletion {
     unlink "$s->{root}/gate.fail" or die $!;
     is(request($s, "$uri*", 'PURGE')->{status}, 202, 'wildcard purge accepted');
     await(sub { !-e $file }, 'reconciliation dropped the entry of a newer purge', 20);
+    drain($s);
+    stop_server($s);
+}
+
+# A binary upgrade empties the index while a purge is held. The purge resumes
+# without the entries of the files it had found.
+sub check_emptied_deletion {
+    my ($s) = @_;
+    my $upgrade = "$s->{root}/nginx.pid.oldbin";
+    await_loaded($s);
+    unlink "$s->{root}/gate.fail" or die $!;
+    store_undeletable($s, qw(undeletabl0 undeletable));
+    my ($file) = keyed_files($s, '/cache/undeletable');
+    is(request($s, '/cache/undeletabl*', 'PURGE')->{status}, 202, 'purge accepted');
+    await(sub { -e "$s->{root}/gate.reached" }, 'the purge did not reach its first file');
+    write_file($upgrade, "$s->{pid}\n");
+    await(sub { read_file("$s->{root}/error.log") =~ /cache "a" is emptied/ },
+          'the index was not emptied', 20);
+    sleep 1;
+    release_gate($s);
+    await(sub { !-e $file }, 'a purge left a file it had found before the index was emptied', 20);
+    unlink $upgrade or die $!;
+    await(sub { index_builds($s) >= 2 }, 'the index was not rebuilt', 60);
     drain($s);
     stop_server($s);
 }
@@ -3073,8 +3122,11 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
         ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
     my %refilled = (gate_held => md5_hex('/cache/undeletable2'));
     my $reinserted = $^O eq 'linux' ? start_undeletable('index-reinserted', %refilled) : undef;
-    my $reconciled = $^O eq 'linux'
-        ? start_undeletable('index-reconciled', gate_call => 'lstat') : undef;
+    my ($stalled, $reconciled, $emptied) = $^O eq 'linux'
+        ? (start_undeletable('index-stalled', background => 0,
+                             gate_held => md5_hex('/cache/undeletabl0')),
+           start_undeletable('index-reconciled', gate_call => 'lstat'),
+           start_undeletable('index-discarded', gate_held => md5_hex('/cache/undeletabl0'))) : ();
     check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
@@ -3125,7 +3177,9 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_failed_deletion($_, $failed{$_}) for sort keys %failed;
     check_unbuilt_deletion($unbuilt) if $unbuilt;
     check_refilled_deletion($reinserted, 1) if $reinserted;
+    check_stalled_deletion($stalled) if $stalled;
     check_reconciled_deletion($reconciled) if $reconciled;
+    check_emptied_deletion($emptied) if $emptied;
     check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');
     sleep 2;

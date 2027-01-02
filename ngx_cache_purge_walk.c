@@ -778,6 +778,7 @@ static void
 ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path)
 {
+    ngx_http_cache_purge_index_t  *ix;
     size_t     len;
     ssize_t    n;
     ngx_int_t  rc;
@@ -830,12 +831,12 @@ ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
                 return;
             }
 
-            ngx_http_cache_purge_index_purging(ctx->cache, ctx->key_partial,
-                                               ctx->key_len, md5);
+            ix = ngx_http_cache_purge_index_take(ctx->cache, ctx->key_partial,
+                                                 ctx->key_len, md5);
+            rc = ngx_http_cache_purge_invalidate_node(ctx->cache, md5, &size);
+            ngx_http_cache_purge_index_taken(ix);
 
-            if (ngx_http_cache_purge_invalidate_node(ctx->cache, md5, &size)
-                != NGX_OK)
-            {
+            if (rc != NGX_OK) {
                 return;
             }
 

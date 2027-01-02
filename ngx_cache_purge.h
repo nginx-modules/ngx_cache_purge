@@ -522,13 +522,16 @@ ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
 void
 ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor);
 /*
- * Reconciliation keeps a marked entry until its file is gone. Call it for a
- * file that exists, before its node is cleared, without cache->shpool->mutex
- * held.
+ * A purge clears the cache node of a file between these two calls, so that the
+ * index entry it takes is the one of that node: reconciliation keeps a taken
+ * entry until its file is gone. take() returns with the index locked. Call it
+ * without cache->shpool->mutex held, and do no I/O before taken().
  */
-void
-ngx_http_cache_purge_index_purging(ngx_http_file_cache_t *cache, u_char *key,
+ngx_http_cache_purge_index_t *
+ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
     size_t len, u_char *md5);
+void
+ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix);
 ngx_flag_t
 ngx_http_cache_purge_index_check_upgrade(
     ngx_http_cache_purge_main_conf_t *cmcf);
