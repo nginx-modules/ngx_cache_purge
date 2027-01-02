@@ -24,7 +24,9 @@ typedef struct {
     struct { struct { void *data; } path; size_t allocated; } cursor;
 } ngx_http_cache_purge_work_t;
 static ngx_http_cache_purge_work_t ngx_cache_purge_work;
-static unsigned finalized, freed;
+static unsigned finalized, freed, upgrade_checks;
+static int ngx_http_cache_purge_index_check_upgrade(test_conf_t *conf)
+{ (void) conf; upgrade_checks++; return 0; }
 static void ngx_del_timer(ngx_event_t *ev) { ev->timer_set = 0; }
 static void ngx_free(void *data) { assert(data != NULL); freed++; }
 static int ngx_http_cache_purge_process_queue(ngx_cycle_t *cycle,

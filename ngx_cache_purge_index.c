@@ -27,16 +27,11 @@ enum {
 typedef struct {
     ngx_rbtree_node_t  node;
     u_char             md5[NGX_HTTP_CACHE_KEY_LEN];
+    uint64_t           owner;
     u_short            len;
     u_char             truncated;
     u_char             key[1];
 } ngx_http_cache_purge_index_node_t;
-
-typedef struct {
-    size_t  len;
-    u_char  md5[NGX_HTTP_CACHE_KEY_LEN];
-    u_char  key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
-} ngx_http_cache_purge_index_entry_t;
 
 typedef struct {
     ngx_rbtree_t                        rbtree;
@@ -44,6 +39,7 @@ typedef struct {
     ngx_uint_t                          state;
     ngx_uint_t                          generation;
     ngx_uint_t                          entries;
+    uint64_t                            tokens;
     time_t                              retry_at;
     time_t                              reconcile_at;
     ngx_uint_t                          dropped;
@@ -54,6 +50,7 @@ typedef struct {
     ngx_pid_t                           writers[NGX_MAX_PROCESSES + 1];
     ngx_uint_t                          nwriters;
     time_t                              writers_checked;
+    unsigned                            replaced:1;
 } ngx_http_cache_purge_index_sh_t;
 
 typedef struct {
@@ -75,6 +72,12 @@ typedef struct {
     void                         (*finalize)(ngx_http_request_t *r,
                                              ngx_int_t rc);
 } ngx_http_cache_purge_index_store_t;
+
+typedef struct {
+    ngx_http_cache_purge_index_entry_t  entry;
+    ngx_flag_t                          drop;
+    uint64_t                            owner;
+} ngx_http_cache_purge_index_hit_t;
 
 
 static ngx_http_output_header_filter_pt  ngx_http_cache_purge_next_header_filter;
@@ -215,6 +218,22 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 }
 
 
+/*
+ * An entry is owned from when the cache node of its file is cleared, or is
+ * found not to account for the file, until the file is gone. Only the holder
+ * of its token removes it. No two tokens are the same, and an entry that is
+ * recorded again starts without an owner.
+ */
+static uint64_t
+ngx_http_cache_purge_index_own(ngx_http_cache_purge_index_sh_t *sh,
+    ngx_http_cache_purge_index_node_t *n)
+{
+    n->owner = ++sh->tokens;
+
+    return n->owner;
+}
+
+
 static void
 ngx_http_cache_purge_index_remove(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_purge_index_node_t *n)
@@ -334,15 +353,16 @@ ngx_http_cache_purge_index_full(ngx_http_cache_purge_index_t *ix,
 }
 
 
-static ngx_int_t
+static ngx_http_cache_purge_index_node_t *
 ngx_http_cache_purge_index_add(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh, u_char *key, size_t len,
     ngx_flag_t truncated, u_char *md5, ngx_log_t *log)
 {
     ngx_http_cache_purge_index_node_t  *n;
 
-    if (ngx_http_cache_purge_index_find(sh, key, len, md5) != NULL) {
-        return NGX_OK;
+    n = ngx_http_cache_purge_index_find(sh, key, len, md5);
+    if (n != NULL) {
+        return n;
     }
 
     n = ngx_slab_alloc_locked(ngx_http_cache_purge_index_pool(ix),
@@ -350,20 +370,32 @@ ngx_http_cache_purge_index_add(ngx_http_cache_purge_index_t *ix,
                               + len);
     if (n == NULL) {
         ngx_http_cache_purge_index_full(ix, sh, log);
-        return NGX_ERROR;
+        return NULL;
     }
 
     n->node.key = ngx_http_cache_purge_index_pack(key, len);
     ngx_memcpy(n->md5, md5, NGX_HTTP_CACHE_KEY_LEN);
     n->len = (u_short) len;
     n->truncated = (u_char) truncated;
+    n->owner = 0;
     ngx_memcpy(n->key, key, len);
 
     sh->rbtree.insert = ngx_http_cache_purge_index_insert_value;
     ngx_rbtree_insert(&sh->rbtree, &n->node);
     sh->entries++;
 
-    return NGX_OK;
+    return n;
+}
+
+
+static ngx_flag_t
+ngx_http_cache_purge_index_accounted(ngx_http_file_cache_t *cache, u_char *md5)
+{
+    ngx_http_file_cache_node_t  *fcn;
+
+    fcn = ngx_http_cache_purge_cache_node(cache, md5);
+
+    return fcn != NULL && fcn->exists && !fcn->deleting;
 }
 
 
@@ -372,8 +404,8 @@ ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
     u_char *key, size_t len, ngx_flag_t truncated, u_char *md5,
     ngx_uint_t generation, ngx_log_t *log)
 {
-    ngx_http_cache_purge_index_sh_t  *sh;
-    ngx_int_t                         rc;
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
 
     sh = ngx_http_cache_purge_index_lock(ix);
 
@@ -384,11 +416,22 @@ ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
         return NGX_ABORT;
     }
 
-    rc = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5, log);
+    n = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5, log);
+
+    /* A purge that could not record its entry may have left the file. */
+    if (n != NULL && n->owner == 0) {
+        ngx_shmtx_lock(&ix->cache->shpool->mutex);
+
+        if (!ngx_http_cache_purge_index_accounted(ix->cache, md5)) {
+            (void) ngx_http_cache_purge_index_own(sh, n);
+        }
+
+        ngx_shmtx_unlock(&ix->cache->shpool->mutex);
+    }
 
     ngx_http_cache_purge_index_unlock(ix);
 
-    return rc == NGX_OK ? NGX_OK : NGX_ABORT;
+    return n != NULL ? NGX_OK : NGX_ABORT;
 }
 
 
@@ -418,12 +461,14 @@ ngx_http_cache_purge_index_of_root(ngx_http_cache_purge_main_conf_t *cmcf,
 
 
 static ngx_http_cache_purge_index_t *
-ngx_http_cache_purge_index_of_cache(ngx_http_cache_purge_main_conf_t *cmcf,
-    ngx_http_file_cache_t *cache)
+ngx_http_cache_purge_index_of_cache(ngx_http_file_cache_t *cache)
 {
-    ngx_http_cache_purge_index_t  **ix;
-    ngx_uint_t                      i;
+    ngx_http_cache_purge_main_conf_t  *cmcf;
+    ngx_http_cache_purge_index_t     **ix;
+    ngx_uint_t                         i;
 
+    cmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_cache_purge_module);
     ix = cmcf->indexes.elts;
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
@@ -465,6 +510,14 @@ ngx_http_cache_purge_index_key(ngx_http_cache_t *c, u_char *buf,
 }
 
 
+static ngx_flag_t
+ngx_http_cache_purge_index_records(ngx_http_cache_purge_index_sh_t *sh)
+{
+    return sh->state != NGX_CACHE_PURGE_INDEX_FAILED
+           && sh->state != NGX_CACHE_PURGE_INDEX_RESETTING;
+}
+
+
 static void
 ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
     ngx_http_cache_purge_index_sh_t *sh, ngx_http_cache_t *c, ngx_log_t *log)
@@ -475,10 +528,9 @@ ngx_http_cache_purge_index_record(ngx_http_cache_purge_index_t *ix,
 
     len = ngx_http_cache_purge_index_key(c, key, &truncated);
 
-    if (sh->state != NGX_CACHE_PURGE_INDEX_FAILED
-        && sh->state != NGX_CACHE_PURGE_INDEX_RESETTING
+    if (ngx_http_cache_purge_index_records(sh)
         && ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, c->key,
-                                          log) == NGX_OK)
+                                          log) != NULL)
     {
 #ifdef NGX_HTTP_CACHE_VARY_LEN
         (void) ngx_http_cache_purge_index_add(ix, sh, key, len, truncated,
@@ -500,7 +552,7 @@ ngx_http_cache_purge_index_forget(ngx_http_cache_purge_index_t *ix,
     len = ngx_http_cache_purge_index_key(c, key, &truncated);
     n = ngx_http_cache_purge_index_find(sh, key, len, c->key);
 
-    if (n != NULL) {
+    if (n != NULL && n->owner == 0) {
         ngx_http_cache_purge_index_remove(ix, sh, n);
     }
 }
@@ -629,9 +681,7 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
         return rc;
     }
 
-    ix = ngx_http_cache_purge_index_of_cache(
-             ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
-             r->cache->file_cache);
+    ix = ngx_http_cache_purge_index_of_cache(r->cache->file_cache);
 
     if (ix == NULL) {
         return rc;
@@ -655,6 +705,697 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
     ngx_http_cache_purge_index_unlock(ix);
 
     return rc;
+}
+
+
+/* -- deletion ------------------------------------------------------------ */
+
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+
+void
+ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic)
+{
+    ngx_uint_t  i;
+
+    for (i = 0; i < 256; i++) {
+        if (ic->level[i] != NGX_INVALID_FILE) {
+            (void) ngx_close_file(ic->level[i]);
+            ic->level[i] = NGX_INVALID_FILE;
+        }
+    }
+
+    if (ic->root != NGX_INVALID_FILE) {
+        (void) ngx_close_file(ic->root);
+        ic->root = NGX_INVALID_FILE;
+    }
+}
+
+
+static void
+ngx_http_cache_purge_index_sweep_open(ngx_http_cache_purge_index_cursor_t *ic)
+{
+    ngx_uint_t  i;
+
+    ic->root = NGX_INVALID_FILE;
+    for (i = 0; i < 256; i++) {
+        ic->level[i] = NGX_INVALID_FILE;
+    }
+}
+
+
+static ngx_flag_t
+ngx_http_cache_purge_index_directory(ngx_fd_t dir, u_char *name,
+    ngx_err_t err)
+{
+    ngx_file_info_t  info;
+
+    if (err != NGX_EISDIR && err != NGX_EPERM) {
+        return 0;
+    }
+
+    return ngx_file_at_info(dir, name, &info, AT_SYMLINK_NOFOLLOW)
+               != NGX_FILE_ERROR
+           && ngx_is_dir(&info);
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_index_open_failed(ngx_err_t err, ngx_flag_t reused)
+{
+    if (reused
+        && (err == NGX_ENOENT || err == NGX_EMFILE || err == NGX_ENFILE))
+    {
+        return NGX_AGAIN;
+    }
+
+    if (err == NGX_ENOENT) {
+        return NGX_DECLINED;
+    }
+
+    return ngx_http_cache_purge_foreign(err) ? NGX_ABORT : NGX_ERROR;
+}
+
+
+/*
+ * NGX_DECLINED: there is no file.  NGX_ABORT: the path is not a cache file.
+ * NGX_AGAIN: a held descriptor may be stale, or too many are open.
+ */
+static ngx_int_t
+ngx_http_cache_purge_index_unlink_at(ngx_http_cache_purge_index_cursor_t *ic,
+    u_char *path, size_t root, const char **failed)
+{
+    ngx_fd_t          dir, next;
+    ngx_err_t         err;
+    ngx_int_t         rc, slot;
+    ngx_flag_t        reused, cached;
+    u_char           *name, *end;
+
+    reused = ic->root != NGX_INVALID_FILE;
+
+    if (!reused) {
+        path[root] = '\0';
+        *failed = ngx_open_file_n;
+        ic->root = ngx_open_file(path,
+                                 NGX_FILE_RDONLY|NGX_FILE_NONBLOCK|O_DIRECTORY,
+                                 NGX_FILE_OPEN, 0);
+        path[root] = '/';
+
+        if (ic->root == NGX_INVALID_FILE) {
+            return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+        }
+    }
+
+    dir = ic->root;
+    cached = 1;
+    name = path + root + 1;
+    end = (u_char *) ngx_strchr(name, '/');
+
+    if (end != NULL) {
+        slot = ngx_hextoi(name, end - name);
+
+        if (ic->level[slot] == NGX_INVALID_FILE) {
+            *end = '\0';
+            *failed = ngx_openat_file_n;
+            ic->level[slot] = ngx_openat_file(ic->root, name,
+                                              NGX_FILE_RDONLY
+                                              |NGX_FILE_NONBLOCK
+                                              |NGX_FILE_NOFOLLOW|O_DIRECTORY,
+                                              NGX_FILE_OPEN, 0);
+            err = ngx_errno;
+            *end = '/';
+
+            if (ic->level[slot] == NGX_INVALID_FILE) {
+                ngx_set_errno(err);
+                return ngx_http_cache_purge_index_open_failed(err, reused);
+            }
+
+        } else {
+            reused = 1;
+        }
+
+        dir = ic->level[slot];
+        name = end + 1;
+
+        for (end = (u_char *) ngx_strchr(name, '/');
+             end != NULL;
+             end = (u_char *) ngx_strchr(name, '/'))
+        {
+            *end = '\0';
+            *failed = ngx_openat_file_n;
+            next = ngx_openat_file(dir, name,
+                                   NGX_FILE_RDONLY|NGX_FILE_NONBLOCK
+                                   |NGX_FILE_NOFOLLOW|O_DIRECTORY,
+                                   NGX_FILE_OPEN, 0);
+            err = ngx_errno;
+            *end = '/';
+
+            if (!cached) {
+                (void) ngx_close_file(dir);
+            }
+
+            if (next == NGX_INVALID_FILE) {
+                ngx_set_errno(err);
+                return ngx_http_cache_purge_index_open_failed(err, reused);
+            }
+
+            dir = next;
+            cached = 0;
+            name = end + 1;
+        }
+    }
+
+    *failed = "unlinkat()";
+    rc = NGX_OK;
+
+    if (unlinkat(dir, (char *) name, 0) == -1) {
+        err = ngx_errno;
+
+        if (err == NGX_ENOENT) {
+            rc = (cached && reused) ? NGX_AGAIN : NGX_DECLINED;
+
+        } else {
+            rc = ngx_http_cache_purge_index_directory(dir, name, err)
+                 ? NGX_ABORT : NGX_ERROR;
+        }
+
+        ngx_set_errno(err);
+    }
+
+    if (!cached) {
+        err = ngx_errno;
+        (void) ngx_close_file(dir);
+        ngx_set_errno(err);
+    }
+
+    return rc;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_index_unlink(ngx_http_cache_purge_index_cursor_t *ic,
+    u_char *path, size_t root, const char **failed)
+{
+    ngx_int_t  rc;
+
+    rc = ngx_http_cache_purge_index_unlink_at(ic, path, root, failed);
+    if (rc != NGX_AGAIN) {
+        return rc;
+    }
+
+    ngx_http_cache_purge_index_sweep_close(ic);
+    rc = ngx_http_cache_purge_index_unlink_at(ic, path, root, failed);
+
+    return rc == NGX_AGAIN ? NGX_DECLINED : rc;
+}
+
+#else
+
+void
+ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic)
+{
+    (void) ic;
+}
+
+
+static void
+ngx_http_cache_purge_index_sweep_open(ngx_http_cache_purge_index_cursor_t *ic)
+{
+    (void) ic;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_index_unlink(ngx_http_cache_purge_index_cursor_t *ic,
+    u_char *path, size_t root, const char **failed)
+{
+    ngx_file_info_t   info;
+    u_char           *end;
+
+    (void) ic;
+    *failed = ngx_link_info_n;
+
+    for (end = (u_char *) ngx_strchr(path + root + 1, '/');
+         end != NULL;
+         end = (u_char *) ngx_strchr(end + 1, '/'))
+    {
+        *end = '\0';
+        if (ngx_link_info(path, &info) == NGX_FILE_ERROR) {
+            *end = '/';
+            return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+        }
+        *end = '/';
+
+        if (!ngx_is_dir(&info) || !ngx_http_cache_purge_plain(&info)) {
+            return NGX_ABORT;
+        }
+    }
+
+    if (ngx_link_info(path, &info) == NGX_FILE_ERROR) {
+        return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+    }
+
+    if (ngx_is_dir(&info)) {
+        return NGX_ABORT;
+    }
+
+    *failed = ngx_delete_file_n;
+
+    if (ngx_delete_file(path) == NGX_FILE_ERROR) {
+        return ngx_errno == NGX_ENOENT ? NGX_DECLINED : NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+#endif
+
+
+static ngx_int_t
+ngx_http_cache_purge_index_path(ngx_path_t *path, u_char *md5, u_char *buf,
+    ngx_str_t *name)
+{
+    u_char  *p;
+
+    name->len = path->name.len + 1 + path->len + 2 * NGX_HTTP_CACHE_KEY_LEN;
+    if (name->len >= NGX_MAX_PATH) {
+        return NGX_ERROR;
+    }
+
+    p = ngx_cpymem(buf, path->name.data, path->name.len) + 1 + path->len;
+    p = ngx_hex_dump(p, md5, NGX_HTTP_CACHE_KEY_LEN);
+    *p = '\0';
+    ngx_create_hashed_filename(path, buf, name->len);
+    name->data = buf;
+
+    return NGX_OK;
+}
+
+
+static ngx_flag_t
+ngx_http_cache_purge_index_gone(ngx_http_file_cache_t *cache, u_char *md5)
+{
+    ngx_file_info_t  info;
+    ngx_str_t        path;
+    u_char           buf[NGX_MAX_PATH];
+
+    return ngx_http_cache_purge_index_path(cache->path, md5, buf, &path)
+               == NGX_OK
+           && ngx_link_info(path.data, &info) == NGX_FILE_ERROR
+           && ngx_errno == NGX_ENOENT;
+}
+
+
+/* A build may not have reached the file yet, so the entry is recorded too. */
+ngx_http_cache_purge_index_t *
+ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_cache_purge_index_t       *ix;
+    ngx_flag_t                          truncated;
+
+    ix = ngx_http_cache_purge_index_of_cache(cache);
+    if (ix == NULL) {
+        return NULL;
+    }
+
+    truncated = len > NGX_CACHE_PURGE_INDEX_KEY_MAX;
+    len = ngx_min(len, NGX_CACHE_PURGE_INDEX_KEY_MAX);
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    if (ngx_http_cache_purge_index_records(sh)) {
+        n = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5,
+                                           ngx_cycle->log);
+        if (n != NULL) {
+            (void) ngx_http_cache_purge_index_own(sh, n);
+        }
+    }
+
+    return ix;
+}
+
+
+void
+ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix)
+{
+    if (ix != NULL) {
+        ngx_http_cache_purge_index_unlock(ix);
+    }
+}
+
+
+ngx_flag_t
+ngx_http_cache_purge_index_take_left(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_cache_purge_index_t       *ix;
+    ngx_flag_t                          left;
+    off_t                               size;
+
+    ix = ngx_http_cache_purge_index_of_cache(cache);
+    if (ix == NULL) {
+        return 0;
+    }
+
+    left = 0;
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    n = ngx_http_cache_purge_index_find(sh, key,
+                                        ngx_min(len,
+                                                NGX_CACHE_PURGE_INDEX_KEY_MAX),
+                                        md5);
+    if (n != NULL && n->owner != 0) {
+        (void) ngx_http_cache_purge_index_own(sh, n);
+        left = ngx_http_cache_purge_invalidate_node(cache, md5, &size)
+               == NGX_OK;
+    }
+
+    ngx_http_cache_purge_index_unlock(ix);
+
+    return left;
+}
+
+
+static void
+ngx_http_cache_purge_index_delete(ngx_http_cache_purge_index_cursor_t *ic,
+    ngx_http_cache_purge_walk_ctx_t *ctx, ngx_http_cache_purge_index_hit_t *hit)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_file_cache_t              *cache;
+    ngx_str_t                           path;
+    ngx_int_t                           rc;
+    off_t                               size;
+    const char                         *failed;
+    u_char                              buf[NGX_MAX_PATH];
+
+    cache = ic->ix->cache;
+    hit->drop = 0;
+    hit->owner = 0;
+
+    if (ngx_http_cache_purge_index_path(cache->path, hit->entry.md5, buf, &path)
+        != NGX_OK)
+    {
+        ctx->scan_errors++;
+        return;
+    }
+
+    if (ngx_http_cache_purge_is_protected_path(ctx, &path)) {
+        return;
+    }
+
+    sh = ngx_http_cache_purge_index_lock(ic->ix);
+
+    n = ngx_http_cache_purge_index_find(sh, hit->entry.key, hit->entry.len,
+                                        hit->entry.md5);
+    if (n != NULL) {
+        hit->owner = ngx_http_cache_purge_index_own(sh, n);
+        rc = ngx_http_cache_purge_invalidate_node(cache, hit->entry.md5, &size);
+
+    } else {
+        /*
+         * The file of a dropped entry is gone. An emptied index tells
+         * nothing, and the file is deleted as a walk would.
+         */
+        rc = sh->generation != ic->generation ? NGX_OK : NGX_DECLINED;
+        size = 0;
+    }
+
+    ngx_http_cache_purge_index_unlock(ic->ix);
+
+    if (rc != NGX_OK) {
+        return;
+    }
+
+    rc = ngx_http_cache_purge_index_unlink(ic, path.data,
+                                           cache->path->name.len, &failed);
+
+    if (rc == NGX_ERROR) {
+        ngx_log_error(NGX_LOG_CRIT, ctx->log, ngx_errno,
+                      "ngx_cache_purge: %s \"%V\" failed", failed, &path);
+        if (ctx->delete_errors != (ngx_uint_t) -1) {
+            ctx->delete_errors++;
+        }
+    }
+
+    if (rc == NGX_ERROR || rc == NGX_ABORT) {
+        return;
+    }
+
+    hit->drop = 1;
+
+    if (rc != NGX_OK) {
+        return;
+    }
+
+    if (ctx->files_deleted != (ngx_uint_t) -1) {
+        ctx->files_deleted++;
+    }
+
+    if (size > 0) {
+        ctx->bytes_deleted += ngx_min((uint64_t) size,
+                                      (uint64_t) -1 - ctx->bytes_deleted);
+    }
+}
+
+
+/*
+ * During a binary upgrade both masters store files in the cache, and neither
+ * index records those of the other one.
+ */
+static ngx_flag_t
+ngx_http_cache_purge_index_upgrading(void)
+{
+    static ngx_flag_t  logged;
+    ngx_int_t          rc;
+
+    rc = ngx_http_cache_purge_upgrading((ngx_cycle_t *) ngx_cycle);
+
+    if (rc == NGX_ERROR && !logged) {
+        logged = 1;
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, ngx_errno,
+                      "ngx_cache_purge: cannot read the \".oldbin\" pid file "
+                      "to detect a binary upgrade; purges walk the cache "
+                      "directory");
+    }
+
+    return rc != NGX_DECLINED;
+}
+
+
+/* -- sweeps -------------------------------------------------------------- */
+
+void
+ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor)
+{
+    ngx_http_cache_purge_index_cursor_t  *ic;
+    ngx_http_cache_purge_walk_ctx_t      *ctx;
+    ngx_http_cache_purge_index_sh_t      *sh;
+    ngx_http_cache_purge_index_t         *ix;
+
+    ic = &cursor->index;
+    ctx = cursor->ctx;
+    ic->ix = NULL;
+
+    if (ctx->visit != NULL || ctx->cache != NULL || ctx->namespace != NULL) {
+        return;
+    }
+
+    ix = ngx_http_cache_purge_index_of_root(
+             ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                                 ngx_http_cache_purge_module),
+             &ctx->cache_root);
+    if (ix == NULL || ngx_http_cache_purge_index_upgrading()) {
+        return;
+    }
+
+    sh = ngx_http_cache_purge_index_lock(ix);
+    if (sh->state == NGX_CACHE_PURGE_INDEX_READY) {
+        ic->ix = ix;
+        ic->generation = sh->generation;
+    }
+    ngx_http_cache_purge_index_unlock(ix);
+
+    ic->mode = ctx->key_len == 0 ? NGX_CACHE_PURGE_INDEX_ALL
+                                 : NGX_CACHE_PURGE_INDEX_PREFIX;
+    ic->selector.data = ctx->key_partial;
+    ic->selector.len = ctx->key_len;
+    ic->positioned = 0;
+    ngx_http_cache_purge_index_sweep_open(ic);
+}
+
+
+static ngx_flag_t
+ngx_http_cache_purge_index_in_range(ngx_http_cache_purge_index_cursor_t *ic,
+    ngx_http_cache_purge_index_node_t *n)
+{
+    if (ic->mode == NGX_CACHE_PURGE_INDEX_ALL) {
+        return 1;
+    }
+
+    return n->len >= ic->selector.len
+           && ngx_strncasecmp(n->key, ic->selector.data, ic->selector.len)
+              == 0;
+}
+
+
+static ngx_int_t
+ngx_http_cache_purge_index_collect(ngx_http_cache_purge_index_cursor_t *ic,
+    ngx_http_cache_purge_index_hit_t *hits, ngx_uint_t max, ngx_uint_t *count)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    u_char                              zero[NGX_HTTP_CACHE_KEY_LEN];
+
+    *count = 0;
+    sh = ngx_http_cache_purge_index_lock(ic->ix);
+
+    if (sh->state != NGX_CACHE_PURGE_INDEX_READY
+        || sh->generation != ic->generation)
+    {
+        ngx_http_cache_purge_index_unlock(ic->ix);
+        return NGX_DECLINED;
+    }
+
+    if (ic->positioned) {
+        n = ngx_http_cache_purge_index_bound(sh, ic->last.key, ic->last.len,
+                                             ic->last.md5, 1);
+
+    } else if (ic->mode == NGX_CACHE_PURGE_INDEX_ALL) {
+        n = ngx_http_cache_purge_index_first(sh);
+
+    } else {
+        ngx_memzero(zero, sizeof(zero));
+        n = ngx_http_cache_purge_index_bound(sh, ic->selector.data,
+                                             ic->selector.len, zero, 0);
+    }
+
+    while (n != NULL) {
+        if (!ngx_http_cache_purge_index_in_range(ic, n)) {
+            n = NULL;
+            break;
+        }
+
+        if (*count == max) {
+            break;
+        }
+
+        ngx_http_cache_purge_index_entry(&hits[(*count)++].entry, n);
+
+        n = ngx_http_cache_purge_index_next(sh, n);
+    }
+
+    ngx_http_cache_purge_index_unlock(ic->ix);
+
+    if (*count != 0) {
+        ic->positioned = 1;
+        ic->last = hits[*count - 1].entry;
+    }
+
+    return n == NULL ? NGX_OK : NGX_AGAIN;
+}
+
+
+static ngx_uint_t
+ngx_http_cache_purge_index_drop(ngx_http_cache_purge_index_t *ix,
+    ngx_uint_t generation, ngx_http_cache_purge_index_hit_t *hits,
+    ngx_uint_t count)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_file_cache_t              *cache;
+    ngx_uint_t                          i, dropped;
+
+    cache = ix->cache;
+    dropped = 0;
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    if (sh->generation != generation) {
+        ngx_http_cache_purge_index_unlock(ix);
+        return 0;
+    }
+
+    ngx_shmtx_lock(&cache->shpool->mutex);
+
+    for (i = 0; i < count; i++) {
+        if (!hits[i].drop
+            || !ngx_http_cache_purge_index_evicted(cache, hits[i].entry.md5))
+        {
+            continue;
+        }
+
+        n = ngx_http_cache_purge_index_find(sh, hits[i].entry.key,
+                                            hits[i].entry.len,
+                                            hits[i].entry.md5);
+        if (n != NULL && n->owner == hits[i].owner) {
+            ngx_http_cache_purge_index_remove(ix, sh, n);
+            dropped++;
+        }
+    }
+
+    ngx_shmtx_unlock(&cache->shpool->mutex);
+    ngx_http_cache_purge_index_unlock(ix);
+
+    return dropped;
+}
+
+
+ngx_int_t
+ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit)
+{
+    ngx_http_cache_purge_index_cursor_t  *ic;
+    ngx_http_cache_purge_index_hit_t      hits[NGX_CACHE_PURGE_INDEX_BATCH];
+    ngx_http_cache_purge_walk_ctx_t      *ctx;
+    ngx_uint_t                            i, count, done;
+    ngx_msec_t                            start;
+    ngx_int_t                             rc;
+
+    ic = &cursor->index;
+    ctx = cursor->ctx;
+    start = ngx_current_msec;
+    done = 0;
+
+    for ( ;; ) {
+        if (limit && done != 0) {
+            ngx_time_update();
+            if (done >= limit
+                || (ngx_msec_int_t) (ngx_current_msec - start)
+                   >= NGX_CACHE_PURGE_WALK_MSEC)
+            {
+                return NGX_AGAIN;
+            }
+        }
+
+        rc = ngx_http_cache_purge_index_collect(ic, hits,
+                 limit ? ngx_min(limit, NGX_CACHE_PURGE_INDEX_BATCH)
+                       : NGX_CACHE_PURGE_INDEX_BATCH,
+                 &count);
+
+        if (rc == NGX_DECLINED) {
+            ngx_http_cache_purge_index_sweep_close(ic);
+            ic->ix = NULL;
+            cursor->started = 0;
+            return ngx_http_cache_purge_walk_step(cursor, limit);
+        }
+
+        for (i = 0; i < count; i++) {
+            ngx_http_cache_purge_index_delete(ic, ctx, &hits[i]);
+        }
+
+        (void) ngx_http_cache_purge_index_drop(ic->ix, ic->generation, hits,
+                                               count);
+        done += count + 1;
+
+        if (rc == NGX_OK) {
+            ngx_http_cache_purge_index_sweep_close(ic);
+            return (ctx->scan_errors || ctx->delete_errors) ? NGX_ERROR
+                                                            : NGX_OK;
+        }
+    }
 }
 
 
@@ -728,7 +1469,8 @@ static ngx_uint_t
 ngx_http_cache_purge_index_buildable(ngx_http_cache_purge_index_sh_t *sh,
     ngx_http_cache_purge_protection_t *protection)
 {
-    return sh->protection == protection
+    return !sh->replaced
+           && sh->protection == protection
            && (sh->state == NGX_CACHE_PURGE_INDEX_EMPTY
                || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
            && !ngx_http_cache_purge_index_writers_running(sh);
@@ -805,14 +1547,20 @@ ngx_http_cache_purge_index_build_end(ngx_http_cache_purge_walk_ctx_t *ctx,
 }
 
 
+/*
+ * A purge clears the node before it deletes the file, and may be killed or
+ * fail in between. Only the disk tells whether such a file is gone.
+ */
 static void
 ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
     ngx_log_t *log)
 {
     ngx_http_cache_purge_index_sh_t    *sh;
     ngx_http_cache_purge_index_node_t  *n, *next;
+    ngx_http_cache_purge_index_hit_t    hits[NGX_CACHE_PURGE_INDEX_BATCH];
     ngx_http_file_cache_t              *cache;
-    ngx_uint_t                          scanned, dropped;
+    ngx_uint_t                          i, count, scanned, dropped, generation;
+    ngx_flag_t                          finished;
     time_t                              now;
 
     cache = ix->cache;
@@ -841,15 +1589,30 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
 
     ngx_shmtx_lock(&cache->shpool->mutex);
 
-    for (scanned = 0; n != NULL && scanned < NGX_CACHE_PURGE_INDEX_SCAN;
+    count = 0;
+
+    for (scanned = 0;
+         n != NULL && scanned < NGX_CACHE_PURGE_INDEX_SCAN
+         && count < NGX_CACHE_PURGE_INDEX_BATCH;
          scanned++)
     {
         next = ngx_http_cache_purge_index_next(sh, n);
         ngx_http_cache_purge_index_entry(&sh->reconciled, n);
 
         if (ngx_http_cache_purge_index_evicted(cache, n->md5)) {
-            ngx_http_cache_purge_index_remove(ix, sh, n);
-            sh->dropped++;
+            if (n->owner) {
+                hits[count].owner = n->owner;
+                hits[count++].entry = sh->reconciled;
+
+            } else {
+                ngx_http_cache_purge_index_remove(ix, sh, n);
+                sh->dropped++;
+            }
+
+        } else if (n->owner
+                   && ngx_http_cache_purge_index_accounted(cache, n->md5))
+        {
+            n->owner = 0;
         }
 
         n = next;
@@ -857,16 +1620,31 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
 
-    dropped = 0;
-    if (n == NULL) {
+    finished = (n == NULL);
+    if (finished) {
         sh->reconciling = 0;
         sh->reconcile_at = now + ix->reconcile;
-        dropped = sh->dropped;
     }
 
+    dropped = sh->dropped;
+    generation = sh->generation;
     ngx_http_cache_purge_index_unlock(ix);
 
-    if (dropped != 0) {
+    if (count != 0) {
+        for (i = 0; i < count; i++) {
+            hits[i].drop = ngx_http_cache_purge_index_gone(cache,
+                                                           hits[i].entry.md5);
+        }
+
+        dropped = ngx_http_cache_purge_index_drop(ix, generation, hits, count);
+
+        sh = ngx_http_cache_purge_index_lock(ix);
+        sh->dropped += dropped;
+        dropped = sh->dropped;
+        ngx_http_cache_purge_index_unlock(ix);
+    }
+
+    if (finished && dropped != 0) {
         ngx_log_error(NGX_LOG_NOTICE, log, 0,
                       "ngx_cache_purge: key index of cache \"%V\" dropped "
                       "%ui entries of evicted files",
@@ -913,19 +1691,62 @@ ngx_http_cache_purge_index_reset(ngx_http_cache_purge_index_t *ix,
 }
 
 
-void
-ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
+ngx_flag_t
+ngx_http_cache_purge_index_check_upgrade(
+    ngx_http_cache_purge_main_conf_t *cmcf)
 {
     ngx_http_cache_purge_index_sh_t  *sh;
     ngx_http_cache_purge_index_t    **ix;
+    ngx_uint_t                        i;
+
+    if (cmcf->indexes.nelts == 0 || !ngx_http_cache_purge_index_upgrading()) {
+        return 0;
+    }
+
+    ix = cmcf->indexes.elts;
+
+    for (i = 0; i < cmcf->indexes.nelts; i++) {
+        sh = ngx_http_cache_purge_index_lock(ix[i]);
+
+        if (sh->state == NGX_CACHE_PURGE_INDEX_READY
+            || sh->state == NGX_CACHE_PURGE_INDEX_BUILDING)
+        {
+            ngx_http_cache_purge_index_discard(sh);
+            ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                          "ngx_cache_purge: key index of cache \"%V\" is "
+                          "emptied and built again after the binary upgrade",
+                          &ix[i]->cache->shm_zone->shm.name);
+        }
+
+        ngx_http_cache_purge_index_unlock(ix[i]);
+    }
+
+    return 1;
+}
+
+
+void
+ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf)
+{
+    static ngx_flag_t                 upgrading;
+    static time_t                     checked;
+    ngx_http_cache_purge_index_sh_t  *sh;
+    ngx_http_cache_purge_index_t    **ix;
     ngx_uint_t                        i, buildable;
+
+    if (checked != ngx_time()) {
+        checked = ngx_time();
+        upgrading = ngx_http_cache_purge_index_check_upgrade(cmcf);
+    }
 
     ix = cmcf->indexes.elts;
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
         sh = ngx_http_cache_purge_index_lock(ix[i]);
         ngx_http_cache_purge_index_reset(ix[i], sh);
-        buildable = ngx_http_cache_purge_index_buildable(sh, cmcf->protection);
+        buildable = !upgrading
+                    && ngx_http_cache_purge_index_buildable(sh,
+                                                            cmcf->protection);
         ngx_http_cache_purge_index_unlock(ix[i]);
 
         ngx_http_cache_purge_index_reconcile(ix[i], ngx_cycle->log);
@@ -1123,6 +1944,59 @@ ngx_http_cache_purge_index_init_zone(ngx_shm_zone_t *zone, void *data)
 
 
 /*
+ * The new workers do not record their files in an index that they do not
+ * use, so the remaining old workers must not rely on it.
+ */
+static void
+ngx_http_cache_purge_index_retire(ngx_http_cache_purge_main_conf_t *cmcf)
+{
+    ngx_http_cache_purge_main_conf_t  *old;
+    ngx_http_cache_purge_index_sh_t   *sh;
+    ngx_http_cache_purge_index_t     **ix, **next;
+    ngx_uint_t                         i, j;
+
+    if (ngx_is_init_cycle(ngx_cycle)) {
+        return;
+    }
+
+#if (nginx_version >= 1009011)
+    /* A module that this reload loads has no configuration in the old cycle. */
+    for (i = 0; ngx_cycle->modules[i] != &ngx_http_cache_purge_module; i++) {
+        if (ngx_cycle->modules[i] == NULL) {
+            return;
+        }
+    }
+#endif
+
+    old = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                              ngx_http_cache_purge_module);
+    if (old == NULL) {
+        return;
+    }
+
+    ix = old->indexes.elts;
+    next = cmcf->indexes.elts;
+
+    for (i = 0; i < old->indexes.nelts; i++) {
+        for (j = 0; j < cmcf->indexes.nelts; j++) {
+            if (next[j]->zone->shm.addr == ix[i]->zone->shm.addr) {
+                break;
+            }
+        }
+
+        if (j < cmcf->indexes.nelts) {
+            continue;
+        }
+
+        sh = ngx_http_cache_purge_index_lock(ix[i]);
+        sh->replaced = 1;
+        ngx_http_cache_purge_index_discard(sh);
+        ngx_http_cache_purge_index_unlock(ix[i]);
+    }
+}
+
+
+/*
  * The queue zone keeps its size across reloads and stores each distinct set
  * of protected paths once, so the pointer names the set. An index built with
  * another set lacks the files it excluded. A resized keys_zone gets new cache
@@ -1141,6 +2015,8 @@ ngx_http_cache_purge_index_bind(ngx_http_cache_purge_main_conf_t *cmcf)
         return;
     }
 
+    ngx_http_cache_purge_index_retire(cmcf);
+
     ix = cmcf->indexes.elts;
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
@@ -1156,6 +2032,7 @@ ngx_http_cache_purge_index_bind(ngx_http_cache_purge_main_conf_t *cmcf)
             ngx_http_cache_purge_index_writers(ix[i], sh);
         }
 
+        sh->replaced = 0;
         sh->protection = cmcf->protection;
         sh->metadata = ix[i]->cache->sh;
         ngx_http_cache_purge_index_unlock(ix[i]);

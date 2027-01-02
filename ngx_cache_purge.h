@@ -343,10 +343,30 @@ struct ngx_http_cache_purge_dir_s {
 };
 
 typedef struct {
+    size_t  len;
+    u_char  md5[NGX_HTTP_CACHE_KEY_LEN];
+    u_char  key[NGX_CACHE_PURGE_INDEX_KEY_MAX];
+} ngx_http_cache_purge_index_entry_t;
+
+typedef struct {
+    ngx_http_cache_purge_index_t        *ix;
+    ngx_uint_t                           generation;
+    ngx_uint_t                           mode;
+    ngx_str_t                            selector;
+    ngx_http_cache_purge_index_entry_t   last;
+#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)
+    ngx_fd_t                             root;
+    ngx_fd_t                             level[256];
+#endif
+    unsigned                             positioned:1;
+} ngx_http_cache_purge_index_cursor_t;
+
+typedef struct {
     ngx_http_cache_purge_walk_ctx_t  *ctx;
     ngx_http_cache_purge_dir_t       *top;
     ngx_str_t                        path;
     size_t                           allocated;
+    ngx_http_cache_purge_index_cursor_t  index;
     unsigned                         started:1;
     unsigned                         complete:1;
 } ngx_http_cache_purge_cursor_t;
@@ -450,9 +470,17 @@ ngx_http_cache_purge_access_handler(ngx_http_request_t *r);
  */
 ngx_http_file_cache_node_t *
 ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5);
-void
+/*
+ * Both set *size to what they subtract from the cache, and return NGX_DECLINED
+ * if the cache manager is deleting the file: the caller must not delete it too.
+ */
+ngx_int_t
 ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
-    ngx_http_file_cache_node_t *fcn);
+    ngx_http_file_cache_node_t *fcn, off_t *size);
+/* Takes the cache lock itself. */
+ngx_int_t
+ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
+    u_char *md5, off_t *size);
 ngx_int_t
 ngx_http_cache_purge_delete_variants(ngx_http_request_t *r,
     ngx_http_file_cache_t *cache, ngx_http_cache_purge_walk_ctx_t *ctx);
@@ -488,10 +516,39 @@ ngx_http_cache_purge_index_conf(ngx_conf_t *cf, ngx_command_t *cmd,
 ngx_int_t
 ngx_http_cache_purge_index_init(ngx_conf_t *cf,
     ngx_http_cache_purge_main_conf_t *cmcf);
+ngx_int_t
+ngx_http_cache_purge_index_step(ngx_http_cache_purge_cursor_t *cursor,
+    ngx_uint_t limit);
+void
+ngx_http_cache_purge_index_sweep_begin(ngx_http_cache_purge_cursor_t *cursor);
+/*
+ * A purge clears the cache node of a file between these two calls, so that the
+ * index entry it takes is the one of that node: reconciliation keeps a taken
+ * entry until its file is gone. take() returns with the index locked. Call it
+ * without cache->shpool->mutex held, and do no I/O before taken().
+ */
+ngx_http_cache_purge_index_t *
+ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5);
+void
+ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix);
+/*
+ * Takes the entry of a file that a purge has cleared the cache node of and may
+ * have left: it failed to delete the file, was killed, or is still deleting it.
+ * Returns 0 if there is no such entry, or the cache manager deletes the file.
+ */
+ngx_flag_t
+ngx_http_cache_purge_index_take_left(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5);
+ngx_flag_t
+ngx_http_cache_purge_index_check_upgrade(
+    ngx_http_cache_purge_main_conf_t *cmcf);
 void
 ngx_http_cache_purge_index_tick(ngx_http_cache_purge_main_conf_t *cmcf);
 void
 ngx_http_cache_purge_index_bind(ngx_http_cache_purge_main_conf_t *cmcf);
+void
+ngx_http_cache_purge_index_sweep_close(ngx_http_cache_purge_index_cursor_t *ic);
 ngx_uint_t
 ngx_http_cache_purge_is_cache_file(ngx_str_t *path);
 ngx_uint_t

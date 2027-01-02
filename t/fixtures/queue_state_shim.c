@@ -132,6 +132,9 @@ static ngx_uint_t ngx_http_cache_purge_process_alive(ngx_pid_t pid)
 { assert(locked); return !dead_owner && pid != dead_pid; }
 static void ngx_http_cache_purge_walk_close(ngx_http_cache_purge_cursor_t *cursor)
 { cursor->top = NULL; }
+static void ngx_http_cache_purge_index_sweep_close(
+    ngx_http_cache_purge_index_cursor_t *ic)
+{ ic->ix = NULL; }
 #if (NGX_THREADS)
 static ngx_thread_pool_t *test_pool_get(ngx_cycle_t *cycle, ngx_str_t *name)
 { (void) cycle; assert(name->len == 7); return ngx_cache_purge_work.pool; }

@@ -44,9 +44,6 @@ static ngx_int_t
 ngx_http_cache_purge_skip_protected_dir(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path);
 static void
-ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
-    ngx_str_t *path);
-static void
 ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path);
 
@@ -224,6 +221,10 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
     if (!cursor->started) {
         cursor->started = 1;
         ctx->scan_errors = 0;
+        ngx_http_cache_purge_index_sweep_begin(cursor);
+        if (cursor->index.ix != NULL) {
+            return ngx_http_cache_purge_index_step(cursor, limit);
+        }
         if (ngx_http_cache_purge_walk_name(cursor, ctx->cache_root.data,
                                            ctx->cache_root.len) != NGX_OK)
         {
@@ -234,6 +235,9 @@ ngx_http_cache_purge_walk_step(ngx_http_cache_purge_cursor_t *cursor,
         if (rc != NGX_OK) {
             return rc;
         }
+
+    } else if (cursor->index.ix != NULL) {
+        return ngx_http_cache_purge_index_step(cursor, limit);
     }
 
     while (cursor->top != NULL) {
@@ -696,44 +700,55 @@ ngx_http_cache_purge_cache_node(ngx_http_file_cache_t *cache, u_char *md5)
 
 
 /* Clear the accounting of a node whose file goes. */
-void
+ngx_int_t
 ngx_http_cache_purge_cache_node_clear(ngx_http_file_cache_t *cache,
-    ngx_http_file_cache_node_t *fcn)
+    ngx_http_file_cache_node_t *fcn, off_t *size)
 {
-    if (!fcn->exists) {
-        return;
-    }
+    off_t  blocks;
+
+    *size = 0;
+
+    if (fcn->exists) {
 #if (nginx_version >= 1000001)
-    cache->sh->size -= fcn->fs_size;
-    fcn->fs_size     = 0;
+        blocks       = fcn->fs_size;
+        fcn->fs_size = 0;
 #else
-    cache->sh->size -= (fcn->length + cache->bsize - 1) / cache->bsize;
-    fcn->length       = 0;
+        blocks      = (fcn->length + cache->bsize - 1) / cache->bsize;
+        fcn->length = 0;
 #endif
-    fcn->exists = 0;
+        fcn->exists = 0;
+
+        /* The cache manager has subtracted the size of a file it deletes. */
+        if (!fcn->deleting) {
+            cache->sh->size -= blocks;
+            *size = blocks * cache->bsize;
+        }
+    }
+
+    return fcn->deleting ? NGX_DECLINED : NGX_OK;
 }
 
 
 /* The cache lock and the pending-task lock are never nested. */
-static void
+ngx_int_t
 ngx_http_cache_purge_invalidate_node(ngx_http_file_cache_t *cache,
-    ngx_str_t *path)
+    u_char *md5, off_t *size)
 {
     ngx_http_file_cache_node_t  *fcn;
-    u_char                       md5[NGX_HTTP_CACHE_KEY_LEN];
+    ngx_int_t                    rc;
 
-    if (ngx_http_cache_purge_md5_decode(path, md5) != NGX_OK) {
-        return;
-    }
-
+    rc = NGX_OK;
+    *size = 0;
     ngx_shmtx_lock(&cache->shpool->mutex);
 
     fcn = ngx_http_cache_purge_cache_node(cache, md5);
     if (fcn != NULL) {
-        ngx_http_cache_purge_cache_node_clear(cache, fcn);
+        rc = ngx_http_cache_purge_cache_node_clear(cache, fcn, size);
     }
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
+
+    return rc;
 }
 
 /* Delete Vary variants after the primary entry has been invalidated. */
@@ -763,10 +778,13 @@ static void
 ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
     ngx_str_t *path)
 {
+    ngx_http_cache_purge_index_t  *ix;
     size_t     len;
     ssize_t    n;
     ngx_int_t  rc;
     ngx_str_t  entry;
+    off_t      size;
+    u_char     md5[NGX_HTTP_CACHE_KEY_LEN];
 
     len = ctx->key_len;
 
@@ -809,7 +827,18 @@ ngx_http_cache_purge_delete_file(ngx_http_cache_purge_walk_ctx_t *ctx,
                 return;
             }
             /* Invalidate the native cache node before deleting its file. */
-            ngx_http_cache_purge_invalidate_node(ctx->cache, path);
+            if (ngx_http_cache_purge_md5_decode(path, md5) != NGX_OK) {
+                return;
+            }
+
+            ix = ngx_http_cache_purge_index_take(ctx->cache, ctx->key_partial,
+                                                 ctx->key_len, md5);
+            rc = ngx_http_cache_purge_invalidate_node(ctx->cache, md5, &size);
+            ngx_http_cache_purge_index_taken(ix);
+
+            if (rc != NGX_OK) {
+                return;
+            }
 
         } else if (ngx_strncasecmp(ctx->key_buffer, ctx->key_partial,
                                    len) != 0)

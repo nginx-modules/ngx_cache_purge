@@ -593,13 +593,39 @@ ngx_http_cache_purge_clear_error(ngx_http_request_t *r)
 }
 
 
+static ngx_int_t
+ngx_http_cache_purge_delete_cached(ngx_http_request_t *r, ngx_int_t noent)
+{
+    ngx_str_t  *name;
+    ngx_int_t   rc;
+
+    name = &r->cache->file.name;
+
+    rc = ngx_http_cache_purge_unlink(r->connection->log, name->data, NULL);
+    if (rc == NGX_OK)
+    {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ngx_cache_purge: deleted \"%V\"", name);
+    }
+
+    if (rc == NGX_DECLINED) {
+        return noent;
+    }
+
+    return rc == NGX_ERROR ? NGX_BUSY : rc;
+}
+
+
 ngx_int_t
 ngx_http_file_cache_purge(ngx_http_request_t *r)
 {
     ngx_http_file_cache_t  *cache;
     ngx_http_cache_t       *c;
     ngx_http_cache_purge_state_t  *st;
+    ngx_http_cache_purge_index_t  *ix;
+    ngx_str_t              *key;
     ngx_int_t               rc, orc, noent;
+    off_t                   size;
 
     st = ngx_http_get_module_ctx(r, ngx_http_cache_purge_module);
     if (st == NULL) {
@@ -613,6 +639,10 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
     /* result when no file is found: NGX_DONE when a cached error was
      * invalidated (nothing unlinked), NGX_DECLINED when there was nothing */
     noent = st->error_cleared ? NGX_DONE : NGX_DECLINED;
+
+    c     = r->cache;
+    cache = c->file_cache;
+    key   = c->keys.elts;
 
     orc = ngx_http_file_cache_open(r);
 
@@ -635,7 +665,10 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         break;
 
     case NGX_DECLINED:
-        return noent;
+        /* The cache node does not tell of a file that a purge has left. */
+        return ngx_http_cache_purge_index_take_left(cache, key->data, key->len,
+                                                    c->key)
+               ? ngx_http_cache_purge_delete_cached(r, noent) : noent;
 
 # if (NGX_HAVE_FILE_AIO)
     case NGX_AGAIN:
@@ -646,17 +679,17 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
         return NGX_ERROR;
     }
 
-    c     = r->cache;
-    cache = c->file_cache;
+    ix = ngx_http_cache_purge_index_take(cache, key->data, key->len, c->key);
 
     ngx_shmtx_lock(&cache->shpool->mutex);
 
     if (!c->node->exists) {
         ngx_shmtx_unlock(&cache->shpool->mutex);
+        ngx_http_cache_purge_index_taken(ix);
         return noent;
     }
 
-    ngx_http_cache_purge_cache_node_clear(cache, c->node);
+    rc = ngx_http_cache_purge_cache_node_clear(cache, c->node, &size);
 # if (nginx_version >= 8001) \
      || ((nginx_version < 8000) && (nginx_version >= 7060))
     c->node->updating = 0;
@@ -665,19 +698,9 @@ ngx_http_file_cache_purge(ngx_http_request_t *r)
 # endif
 
     ngx_shmtx_unlock(&cache->shpool->mutex);
+    ngx_http_cache_purge_index_taken(ix);
 
-    rc = ngx_http_cache_purge_unlink(r->connection->log, c->file.name.data, NULL);
-    if (rc == NGX_OK)
-    {
-        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                       "ngx_cache_purge: deleted \"%V\"", &c->file.name);
-    }
-
-    if (rc == NGX_DECLINED) {
-        return noent;
-    }
-
-    return rc == NGX_ERROR ? NGX_BUSY : rc;
+    return rc == NGX_OK ? ngx_http_cache_purge_delete_cached(r, noent) : noent;
 }
 
 

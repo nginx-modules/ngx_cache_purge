@@ -58,7 +58,7 @@ sub function {
     my ($name, $text) = @_;
     $text = $source unless defined $text;
     $text =~ /((?:static\s+)?(?:ngx_inline\s+)?
-                 (?:ngx_uint_t|ngx_int_t|ngx_flag_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|void|u_char|
+                 (?:ngx_uint_t|ngx_int_t|ngx_flag_t|ngx_fd_t|ngx_msec_t|uint64_t|size_t|ssize_t|off_t|void|u_char|
                     ngx_http_cache_purge_(?:path|stats|queue_item)_t\s+\*|
                     ngx_http_file_cache_node_t\s+\*)\n
                  ngx_http_cache_purge_\Q$name\E\([^;]*?\n\{.*?\n})/sx
@@ -168,6 +168,9 @@ subtest 'bounded traversal and allocation-error cleanup' => sub {
     write_file("$tmp/walk.c", fixture('directory_walk_shim') . "$1\n\n"
                . platform_function('de_info')
                . platform_function('file_info')
+               . "#if (NGX_HAVE_OPENAT && NGX_CACHE_PURGE_HAVE_AT)\n"
+               . function('foreign', read_file("$root/ngx_cache_purge_posix.h"))
+               . "#endif\n"
                . platform_function('open_dir')
                . join("\n", map { function($_) }
                       qw(walk_name walk_open walk_close walk_step walk))
@@ -177,6 +180,22 @@ subtest 'bounded traversal and allocation-error cleanup' => sub {
         run(@cc, @asan, "-DNGX_CACHE_PURGE_HAVE_AT=$relative",
             "$tmp/walk.c", '-o', "$tmp/walk");
         run("$tmp/walk");
+    }
+};
+
+subtest 'indexed deletion across layouts, stale directories and descriptor limits' => sub {
+    my ($deletion) = read_file("$root/ngx_cache_purge_index.c")
+        =~ m{/\* -- deletion -+ \*/\n(.*?\n#endif\n)}s;
+    die 'missing indexed deletion' unless defined $deletion;
+    my $posix = read_file("$root/ngx_cache_purge_posix.h");
+    write_file("$tmp/index_unlink.c", fixture('index_unlink_shim')
+               . "#if (NGX_CACHE_PURGE_HAVE_AT)\n" . function('foreign', $posix)
+               . "#else\n" . function('plain', $posix) . "#endif\n"
+               . $deletion . fixture('index_unlink_main'));
+    for my $relative (0, 1) {
+        run(@cc, @asan, "-DNGX_CACHE_PURGE_HAVE_AT=$relative",
+            "$tmp/index_unlink.c", '-o', "$tmp/index_unlink");
+        run("$tmp/index_unlink");
     }
 };
 
@@ -388,7 +407,8 @@ subtest 'native protocol and cache metadata layout' => sub {
     die 'missing core hexadecimal parser' unless defined $hex;
     write_file("$tmp/metadata.c", fixture('cache_layout_metadata_check')
                . $hex . "\n" . function('md5_decode') . function('cache_node')
-               . function('cache_node_clear') . function('invalidate_node')
+               . function('cache_node_clear')
+               . function('invalidate_node')
                . fixture('cache_layout_metadata_main'));
     run(@cc, @inc, "$tmp/metadata.c", '-o', "$tmp/metadata");
     run("$tmp/metadata");
