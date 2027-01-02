@@ -3020,6 +3020,25 @@ sub check_reconciled_deletion {
     stop_server($s);
 }
 
+# The index runs full and is rebuilt while a purge is held at a file that it
+# then fails to delete.
+sub check_rebuilt_deletion {
+    my ($s) = @_;
+    my ($file, undef, $purge) = hold_undeletable($s);
+    like(finish_request($purge), qr/^HTTP\/1\.1 202 /, 'purge accepted');
+    fill_index($s);
+    await(sub { index_builds($s) >= 2 }, 'the index was not rebuilt', 60);
+    sleep 2.5;
+    release_gate($s);
+    await(sub { read_file("$s->{root}/error.log") =~ /unlinkat\(\) .* failed \(5: / },
+          'the held purge did not fail', 20);
+    unlink "$s->{root}/gate.fail" or die $!;
+    is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, 'wildcard purge accepted');
+    await(sub { !-e $file }, 'the rebuilt index lost the key of the file', 20);
+    drain($s);
+    stop_server($s);
+}
+
 # A binary upgrade empties the index while a purge is held. The purge resumes
 # without the entries of the files it had found.
 sub check_emptied_deletion {
@@ -3122,11 +3141,13 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
         ? start_undeletable('index-unbuilt', gate_call => 'openat', unbuilt => 1) : undef;
     my %refilled = (gate_held => md5_hex('/cache/undeletable2'));
     my $reinserted = $^O eq 'linux' ? start_undeletable('index-reinserted', %refilled) : undef;
-    my ($stalled, $reconciled, $emptied) = $^O eq 'linux'
+    my ($stalled, $reconciled, $rebuilt) = $^O eq 'linux'
         ? (start_undeletable('index-stalled', background => 0,
                              gate_held => md5_hex('/cache/undeletabl0')),
            start_undeletable('index-reconciled', gate_call => 'lstat'),
-           start_undeletable('index-discarded', gate_held => md5_hex('/cache/undeletabl0'))) : ();
+           start_undeletable('index-rebuilt', index => $small_index, index_full => 1)) : ();
+    my $emptied = $^O eq 'linux'
+        ? start_undeletable('index-discarded', gate_held => md5_hex('/cache/undeletabl0')) : undef;
     check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
     my %failed = $^O eq 'linux'
         ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
@@ -3179,6 +3200,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_refilled_deletion($reinserted, 1) if $reinserted;
     check_stalled_deletion($stalled) if $stalled;
     check_reconciled_deletion($reconciled) if $reconciled;
+    check_rebuilt_deletion($rebuilt) if $rebuilt;
     check_emptied_deletion($emptied) if $emptied;
     check_evicting($_, @{$evicting{$_}}) for sort keys %evicting;
     $fail->('/cache/failed-later');

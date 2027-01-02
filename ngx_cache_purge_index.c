@@ -219,9 +219,10 @@ ngx_http_cache_purge_index_find(ngx_http_cache_purge_index_sh_t *sh,
 
 
 /*
- * An entry is owned from when the cache node of its file is cleared until the
- * file is gone. Only the holder of its token removes it. No two tokens are the
- * same, and an entry that is recorded again starts without an owner.
+ * An entry is owned from when the cache node of its file is cleared, or is
+ * found not to account for the file, until the file is gone. Only the holder
+ * of its token removes it. No two tokens are the same, and an entry that is
+ * recorded again starts without an owner.
  */
 static uint64_t
 ngx_http_cache_purge_index_own(ngx_http_cache_purge_index_sh_t *sh,
@@ -387,6 +388,17 @@ ngx_http_cache_purge_index_add(ngx_http_cache_purge_index_t *ix,
 }
 
 
+static ngx_flag_t
+ngx_http_cache_purge_index_accounted(ngx_http_file_cache_t *cache, u_char *md5)
+{
+    ngx_http_file_cache_node_t  *fcn;
+
+    fcn = ngx_http_cache_purge_cache_node(cache, md5);
+
+    return fcn != NULL && fcn->exists && !fcn->deleting;
+}
+
+
 static ngx_int_t
 ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
     u_char *key, size_t len, ngx_flag_t truncated, u_char *md5,
@@ -405,6 +417,17 @@ ngx_http_cache_purge_index_insert(ngx_http_cache_purge_index_t *ix,
     }
 
     n = ngx_http_cache_purge_index_add(ix, sh, key, len, truncated, md5, log);
+
+    /* A purge that could not record its entry may have left the file. */
+    if (n != NULL && n->owner == 0) {
+        ngx_shmtx_lock(&ix->cache->shpool->mutex);
+
+        if (!ngx_http_cache_purge_index_accounted(ix->cache, md5)) {
+            (void) ngx_http_cache_purge_index_own(sh, n);
+        }
+
+        ngx_shmtx_unlock(&ix->cache->shpool->mutex);
+    }
 
     ngx_http_cache_purge_index_unlock(ix);
 
@@ -1554,6 +1577,11 @@ ngx_http_cache_purge_index_reconcile(ngx_http_cache_purge_index_t *ix,
                 ngx_http_cache_purge_index_remove(ix, sh, n);
                 sh->dropped++;
             }
+
+        } else if (n->owner
+                   && ngx_http_cache_purge_index_accounted(cache, n->md5))
+        {
+            n->owner = 0;
         }
 
         n = next;
