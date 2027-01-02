@@ -2192,6 +2192,13 @@ my $page_size = POSIX::sysconf(POSIX::_SC_PAGESIZE);
 my $small_index = 16 * $page_size;
 my $full_files = 1024 * $page_size / 4096;
 
+my %shard = read_file(dirname(dirname(abs_path(__FILE__))) . '/ngx_cache_purge.h')
+            =~ /^#define NGX_CACHE_PURGE_(BUCKETS|SHARDS)\s+(\d+)/mg;
+my $pool_task = qr/task #(\d+) added to thread pool (?:name: )?/;
+my $debug_pool_log = $ENV{TEST_NGINX_THREADS} && !$ENV{TEST_NGINX_SANITIZE}
+                     && `$nginx -V 2>&1` =~ /--with-debug/
+    ? '' : 'needs thread pools and the debug log, which trips UBSan in NGINX core';
+
 sub uses_epoll_fallback {
     my ($s) = @_;
     return read_file("$s->{root}/error.log")
@@ -2816,27 +2823,64 @@ subtest 'an index emptied by a reload waits for the workers of that reload too' 
 };
 
 subtest 'the index build takes one thread of the default pool and more of another' => sub {
-    plan skip_all => 'needs thread pools and the debug log, which trips UBSan in NGINX core'
-        unless $ENV{TEST_NGINX_THREADS} && !$ENV{TEST_NGINX_SANITIZE}
-               && `$nginx -V 2>&1` =~ /--with-debug/;
-    my ($shards) = read_file(dirname(dirname(abs_path(__FILE__))) . '/ngx_cache_purge.h')
-                   =~ /^#define NGX_CACHE_PURGE_SHARDS\s+(\d+)/m or die 'missing shard count';
+    plan skip_all => $debug_pool_log if $debug_pool_log;
     my @zones = qw(a b);
-    for my $case (['unset', '', 'default', 1],
-                  ['default', 'cache_purge_thread_pool default;', 'default', 1],
-                  ['other', 'cache_purge_thread_pool build;', 'build', $shards]) {
-        my ($name, $selection, $pool, $tasks) = @$case;
-        my $s = start_server("index-pool-$name", index => '1m', log_level => 'debug',
-                             thread_pool => "thread_pool build threads=$shards;",
+    for my $case (['unset', '', 'default', 1, 1],
+                  ['default', 'cache_purge_thread_pool default;', 'default', 1, 1],
+                  ['other', 'cache_purge_thread_pool build;', 'build', @shard{qw(BUCKETS SHARDS)}]) {
+        my ($name, $selection, $pool, $tasks, $at_once) = @$case;
+        my $s = start_server("index-pool-$name", index => '1m', log_level => 'debug', workers => 1,
+                             thread_pool => 'thread_pool build threads=2;',
                              selection => $selection);
         index_built($s, $_) for @zones;
         SKIP: {
-            skip 'this NGINX runs queue tasks in the event loop', 1 if uses_epoll_fallback($s);
-            my $posted = () = read_file("$s->{root}/error.log")
-                              =~ /task #\d+ added to thread pool (?:name: )?"\Q$pool\E"/g;
+            skip 'this NGINX runs queue tasks in the event loop', 2 if uses_epoll_fallback($s);
+            my ($posted, $most, %queued) = (0, 0);
+            for (split /\n/, read_file("$s->{root}/error.log")) {
+                if (/$pool_task"\Q$pool\E"/) {
+                    $posted++;
+                    $queued{$1} = 1;
+                    $most = keys %queued if keys %queued > $most;
+                } elsif (/run completion handler for task #(\d+)/) {
+                    delete $queued{$1};
+                }
+            }
             is($posted, @zones * $tasks, "$name: tasks posted to pool $pool, $tasks per build");
+            is($most, $at_once, "$name: $at_once of them queued or running at once");
         }
         stop_server($s);
+    }
+};
+
+subtest 'work queued during a key index build runs before the rest of it' => sub {
+    plan skip_all => $debug_pool_log if $debug_pool_log;
+    plan skip_all => 'the build is held in a thread pool task on Linux' unless $^O eq 'linux';
+    my %held = (strict => 1, index => '1m', workers => 1, threads => 1, log_level => 'debug',
+                thread_pool => 'thread_pool build threads=1;',
+                selection => 'cache_purge_thread_pool build;');
+    my $s = start_server('index-build-yields', %held);
+    my $prefix = warm($s);
+    stop_server($s);
+    SKIP: {
+    skip 'this NGINX runs queue tasks in the event loop', 2 if uses_epoll_fallback($s);
+    my ($first) = grep { md5_hex($_) =~ /0\z/ } map { "/cache/gate$_" } 0 .. 999;
+    my $gate = fixture($s, $first, $prefix);
+    unlink "$s->{root}/error.log";
+    POSIX::mkfifo("$s->{root}/gate", 0600) or die "mkfifo: $!";
+    $s = start_server('index-build-yields', %held, gate => basename($gate));
+    await(sub { -e "$s->{root}/gate.reached" }, 'the build did not reach the gate');
+    my $posted = sub { scalar(() = $_[0] =~ /$pool_task"build"/g) };
+    my $held = $posted->(read_file("$s->{root}/error.log"));
+    my $refresh = pending_request($s, '/refresh', 'REFRESH', '/cache/warm');
+    await(sub { $posted->(read_file("$s->{root}/error.log")) > $held },
+          'REFRESH did not queue its scan');
+    release_gate($s);
+    like(finish_request($refresh), qr/^HTTP\/1\.\d 200 /, 'REFRESH is answered');
+    index_built($s, 'a');
+    my ($build) = read_file("$s->{root}/error.log") =~ /\A(.*key index of cache "a" built)/s;
+    cmp_ok($posted->($build) - $held - 1, '>=', $shard{BUCKETS} - $shard{SHARDS},
+           'the build queued its other directories behind the REFRESH scan');
+    stop_server($s);
     }
 };
 

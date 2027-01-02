@@ -9,7 +9,7 @@ static ngx_pid_t dead_pid;
 ngx_uint_t ngx_cacheline_size = 64;
 ngx_pid_t ngx_pid = 100;
 #if (NGX_THREADS)
-static unsigned posts, reject_post, post_limit;
+static unsigned posts, reject_post, post_limit, resumed;
 #endif
 
 static void test_log(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
@@ -124,9 +124,16 @@ static void test_timer(ngx_event_t *event, ngx_msec_t delay)
 {
     (void) event; (void) delay;
 }
+static void ngx_http_cache_purge_background_handler(ngx_event_t *event)
+{
+    (void) event;
+    resumed++;
+}
 #define ngx_thread_task_post test_post
 #undef ngx_add_timer
 #define ngx_add_timer test_timer
+#undef ngx_del_timer
+#define ngx_del_timer(event) test_timer(event, 0)
 #endif
 
 static ngx_uint_t ngx_http_cache_purge_process_alive(ngx_pid_t pid)

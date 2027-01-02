@@ -387,7 +387,7 @@ typedef struct {
     ngx_http_cache_purge_walk_ctx_t      ctx;
     ngx_http_cache_purge_cursor_t        cursor;
     ngx_thread_task_t                   *task;
-    ngx_uint_t                           scan_errors;
+    ngx_int_t                            rc;
 } ngx_http_cache_purge_shard_t;
 # endif
 
@@ -404,7 +404,7 @@ typedef struct {
     ngx_thread_task_t                  *task;
     ngx_atomic_t                        finished;
     ngx_http_cache_purge_shard_t       *shards;
-    ngx_atomic_t                        bucket;
+    ngx_uint_t                          bucket;
     ngx_atomic_t                        shards_active;
     ngx_uint_t                          shards_running;
 # endif

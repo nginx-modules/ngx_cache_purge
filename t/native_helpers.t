@@ -257,7 +257,10 @@ subtest 'pending/running deduplication, admission, metrics and recovery' => sub 
                   qw(path_equal path_length path_find path_get age stats stat_add
                      queue_item_build queue_full queue_item_alloc queue_item_link
                      recover enqueue));
-    $code .= "#if (NGX_THREADS)\n" . function('shards_post') . "#endif\n";
+    $code .= "#if (NGX_THREADS)\n"
+             . join('', map { function($_) }
+                    qw(shard_post shards_post shard_thread shard_done))
+             . "#endif\n";
     $code .= join("\n", map { function($_) }
                   qw(process_queue queue_status_snapshot probe_credit));
     $code .= fixture('queue_state_main');
