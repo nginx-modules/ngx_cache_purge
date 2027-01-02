@@ -461,12 +461,14 @@ ngx_http_cache_purge_index_of_root(ngx_http_cache_purge_main_conf_t *cmcf,
 
 
 static ngx_http_cache_purge_index_t *
-ngx_http_cache_purge_index_of_cache(ngx_http_cache_purge_main_conf_t *cmcf,
-    ngx_http_file_cache_t *cache)
+ngx_http_cache_purge_index_of_cache(ngx_http_file_cache_t *cache)
 {
-    ngx_http_cache_purge_index_t  **ix;
-    ngx_uint_t                      i;
+    ngx_http_cache_purge_main_conf_t  *cmcf;
+    ngx_http_cache_purge_index_t     **ix;
+    ngx_uint_t                         i;
 
+    cmcf = ngx_http_cycle_get_module_main_conf(ngx_cycle,
+                                               ngx_http_cache_purge_module);
     ix = cmcf->indexes.elts;
 
     for (i = 0; i < cmcf->indexes.nelts; i++) {
@@ -679,9 +681,7 @@ ngx_http_cache_purge_index_header_filter(ngx_http_request_t *r)
         return rc;
     }
 
-    ix = ngx_http_cache_purge_index_of_cache(
-             ngx_http_get_module_main_conf(r, ngx_http_cache_purge_module),
-             r->cache->file_cache);
+    ix = ngx_http_cache_purge_index_of_cache(r->cache->file_cache);
 
     if (ix == NULL) {
         return rc;
@@ -1015,10 +1015,7 @@ ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
     ngx_http_cache_purge_index_t       *ix;
     ngx_flag_t                          truncated;
 
-    ix = ngx_http_cache_purge_index_of_cache(
-             ngx_http_cycle_get_module_main_conf(ngx_cycle,
-                                                 ngx_http_cache_purge_module),
-             cache);
+    ix = ngx_http_cache_purge_index_of_cache(cache);
     if (ix == NULL) {
         return NULL;
     }
@@ -1045,6 +1042,34 @@ ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix)
     if (ix != NULL) {
         ngx_http_cache_purge_index_unlock(ix);
     }
+}
+
+
+ngx_flag_t
+ngx_http_cache_purge_index_left(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5)
+{
+    ngx_http_cache_purge_index_sh_t    *sh;
+    ngx_http_cache_purge_index_node_t  *n;
+    ngx_http_cache_purge_index_t       *ix;
+    ngx_flag_t                          left;
+
+    ix = ngx_http_cache_purge_index_of_cache(cache);
+    if (ix == NULL) {
+        return 0;
+    }
+
+    sh = ngx_http_cache_purge_index_lock(ix);
+
+    n = ngx_http_cache_purge_index_find(sh, key,
+                                        ngx_min(len,
+                                                NGX_CACHE_PURGE_INDEX_KEY_MAX),
+                                        md5);
+    left = n != NULL && n->owner != 0;
+
+    ngx_http_cache_purge_index_unlock(ix);
+
+    return left;
 }
 
 

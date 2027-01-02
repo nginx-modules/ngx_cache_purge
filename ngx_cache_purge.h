@@ -532,6 +532,13 @@ ngx_http_cache_purge_index_take(ngx_http_file_cache_t *cache, u_char *key,
     size_t len, u_char *md5);
 void
 ngx_http_cache_purge_index_taken(ngx_http_cache_purge_index_t *ix);
+/*
+ * Whether a purge that cleared the cache node of this file may have left the
+ * file: it failed to delete it, was killed, or is still deleting it.
+ */
+ngx_flag_t
+ngx_http_cache_purge_index_left(ngx_http_file_cache_t *cache, u_char *key,
+    size_t len, u_char *md5);
 ngx_flag_t
 ngx_http_cache_purge_index_check_upgrade(
     ngx_http_cache_purge_main_conf_t *cmcf);

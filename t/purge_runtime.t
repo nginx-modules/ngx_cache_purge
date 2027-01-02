@@ -81,6 +81,7 @@ sub config {
     my ($s) = @_;
     my $user = $> == 0 ? 'user root;' : '';
     my $background = $s->{background} ? 'on' : 'off';
+    my $vary_aware = $s->{vary_aware} ? 'on' : 'off';
     my $legacy = exists $s->{legacy} ? "cache_purge_legacy_status $s->{legacy};" : '';
     my $response = $s->{default_response} ? '' : 'cache_purge_response_type json;';
     my $extra_locations = $s->{extra_locations} || '';
@@ -236,7 +237,7 @@ http {
     cache_purge_queue_size $s->{capacity};
     cache_purge_batch_size $s->{batch};
     cache_purge_throttle_ms $s->{throttle};
-    cache_purge_vary_aware on;
+    cache_purge_vary_aware $vary_aware;
     $index
     $response
     $legacy
@@ -532,7 +533,7 @@ sub finish_request {
 
 sub start_server {
     my ($name, %options) = @_;
-    my $s = { root => "$base/$name", generation => 0, background => 1,
+    my $s = { root => "$base/$name", generation => 0, background => 1, vary_aware => 1,
               capacity => 100, batch => 10, throttle => '10ms', stopped => [],
               threads => $ENV{TEST_NGINX_THREADS}, %options };
     $s->{cache} = "$s->{root}/proxy_temp/cache-a";
@@ -2921,16 +2922,17 @@ sub check_overlapping_deletion {
     stop_server($s);
 }
 
-# An exact purge, or its Vary walk, fails to delete the file.
+# An exact purge, or its Vary walk, fails to delete the file. A second purge
+# deletes it.
 sub check_failed_deletion {
-    my ($mode, $s) = @_;
+    my ($mode, $s, $again, $status) = @_;
     my ($file, undef, $purge) = hold_undeletable($s, '/cache/undeletable');
     release_gate($s);
     like(finish_request($purge), qr/^HTTP\/1\.1 500 .*delete_failed/s,
          "$mode: the purge reports the failed deletion");
     sleep 2.5;
     unlink "$s->{root}/gate.fail" or die $!;
-    is(request($s, '/cache/undeletable*', 'PURGE')->{status}, 202, "$mode: wildcard purge accepted");
+    is(request($s, $again, 'PURGE')->{status}, $status, "$mode: the second purge is answered");
     await(sub { !-e $file }, "$mode: the index lost the key of the file", 20);
     drain($s);
     stop_server($s);
@@ -3149,10 +3151,13 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     my $emptied = $^O eq 'linux'
         ? start_undeletable('index-discarded', gate_held => md5_hex('/cache/undeletabl0')) : undef;
     check_refilled_deletion(start_undeletable('index-refilled', %refilled)) if $^O eq 'linux';
+    my @wildcard = ('/cache/undeletable*', 202);
     my %failed = $^O eq 'linux'
-        ? (exact => start_undeletable('index-failed-exact', gate_call => 'unlink'),
-           variant => start_undeletable('index-failed-variant',
-                                        variant => '/cache/variant-file')) : ();
+        ? (exact => [start_undeletable('index-failed-exact', gate_call => 'unlink'), @wildcard],
+           variant => [start_undeletable('index-failed-variant',
+                                         variant => '/cache/variant-file'), @wildcard],
+           retried => [start_undeletable('index-failed-retried', gate_call => 'unlink',
+                                         vary_aware => 0), '/cache/undeletable', 200]) : ();
     my %options = (index => '1m a=512k', reconcile => '1s', inactive => '1s',
                    controlled_origin => 1, workers => 1,
                    cache_settings => 'proxy_cache_bypass $http_x_bypass;');
@@ -3195,7 +3200,7 @@ subtest 'reconciliation drops the entries of evicted and unwritten files' => sub
     check_undeletable($undeletable) if $undeletable;
     check_killed_deletion($killed) if $killed;
     check_overlapping_deletion($overlapping) if $overlapping;
-    check_failed_deletion($_, $failed{$_}) for sort keys %failed;
+    check_failed_deletion($_, @{ $failed{$_} }) for sort keys %failed;
     check_unbuilt_deletion($unbuilt) if $unbuilt;
     check_refilled_deletion($reinserted, 1) if $reinserted;
     check_stalled_deletion($stalled) if $stalled;
